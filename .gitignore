@@ -1,0 +1,8 @@
+/bin/
+/out/
+/runs/
+*.test
+*.prof
+*.wav
+!eval/testdata/**/*.wav
+.DS_Store

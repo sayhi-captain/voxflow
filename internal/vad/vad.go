@@ -1,0 +1,66 @@
+// Package vad is the in-process fast plane (design 4.2). Phase 0 ships the
+// pure-Go energy/zero-crossing fallback model behind the same Engine seam
+// that the Silero ONNX model will use in Phase 1.
+package vad
+
+import "github.com/sayhi-captain/voxflow/internal/audio"
+
+// Block is one 512-sample (32 ms) block for one session.
+type Block struct {
+	Session    uint32
+	PtsSamples int64
+	Samples    []int16
+}
+
+// EventKind is the edge produced by a block, if any.
+type EventKind uint8
+
+const (
+	EventNone EventKind = iota
+	EventSpeechStart
+	EventSpeechEnd
+)
+
+// Result is the per-block outcome. EventTs is the acoustic timestamp: for
+// SpeechEnd it is the end of the last speech block, not the decision time
+// (PtsSamples+len of the block that triggered it), so latency metrics always
+// reference acoustic truth.
+type Result struct {
+	Session    uint32
+	PtsSamples int64
+	Prob       float32
+	Event      EventKind
+	EventTs    int64
+	Speaking   bool
+}
+
+// Engine is the tick-batched interface from design 6.1: one block per active
+// session per 32 ms tick. The returned slice is owned by the engine and valid
+// until the next ProcessTick call. Engines are not safe for concurrent use;
+// each shard goroutine owns one.
+type Engine interface {
+	ProcessTick(batch []Block) []Result
+	// Release drops per-session state (hangup).
+	Release(session uint32)
+}
+
+// Model scores blocks with a speech probability. Implementations may carry
+// per-session state (Silero's LSTM) and must be allocation-free per call.
+type Model interface {
+	Probs(batch []Block, out []float32)
+	Release(session uint32)
+}
+
+// Config are the hysteresis parameters (design Appendix B).
+type Config struct {
+	PosThreshold float32
+	NegThreshold float32
+	MinSilenceMs int
+}
+
+// DefaultConfig matches Appendix B with a 64 ms hangover.
+func DefaultConfig() Config {
+	return Config{PosThreshold: 0.5, NegThreshold: 0.35, MinSilenceMs: 64}
+}
+
+const blockMs = audio.VADBlock * 1000 / audio.SampleRate // 32

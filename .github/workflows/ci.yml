@@ -1,0 +1,59 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: gofmt
+        run: make fmt-check
+      - name: vet
+        run: make vet
+      - name: unit tests (race)
+        run: make race
+      - name: allocation guards
+        run: make bench-allocs
+
+  tier-a-smoke:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Tier-A smoke (mock providers, real clock)
+        env:
+          VOXFLOW_SMOKE_SESSIONS: "50"
+          VOXFLOW_SMOKE_SECONDS: "5"
+          VOXFLOW_SMOKE_OUT: ${{ github.workspace }}/out/smoke.json
+        run: make smoke
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke
+          path: out/smoke.json
+
+  baseline:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Fixed-silence baseline on synthetic pause set
+        run: |
+          go run ./cmd/synthpause -out out/pause-set -n 120 -seed 1
+          go run ./cmd/replay -dataset out/pause-set/manifest.json -out out/baseline-fixed500 -fixed-ms 500
+      - uses: actions/upload-artifact@v4
+        with:
+          name: baseline-fixed500
+          path: out/baseline-fixed500

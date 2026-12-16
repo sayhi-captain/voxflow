@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sayhi-captain/voxflow/eval/schema/annotation.schema.json",
+  "title": "voxflow annotation",
+  "description": "Ground truth for one audio file (design 7.3/7.4). All times are milliseconds from the first sample.",
+  "type": "object",
+  "required": ["audio", "lang", "spans"],
+  "additionalProperties": false,
+  "properties": {
+    "audio": {
+      "type": "string",
+      "description": "WAV path relative to this annotation file. 16 kHz mono PCM16."
+    },
+    "lang": { "type": "string", "description": "BCP-47 tag, e.g. en-US." },
+    "spans": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["type", "start_ms", "end_ms"],
+        "additionalProperties": false,
+        "properties": {
+          "type": { "enum": ["eot", "pause", "backchannel", "interrupt", "noise"] },
+          "start_ms": { "type": "integer", "minimum": 0 },
+          "end_ms": { "type": "integer", "minimum": 0 },
+          "text": { "type": "string" }
+        }
+      }
+    }
+  }
+}
