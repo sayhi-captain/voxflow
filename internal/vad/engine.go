@@ -40,35 +40,43 @@ func blockPeakDB(samples []int16) float64 {
 func (t *tracker) step(cfg Config, hangoverBlocks, minSpeechBlocks int, pts int64, p float32, db float64) (ev EventKind, ts int64, speechMs, peakDB float64) {
 	blockEnd := pts + audio.VADBlock
 	if !t.speaking {
-		if p < cfg.PosThreshold {
-			if t.pendingBlocks == 0 || p < cfg.NegThreshold {
-				t.pendingBlocks = 0
-				return EventNone, 0, 0, 0
-			}
-			// Keep onset alive across a brief syllable dip within hysteresis band.
-			if db > t.pendingPeakDB {
-				t.pendingPeakDB = db
-			}
-			return EventNone, 0, 0, 0
-		}
-		if t.pendingBlocks == 0 {
-			t.pendingStart = pts
-			t.pendingPeakDB = db
-		} else if db > t.pendingPeakDB {
-			t.pendingPeakDB = db
-		}
-		t.pendingBlocks++
-		if t.pendingBlocks < minSpeechBlocks {
-			return EventNone, 0, 0, 0
-		}
-		t.pendingBlocks = 0
-		t.speaking = true
-		t.silentBlocks = 0
-		t.speechStart = t.pendingStart
-		t.lastSpeechEnd = blockEnd
-		t.peakDB = t.pendingPeakDB
-		return EventSpeechStart, t.pendingStart, 0, 0
+		return t.stepSilent(cfg, minSpeechBlocks, pts, blockEnd, p, db)
 	}
+	return t.stepSpeaking(cfg, hangoverBlocks, blockEnd, p, db)
+}
+
+func (t *tracker) stepSilent(cfg Config, minSpeechBlocks int, pts, blockEnd int64, p float32, db float64) (EventKind, int64, float64, float64) {
+	if p < cfg.PosThreshold {
+		if t.pendingBlocks == 0 || p < cfg.NegThreshold {
+			t.pendingBlocks = 0
+			return EventNone, 0, 0, 0
+		}
+		// Keep onset alive across a brief syllable dip within hysteresis band.
+		if db > t.pendingPeakDB {
+			t.pendingPeakDB = db
+		}
+		return EventNone, 0, 0, 0
+	}
+	if t.pendingBlocks == 0 {
+		t.pendingStart = pts
+		t.pendingPeakDB = db
+	} else if db > t.pendingPeakDB {
+		t.pendingPeakDB = db
+	}
+	t.pendingBlocks++
+	if t.pendingBlocks < minSpeechBlocks {
+		return EventNone, 0, 0, 0
+	}
+	t.pendingBlocks = 0
+	t.speaking = true
+	t.silentBlocks = 0
+	t.speechStart = t.pendingStart
+	t.lastSpeechEnd = blockEnd
+	t.peakDB = t.pendingPeakDB
+	return EventSpeechStart, t.pendingStart, 0, 0
+}
+
+func (t *tracker) stepSpeaking(cfg Config, hangoverBlocks int, blockEnd int64, p float32, db float64) (EventKind, int64, float64, float64) {
 	if p >= cfg.NegThreshold {
 		t.silentBlocks = 0
 		t.lastSpeechEnd = blockEnd

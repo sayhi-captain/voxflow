@@ -193,6 +193,123 @@ func (l *LLM) buildRequest(ctx context.Context, endpoint, cacheKey string, msgs 
 	return hr, thinkingParam, nil
 }
 
+type streamTiming struct {
+	mu             sync.Mutex
+	t0             time.Time
+	connStart      time.Time
+	reasoningStart time.Time
+	stage          string
+	tm             Timing
+}
+
+func newStreamTiming(tags state.Tags, dialect Dialect, model string) *streamTiming {
+	return &streamTiming{
+		t0:    time.Now(),
+		stage: "llm_headers",
+		tm: Timing{
+			Tags:    tags,
+			Dialect: dialect,
+			Model:   model,
+		},
+	}
+}
+
+func (st *streamTiming) setThinkingParam(p string) {
+	st.mu.Lock()
+	st.tm.ThinkingParam = p
+	st.mu.Unlock()
+}
+
+func (st *streamTiming) setErr(err error) {
+	st.mu.Lock()
+	st.tm.Err = err
+	st.mu.Unlock()
+}
+
+func (st *streamTiming) setStage(stage string) {
+	st.mu.Lock()
+	st.stage = stage
+	st.mu.Unlock()
+}
+
+func (st *streamTiming) recordHeaders(status int) {
+	st.mu.Lock()
+	st.tm.Headers = time.Since(st.t0)
+	st.tm.Status = status
+	st.mu.Unlock()
+}
+
+func (st *streamTiming) recordReasoning() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.tm.ReasoningSeen {
+		return false
+	}
+	st.tm.ReasoningSeen = true
+	st.reasoningStart = time.Now()
+	st.stage = "llm_reasoning"
+	return true
+}
+
+func (st *streamTiming) recordContent() time.Duration {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.tm.FirstToken != 0 {
+		return 0
+	}
+	st.tm.FirstToken = time.Since(st.t0)
+	st.stage = "llm_stream"
+	if st.tm.ReasoningSeen && st.tm.ReasoningTime == 0 && !st.reasoningStart.IsZero() {
+		st.tm.ReasoningTime = time.Since(st.reasoningStart)
+	}
+	return st.tm.ReasoningTime
+}
+
+func (st *streamTiming) markCompleted() time.Duration {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.tm.CompletedOK = true
+	return st.tm.ReasoningTime
+}
+
+func (st *streamTiming) clientTrace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		GetConn: func(string) {
+			st.mu.Lock()
+			st.connStart = time.Now()
+			st.mu.Unlock()
+		},
+		GotConn: func(i httptrace.GotConnInfo) {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			st.tm.ReusedConn = i.Reused
+			if !i.Reused {
+				st.tm.Connect = time.Since(st.connStart)
+			}
+		},
+	}
+}
+
+func (st *streamTiming) report(ctx context.Context, onTiming func(Timing)) {
+	if onTiming == nil {
+		return
+	}
+	st.mu.Lock()
+	if st.tm.ReasoningSeen && st.tm.ReasoningTime == 0 && !st.reasoningStart.IsZero() {
+		st.tm.ReasoningTime = time.Since(st.reasoningStart)
+	}
+	if ctx.Err() != nil && !st.tm.CompletedOK {
+		st.tm.CancelStage = st.stage
+		if st.tm.Err == nil {
+			st.tm.Err = ctx.Err()
+		}
+	}
+	st.tm.Total = time.Since(st.t0)
+	out := st.tm
+	st.mu.Unlock()
+	onTiming(out)
+}
+
 func (l *LLM) stream(ctx context.Context, tags state.Tags, endpoint, cacheKey string, msgs []chatMessage, sink func(provider.LLMChunk)) {
 	emit := func(c provider.LLMChunk) {
 		if ctx.Err() == nil {
@@ -200,89 +317,53 @@ func (l *LLM) stream(ctx context.Context, tags state.Tags, endpoint, cacheKey st
 		}
 	}
 
-	tm := Timing{
-		Tags:    tags,
-		Dialect: l.thinking.Dialect(),
-		Model:   l.cfg.Model,
-	}
-	t0 := time.Now()
-	var (
-		mu             sync.Mutex
-		connStart      time.Time
-		reasoningStart time.Time
-		stage          = "llm_headers"
-	)
+	st := newStreamTiming(tags, l.thinking.Dialect(), l.cfg.Model)
+	defer st.report(ctx, l.cfg.OnTiming)
 
-	if l.cfg.OnTiming != nil {
-		defer func() {
-			mu.Lock()
-			if tm.ReasoningSeen && tm.ReasoningTime == 0 && !reasoningStart.IsZero() {
-				tm.ReasoningTime = time.Since(reasoningStart)
-			}
-			if ctx.Err() != nil && !tm.CompletedOK {
-				tm.CancelStage = stage
-				if tm.Err == nil {
-					tm.Err = ctx.Err()
-				}
-			}
-			tm.Total = time.Since(t0)
-			out := tm
-			mu.Unlock()
-			l.cfg.OnTiming(out)
-		}()
+	resp, err := l.doWithRetry(ctx, endpoint, cacheKey, msgs, st)
+	if err != nil {
+		emit(provider.LLMChunk{Err: err})
+		return
 	}
+	if resp == nil {
+		return
+	}
+	defer resp.Body.Close()
 
-	var resp *http.Response
+	st.setStage("llm_stream")
+
+	body, closeBody, err := openResponseBody(resp)
+	if err != nil {
+		st.setErr(err)
+		emit(provider.LLMChunk{Err: fmt.Errorf("openai: gzip: %w", err)})
+		return
+	}
+	defer closeBody()
+
+	readSSEStream(ctx, body, st, emit)
+}
+
+func (l *LLM) doWithRetry(ctx context.Context, endpoint, cacheKey string, msgs []chatMessage, st *streamTiming) (*http.Response, error) {
 	const maxAttempts = 3
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		hr, thinkingParam, err := l.buildRequest(ctx, endpoint, cacheKey, msgs)
+		st.setThinkingParam(thinkingParam)
 		if err != nil {
-			mu.Lock()
-			tm.ThinkingParam = thinkingParam
-			tm.Err = err
-			mu.Unlock()
-			emit(provider.LLMChunk{Err: fmt.Errorf("openai: %w", err)})
-			return
+			st.setErr(err)
+			return nil, fmt.Errorf("openai: %w", err)
 		}
-		mu.Lock()
-		tm.ThinkingParam = thinkingParam
-		mu.Unlock()
-
 		if l.cfg.OnTiming != nil {
-			trace := &httptrace.ClientTrace{
-				GetConn: func(string) {
-					mu.Lock()
-					connStart = time.Now()
-					mu.Unlock()
-				},
-				GotConn: func(i httptrace.GotConnInfo) {
-					mu.Lock()
-					defer mu.Unlock()
-					tm.ReusedConn = i.Reused
-					if !i.Reused {
-						tm.Connect = time.Since(connStart)
-					}
-				},
-			}
-			hr = hr.WithContext(httptrace.WithClientTrace(hr.Context(), trace))
+			hr = hr.WithContext(httptrace.WithClientTrace(hr.Context(), st.clientTrace()))
 		}
 
 		r, err := l.cfg.Client.Do(hr)
 		if err != nil {
-			mu.Lock()
-			tm.Err = err
-			mu.Unlock()
-			emit(provider.LLMChunk{Err: fmt.Errorf("openai: %w", err)})
-			return
+			st.setErr(err)
+			return nil, fmt.Errorf("openai: %w", err)
 		}
-		mu.Lock()
-		tm.Headers = time.Since(t0)
-		tm.Status = r.StatusCode
-		mu.Unlock()
-
+		st.recordHeaders(r.StatusCode)
 		if r.StatusCode == http.StatusOK {
-			resp = r
-			break
+			return r, nil
 		}
 
 		b, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
@@ -296,38 +377,26 @@ func (l *LLM) stream(ctx context.Context, tags state.Tags, endpoint, cacheKey st
 		}
 
 		reqErr := fmt.Errorf("openai: %s: %s", r.Status, errBody)
-		mu.Lock()
-		tm.Err = reqErr
-		mu.Unlock()
-		emit(provider.LLMChunk{Err: reqErr})
-		return
+		st.setErr(reqErr)
+		return nil, reqErr
 	}
+	return nil, nil
+}
 
-	if resp == nil {
-		return
-	}
-	defer resp.Body.Close()
-
-	mu.Lock()
-	stage = "llm_stream"
-	mu.Unlock()
-
-	var body io.Reader = resp.Body
+func openResponseBody(resp *http.Response) (io.Reader, func(), error) {
 	if resp.Header.Get("Content-Encoding") == "gzip" && !resp.Uncompressed {
 		// We asked for identity, but a server may compress anyway; Go only
 		// decodes transparently when it set the header itself.
 		zr, err := gzip.NewReader(resp.Body)
 		if err != nil {
-			mu.Lock()
-			tm.Err = err
-			mu.Unlock()
-			emit(provider.LLMChunk{Err: fmt.Errorf("openai: gzip: %w", err)})
-			return
+			return nil, func() {}, err
 		}
-		defer zr.Close()
-		body = zr
+		return zr, func() { _ = zr.Close() }, nil
 	}
+	return resp.Body, func() {}, nil
+}
 
+func readSSEStream(ctx context.Context, body io.Reader, st *streamTiming, emit func(provider.LLMChunk)) {
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
 	finished := false
@@ -338,11 +407,7 @@ func (l *LLM) stream(ctx context.Context, tags state.Tags, endpoint, cacheKey st
 		}
 		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if payload == "[DONE]" {
-			mu.Lock()
-			tm.CompletedOK = true
-			reasoningDur := tm.ReasoningTime
-			mu.Unlock()
-			emit(provider.LLMChunk{Final: true, ReasoningDur: reasoningDur})
+			emit(provider.LLMChunk{Final: true, ReasoningDur: st.markCompleted()})
 			return
 		}
 		var ck chatChunk
@@ -351,67 +416,46 @@ func (l *LLM) stream(ctx context.Context, tags state.Tags, endpoint, cacheKey st
 		}
 		if ck.Error != nil {
 			streamErr := fmt.Errorf("openai: %s", ck.Error.Message)
-			mu.Lock()
-			tm.Err = streamErr
-			mu.Unlock()
+			st.setErr(streamErr)
 			emit(provider.LLMChunk{Err: streamErr})
 			return
 		}
-		for _, ch := range ck.Choices {
-			if ch.Delta.ReasoningContent != "" {
-				firstReasoning := false
-				mu.Lock()
-				if !tm.ReasoningSeen {
-					tm.ReasoningSeen = true
-					reasoningStart = time.Now()
-					stage = "llm_reasoning"
-					firstReasoning = true
-				}
-				mu.Unlock()
-				if firstReasoning {
-					emit(provider.LLMChunk{Reasoning: true})
-				}
-			}
-			if ch.Delta.Content != "" {
-				var reasoningDur time.Duration
-				mu.Lock()
-				if tm.FirstToken == 0 {
-					tm.FirstToken = time.Since(t0)
-					stage = "llm_stream"
-					if tm.ReasoningSeen && tm.ReasoningTime == 0 && !reasoningStart.IsZero() {
-						tm.ReasoningTime = time.Since(reasoningStart)
-					}
-					reasoningDur = tm.ReasoningTime
-				}
-				mu.Unlock()
-				emit(provider.LLMChunk{Text: ch.Delta.Content, ReasoningDur: reasoningDur})
-			}
-			if ch.FinishReason != nil {
-				finished = true
-			}
+		if emitChoices(&ck, st, emit) {
+			finished = true
 		}
 	}
 
+	finishSSEStream(ctx, finished, sc.Err(), st, emit)
+}
+
+func emitChoices(ck *chatChunk, st *streamTiming, emit func(provider.LLMChunk)) bool {
+	finished := false
+	for _, ch := range ck.Choices {
+		if ch.Delta.ReasoningContent != "" && st.recordReasoning() {
+			emit(provider.LLMChunk{Reasoning: true})
+		}
+		if ch.Delta.Content != "" {
+			emit(provider.LLMChunk{Text: ch.Delta.Content, ReasoningDur: st.recordContent()})
+		}
+		if ch.FinishReason != nil {
+			finished = true
+		}
+	}
+	return finished
+}
+
+func finishSSEStream(ctx context.Context, finished bool, scanErr error, st *streamTiming, emit func(provider.LLMChunk)) {
 	switch {
 	case ctx.Err() != nil:
-		mu.Lock()
-		tm.Err = ctx.Err()
-		mu.Unlock()
+		st.setErr(ctx.Err())
 	case finished:
-		mu.Lock()
-		tm.CompletedOK = true
-		reasoningDur := tm.ReasoningTime
-		mu.Unlock()
-		emit(provider.LLMChunk{Final: true, ReasoningDur: reasoningDur})
+		emit(provider.LLMChunk{Final: true, ReasoningDur: st.markCompleted()})
 	default:
-		err := sc.Err()
-		if err == nil {
-			err = io.ErrUnexpectedEOF
+		if scanErr == nil {
+			scanErr = io.ErrUnexpectedEOF
 		}
-		streamErr := fmt.Errorf("openai: stream ended early: %w", err)
-		mu.Lock()
-		tm.Err = streamErr
-		mu.Unlock()
+		streamErr := fmt.Errorf("openai: stream ended early: %w", scanErr)
+		st.setErr(streamErr)
 		emit(provider.LLMChunk{Err: streamErr})
 	}
 }

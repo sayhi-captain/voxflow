@@ -60,6 +60,39 @@ type Capabilities struct {
 	TTS      string // e.g. "cartesia/sonic-3"
 }
 
+// StrategyAttrs returns non-empty strategy fields as structured log attributes.
+func (c Capabilities) StrategyAttrs() []slog.Attr {
+	attrs := make([]slog.Attr, 0, 4)
+	if c.VAD != "" {
+		attrs = append(attrs, slog.String("vad_strategy", c.VAD))
+	}
+	if c.Endpoint != "" {
+		attrs = append(attrs, slog.String("endpoint_strategy", c.Endpoint))
+	}
+	if c.BargeIn != "" {
+		attrs = append(attrs, slog.String("barge_in_strategy", c.BargeIn))
+	}
+	if c.Intent != "" {
+		attrs = append(attrs, slog.String("intent_strategy", c.Intent))
+	}
+	return attrs
+}
+
+// LogAttrs returns all non-empty capability fields as structured log attributes.
+func (c Capabilities) LogAttrs() []slog.Attr {
+	attrs := c.StrategyAttrs()
+	if c.ASR != "" {
+		attrs = append(attrs, slog.String("asr_cap", c.ASR))
+	}
+	if c.LLM != "" {
+		attrs = append(attrs, slog.String("llm_cap", c.LLM))
+	}
+	if c.TTS != "" {
+		attrs = append(attrs, slog.String("tts_cap", c.TTS))
+	}
+	return attrs
+}
+
 // Deps are the collaborators of one session.
 type Deps struct {
 	ID     uint32
@@ -337,49 +370,15 @@ func (s *Session) OnVAD(r vad.Result) {
 func (s *Session) OnASR(r provider.ASRResult) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || !s.started || r.Text == "" {
+	if s.shouldIgnoreASRLocked(r) {
 		return
-	}
-	if s.m.State() == state.Speaking {
-		return
-	}
-	if s.d.RequireText && s.m.State() == state.Listening {
-		if s.now() < s.echoGuardUntil && !s.userSpeaking {
-			// Delayed echo trailing out of ASR right after TTSCompleted.
-			return
-		}
-		if !s.userSpeaking && !s.spokeThisTurn && !r.Final {
-			// Drop stray interim results when no user speech has been detected
-			// yet in this turn (prevents delayed echo from polluting s.interim).
-			return
-		}
 	}
 	if s.d.RequireText && s.m.State() == state.Thinking {
-		if !s.speechInThinking {
-			// Trailing ASR result from the already-committed utterance.
-			return
-		}
 		s.lateContinuationLocked()
 	}
 	s.silenceTimeouts = 0
 	now := s.now()
-	typ := telemetry.ASRPartial
-	if r.Final {
-		typ = telemetry.ASRFinal
-		s.finals = append(s.finals, r.Text)
-		s.interim = ""
-		if s.d.RequireText && s.m.State() == state.Listening && !s.userSpeaking {
-			// ASR confirmed real speech even when energy VAD missed quiet
-			// speech or after an earlier empty_transcript discard: arm
-			// endpointing so the utterance is never stranded in s.finals.
-			s.spokeThisTurn = true
-			s.pendingEnd = true
-			s.endTs = now
-			s.d.Policy.OnSpeechEnd(now)
-		}
-	} else {
-		s.interim = r.Text
-	}
+	typ := s.recordASRTextLocked(r, now)
 	s.updatePolicyTextLocked()
 	payload := map[string]any{"text": r.Text}
 	if r.Language != "" {
@@ -389,6 +388,52 @@ func (s *Session) OnASR(r provider.ASRResult) {
 		payload["conf"] = r.Confidence
 	}
 	s.emit(typ, now, 0, 0, payload)
+}
+
+func (s *Session) shouldIgnoreASRLocked(r provider.ASRResult) bool {
+	if s.closed || !s.started || r.Text == "" || s.m.State() == state.Speaking {
+		return true
+	}
+	if !s.d.RequireText {
+		return false
+	}
+	switch s.m.State() {
+	case state.Listening:
+		if s.now() < s.echoGuardUntil && !s.userSpeaking {
+			// Delayed echo trailing out of ASR right after TTSCompleted.
+			return true
+		}
+		if !s.userSpeaking && !s.spokeThisTurn && !r.Final {
+			// Drop stray interim results when no user speech has been detected
+			// yet in this turn (prevents delayed echo from polluting s.interim).
+			return true
+		}
+	case state.Thinking:
+		if !s.speechInThinking {
+			// Trailing ASR result from the already-committed utterance.
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) recordASRTextLocked(r provider.ASRResult, now int64) telemetry.EventType {
+	if !r.Final {
+		s.interim = r.Text
+		return telemetry.ASRPartial
+	}
+	s.finals = append(s.finals, r.Text)
+	s.interim = ""
+	if s.d.RequireText && s.m.State() == state.Listening && !s.userSpeaking {
+		// ASR confirmed real speech even when energy VAD missed quiet
+		// speech or after an earlier empty_transcript discard: arm
+		// endpointing so the utterance is never stranded in s.finals.
+		s.spokeThisTurn = true
+		s.pendingEnd = true
+		s.endTs = now
+		s.d.Policy.OnSpeechEnd(now)
+	}
+	return telemetry.ASRFinal
 }
 
 func (s *Session) peekUserTextLocked() string {
@@ -420,26 +465,10 @@ func (s *Session) Tick() {
 		return
 	}
 	now := s.now()
-
-	if s.m.State() == state.Listening {
-		switch {
-		case s.pendingEnd && !s.userSpeaking && now-s.endTs >= s.tTrigger:
-			_, _ = s.m.Apply(state.SilenceTrigger)
-			finalize = true
-		case !s.pendingEnd && !s.userSpeaking && !s.spokeThisTurn && now-s.turnOpenedAt >= s.noSpeech:
-			s.emit(telemetry.UserSilenceTimeout, now, 0, 0, nil)
-			if s.d.RequireText {
-				s.silenceTimeouts++
-				if s.d.MaxSilenceTimeouts > 0 && s.silenceTimeouts >= s.d.MaxSilenceTimeouts {
-					s.requestHangupLocked("silence_timeout")
-				} else {
-					s.turnOpenedAt = now // live: nothing to answer; just re-arm the timeout
-				}
-			} else {
-				s.commitLocked(now, s.turnOpenedAt, "no_speech", state.NoSpeechTimeout)
-			}
-		}
-	} else if s.m.State() == state.EvaluatingEOU {
+	switch s.m.State() {
+	case state.Listening:
+		finalize = s.tickListeningLocked(now)
+	case state.EvaluatingEOU:
 		if d := s.d.Policy.Tick(now); d.Commit {
 			s.pendingEnd = false
 			s.commitLocked(now, d.SpeechEndTs, "silence", state.CommitReady)
@@ -452,6 +481,34 @@ func (s *Session) Tick() {
 	if finalize && asr != nil {
 		_ = asr.Finalize(context.Background())
 	}
+}
+
+func (s *Session) tickListeningLocked(now int64) bool {
+	if s.userSpeaking {
+		return false
+	}
+	if s.pendingEnd && now-s.endTs >= s.tTrigger {
+		_, _ = s.m.Apply(state.SilenceTrigger)
+		return true
+	}
+	if !s.pendingEnd && !s.spokeThisTurn && now-s.turnOpenedAt >= s.noSpeech {
+		s.handleNoSpeechTimeoutLocked(now)
+	}
+	return false
+}
+
+func (s *Session) handleNoSpeechTimeoutLocked(now int64) {
+	s.emit(telemetry.UserSilenceTimeout, now, 0, 0, nil)
+	if !s.d.RequireText {
+		s.commitLocked(now, s.turnOpenedAt, "no_speech", state.NoSpeechTimeout)
+		return
+	}
+	s.silenceTimeouts++
+	if s.d.MaxSilenceTimeouts > 0 && s.silenceTimeouts >= s.d.MaxSilenceTimeouts {
+		s.requestHangupLocked("silence_timeout")
+		return
+	}
+	s.turnOpenedAt = now // live: nothing to answer; just re-arm the timeout
 }
 
 // ---- commit and generation -------------------------------------------------
@@ -510,19 +567,7 @@ func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.T
 	hasPartial := s.interim != ""
 	text := s.peekUserTextLocked()
 	if s.d.RequireText && text == "" && trig == state.CommitReady {
-		// Noise, or a transcript that never arrived: nothing to answer. Go back
-		// to listening on the same user turn.
-		s.discardedEmpty++
-		s.emit(telemetry.TurnEvaluated, now, 0, 0, map[string]any{"discarded": "empty_transcript"})
-		if s.d.Log != nil {
-			s.d.Log.LogAttrs(context.Background(), slog.LevelWarn, "turn_discarded",
-				slog.Uint64("turn", s.id.Turn()),
-				slog.String("reason", "empty_transcript"),
-				slog.Float64("speech_ms", round1(s.lastSpeechMs)),
-				slog.Int64("audio_sample", now),
-			)
-		}
-		_, _ = s.m.Apply(state.SpeechResumed)
+		s.discardEmptyTurnLocked(now)
 		return
 	}
 	if _, err := s.m.Apply(trig); err != nil {
@@ -548,27 +593,46 @@ func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.T
 	s.emit(telemetry.TurnCommitted, now, gen, s1, map[string]any{
 		"arm": s.d.Cfg.Endpoint.Arm, "reason": reason, "speech_end_ts": speechEnd,
 	})
-	if s.genLog != nil {
-		attrs := []slog.Attr{
-			slog.String("arm", s.d.Cfg.Endpoint.Arm),
-		}
-		if s.d.Caps.VAD != "" {
-			attrs = append(attrs, slog.String("vad_strategy", s.d.Caps.VAD))
-		}
-		if s.d.Caps.Endpoint != "" {
-			attrs = append(attrs, slog.String("endpoint_strategy", s.d.Caps.Endpoint))
-		}
-		attrs = append(attrs,
-			slog.String("reason", reason),
-			slog.Float64("endpoint_ms", round1(s1)),
-			slog.String("text", text),
-			slog.Bool("has_partial", hasPartial),
-			slog.Int64("audio_sample", now),
-			slog.Float64("audio_ms", round1(clock.SamplesToMs(now))),
-		)
-		s.genLog.LogAttrs(s.genCtx, slog.LevelInfo, "turn_committed", attrs...)
-	}
+	s.logTurnCommittedLocked(now, reason, text, s1, hasPartial)
 	s.route = s.d.Clock.AfterFunc(s.routeDur, func() { s.onRoute(gen) })
+}
+
+func (s *Session) discardEmptyTurnLocked(now int64) {
+	// Noise, or a transcript that never arrived: nothing to answer. Go back
+	// to listening on the same user turn.
+	s.discardedEmpty++
+	s.emit(telemetry.TurnEvaluated, now, 0, 0, map[string]any{"discarded": "empty_transcript"})
+	if s.d.Log != nil {
+		s.d.Log.LogAttrs(context.Background(), slog.LevelWarn, "turn_discarded",
+			slog.Uint64("turn", s.id.Turn()),
+			slog.String("reason", "empty_transcript"),
+			slog.Float64("speech_ms", round1(s.lastSpeechMs)),
+			slog.Int64("audio_sample", now),
+		)
+	}
+	_, _ = s.m.Apply(state.SpeechResumed)
+}
+
+func (s *Session) logTurnCommittedLocked(now int64, reason, text string, endpointMs float64, hasPartial bool) {
+	if s.genLog == nil {
+		return
+	}
+	attrs := []slog.Attr{slog.String("arm", s.d.Cfg.Endpoint.Arm)}
+	if s.d.Caps.VAD != "" {
+		attrs = append(attrs, slog.String("vad_strategy", s.d.Caps.VAD))
+	}
+	if s.d.Caps.Endpoint != "" {
+		attrs = append(attrs, slog.String("endpoint_strategy", s.d.Caps.Endpoint))
+	}
+	attrs = append(attrs,
+		slog.String("reason", reason),
+		slog.Float64("endpoint_ms", round1(endpointMs)),
+		slog.String("text", text),
+		slog.Bool("has_partial", hasPartial),
+		slog.Int64("audio_sample", now),
+		slog.Float64("audio_ms", round1(clock.SamplesToMs(now))),
+	)
+	s.genLog.LogAttrs(s.genCtx, slog.LevelInfo, "turn_committed", attrs...)
 }
 
 func (s *Session) onRoute(gen uint64) {
@@ -626,16 +690,38 @@ func (s *Session) onLLM(gen uint64, c provider.LLMChunk) {
 
 // onLLMStream is the live path: chunk deltas into sentences and stream them
 // into one TTS context.
+type llmStreamPlan struct {
+	chunks   []string
+	ttsIn    provider.TTSInput
+	needOpen bool
+	ctx      context.Context
+	req      provider.TTSRequest
+}
+
 func (s *Session) onLLMStream(gen uint64, c provider.LLMChunk) {
 	s.mu.Lock()
-	if s.closed || !s.id.AcceptAgent(gen) {
-		s.mu.Unlock()
+	plan, ok := s.consumeLLMChunkLocked(gen, c)
+	s.mu.Unlock()
+	if !ok {
 		return
+	}
+	in := plan.ttsIn
+	if plan.needOpen {
+		in = s.ensureTTSOpen(gen, plan.ctx, plan.req)
+	}
+	if in == nil {
+		return
+	}
+	s.pushTTSChunks(gen, plan.ctx, in, plan.chunks, c.Final)
+}
+
+func (s *Session) consumeLLMChunkLocked(gen uint64, c provider.LLMChunk) (llmStreamPlan, bool) {
+	if s.closed || !s.id.AcceptAgent(gen) {
+		return llmStreamPlan{}, false
 	}
 	if c.Err != nil {
 		s.failGenLocked(gen, "llm", c.Err)
-		s.mu.Unlock()
-		return
+		return llmStreamPlan{}, false
 	}
 	now := s.now()
 	if c.Reasoning && !s.llmSeen {
@@ -645,14 +731,10 @@ func (s *Session) onLLMStream(gen uint64, c provider.LLMChunk) {
 		s.llmReasoningMs = float64(c.ReasoningDur.Microseconds()) / 1000.0
 	}
 	if c.Reasoning && c.Text == "" && !c.Final && !c.EndCall {
-		s.mu.Unlock()
-		return
-	}
-	if c.EndCall {
-		s.endCallPending = true
+		return llmStreamPlan{}, false
 	}
 	clean, foundMarker := s.stripEndCallMarkerLocked(c.Text, c.Final)
-	if foundMarker {
+	if c.EndCall || foundMarker {
 		s.endCallPending = true
 	}
 	if !s.llmSeen && clean != "" {
@@ -671,89 +753,99 @@ func (s *Session) onLLMStream(gen uint64, c provider.LLMChunk) {
 			if s.endCallPending {
 				// Model requested hangup with no extra spoken text.
 				s.requestHangupLocked("agent_hangup")
-				s.mu.Unlock()
-				return
+				return llmStreamPlan{}, false
 			}
 			s.failGenLocked(gen, "llm", errEmptyReply)
-			s.mu.Unlock()
-			return
+			return llmStreamPlan{}, false
 		}
 	}
-	in := s.ttsIn
-	needOpen := in == nil && len(chunks) > 0
-	ctx := s.genCtx
-	req := provider.TTSRequest{Tags: state.Tags{Session: s.d.ID, TurnID: s.id.Turn(), GenID: gen}}
-	s.mu.Unlock()
+	return llmStreamPlan{
+		chunks:   chunks,
+		ttsIn:    s.ttsIn,
+		needOpen: s.ttsIn == nil && len(chunks) > 0,
+		ctx:      s.genCtx,
+		req:      provider.TTSRequest{Tags: state.Tags{Session: s.d.ID, TurnID: s.id.Turn(), GenID: gen}},
+	}, true
+}
 
-	if needOpen {
-		opened, err := s.d.STTS.Open(ctx, req, func(a provider.TTSAudio) { s.onTTSStream(gen, a) })
-		s.mu.Lock()
-		if err != nil {
-			s.failGenLocked(gen, "tts", err)
-			s.mu.Unlock()
-			return
-		}
-		if s.closed || !s.id.AcceptAgent(gen) { // cancelled while connecting; ctx cancel stops the adapter
-			s.mu.Unlock()
-			return
-		}
-		s.ttsIn = opened
-		in = opened
-		s.genStage = "tts"
-		s.mu.Unlock()
+func (s *Session) ensureTTSOpen(gen uint64, ctx context.Context, req provider.TTSRequest) provider.TTSInput {
+	opened, err := s.d.STTS.Open(ctx, req, func(a provider.TTSAudio) { s.onTTSStream(gen, a) })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil {
+		s.failGenLocked(gen, "tts", err)
+		return nil
 	}
-	if in == nil {
-		return
+	if s.closed || !s.id.AcceptAgent(gen) { // cancelled while connecting; ctx cancel stops the adapter
+		return nil
 	}
+	s.ttsIn = opened
+	s.genStage = "tts"
+	return opened
+}
+
+func (s *Session) pushTTSChunks(gen uint64, ctx context.Context, in provider.TTSInput, chunks []string, final bool) {
 	for _, ch := range chunks {
-		s.mu.Lock()
-		if s.closed || !s.id.AcceptAgent(gen) {
-			s.mu.Unlock()
-			return
-		}
-		sentNow := s.now()
-		idx := s.chunkIdx
-		s.chunkIdx++
-		var firstSentenceMs float64
-		if idx == 0 {
-			s.firstChunkSentTs = sentNow
-			if s.llmTs > 0 {
-				firstSentenceMs = clock.SamplesToMs(sentNow - s.llmTs)
-			}
-			s.emit(telemetry.TTSRequestSent, sentNow, gen, firstSentenceMs, map[string]any{
-				"chunk_idx":            idx,
-				"chars":                len([]rune(ch)),
-				"s4_first_sentence_ms": firstSentenceMs,
-			})
-		}
-		glog := s.genLog
-		s.mu.Unlock()
-
-		if glog != nil {
-			attrs := []slog.Attr{
-				slog.Int("chunk_idx", idx),
-				slog.Int("chars", len([]rune(ch))),
-			}
-			if idx == 0 {
-				attrs = append(attrs, slog.Float64("s4_first_sentence_ms", round1(firstSentenceMs)))
-			}
-			glog.LogAttrs(ctx, slog.LevelInfo, "tts_request_sent", attrs...)
-		}
-
-		if err := in.Push(ch, false); err != nil {
-			s.mu.Lock()
-			s.failGenLocked(gen, "tts", err)
-			s.mu.Unlock()
+		if !s.pushOneTTSChunk(gen, ctx, in, ch) {
 			return
 		}
 	}
-	if c.Final {
+	if final {
 		if err := in.Push("", true); err != nil {
 			s.mu.Lock()
 			s.failGenLocked(gen, "tts", err)
 			s.mu.Unlock()
 		}
 	}
+}
+
+func (s *Session) pushOneTTSChunk(gen uint64, ctx context.Context, in provider.TTSInput, ch string) bool {
+	s.mu.Lock()
+	if s.closed || !s.id.AcceptAgent(gen) {
+		s.mu.Unlock()
+		return false
+	}
+	idx := s.chunkIdx
+	s.chunkIdx++
+	firstSentenceMs := s.recordTTSChunkSentLocked(gen, idx, len([]rune(ch)))
+	glog := s.genLog
+	s.mu.Unlock()
+
+	if glog != nil {
+		attrs := []slog.Attr{
+			slog.Int("chunk_idx", idx),
+			slog.Int("chars", len([]rune(ch))),
+		}
+		if idx == 0 {
+			attrs = append(attrs, slog.Float64("s4_first_sentence_ms", round1(firstSentenceMs)))
+		}
+		glog.LogAttrs(ctx, slog.LevelInfo, "tts_request_sent", attrs...)
+	}
+	if err := in.Push(ch, false); err != nil {
+		s.mu.Lock()
+		s.failGenLocked(gen, "tts", err)
+		s.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (s *Session) recordTTSChunkSentLocked(gen uint64, idx, chars int) float64 {
+	if idx != 0 {
+		return 0
+	}
+	sentNow := s.now()
+	s.firstChunkSentTs = sentNow
+	var firstSentenceMs float64
+	if s.llmTs > 0 {
+		firstSentenceMs = clock.SamplesToMs(sentNow - s.llmTs)
+	}
+	s.emit(telemetry.TTSRequestSent, sentNow, gen, firstSentenceMs, map[string]any{
+		"chunk_idx":            idx,
+		"chars":                chars,
+		"s4_first_sentence_ms": firstSentenceMs,
+	})
+	return firstSentenceMs
 }
 
 func (s *Session) onTTSStream(gen uint64, a provider.TTSAudio) {
@@ -822,40 +914,9 @@ func (s *Session) PumpFrame() {
 	avail := len(s.pcm)
 
 	if avail >= audio.Frame20ms || (s.ttsDone && avail > 0) {
-		if !s.firstFrame {
-			if _, err := s.m.Apply(state.FirstTTSFrame); err != nil {
-				s.mu.Unlock()
-				return
-			}
-			s.firstFrame = true
-			s.clearUserTextLocked() // anything transcribed so far is stale or echo
-			if !s.userSpeaking {
-				s.pendingEnd = false // discard any noise blip that ended during Thinking
-			}
-			now := s.now()
-			s.firstAudioTs = now
-			e2eMs := clock.SamplesToMs(now - s.speechEndTs)
-			firstSentenceMs := 0.0
-			ttsTTFBMs := clock.SamplesToMs(now - s.llmTs)
-			if s.firstChunkSentTs > 0 {
-				firstSentenceMs = clock.SamplesToMs(s.firstChunkSentTs - s.llmTs)
-				ttsTTFBMs = clock.SamplesToMs(now - s.firstChunkSentTs)
-			}
-			s.emit(telemetry.TTSFirstAudio, now, gen, e2eMs, map[string]any{
-				"s1_endpoint_ms":       clock.SamplesToMs(s.commitTs - s.speechEndTs),
-				"s2_text_ms":           0.0,
-				"s3_route_ms":          clock.SamplesToMs(s.routeTs - s.commitTs),
-				"s4_generate_ms":       clock.SamplesToMs(s.llmTs - s.routeTs),
-				"s4_first_sentence_ms": firstSentenceMs,
-				"s5_tts_ttfb_ms":       ttsTTFBMs,
-				"s5_synth_ms":          clock.SamplesToMs(now - s.llmTs),
-			})
-			if s.genLog != nil {
-				s.genLog.LogAttrs(s.genCtx, slog.LevelInfo, "tts_first_audio",
-					slog.Float64("s5_tts_ttfb_ms", round1(ttsTTFBMs)),
-					slog.Float64("e2e_ms", round1(e2eMs)),
-				)
-			}
+		if !s.firstFrame && !s.onFirstAudioFrameLocked(gen) {
+			s.mu.Unlock()
+			return
 		}
 		n := copy(s.frame[:], s.pcm)
 		for i := n; i < audio.Frame20ms; i++ {
@@ -875,6 +936,44 @@ func (s *Session) PumpFrame() {
 		}
 	}
 	s.mu.Unlock()
+}
+
+func (s *Session) onFirstAudioFrameLocked(gen uint64) bool {
+	if _, err := s.m.Apply(state.FirstTTSFrame); err != nil {
+		return false
+	}
+	s.firstFrame = true
+	s.clearUserTextLocked() // anything transcribed so far is stale or echo
+	if !s.userSpeaking {
+		s.pendingEnd = false // discard any noise blip that ended during Thinking
+	}
+	now := s.now()
+	s.firstAudioTs = now
+	e2eMs := clock.SamplesToMs(now - s.speechEndTs)
+	firstSentenceMs, ttsTTFBMs := s.ttsLatencyMsLocked(now)
+	s.emit(telemetry.TTSFirstAudio, now, gen, e2eMs, map[string]any{
+		"s1_endpoint_ms":       clock.SamplesToMs(s.commitTs - s.speechEndTs),
+		"s2_text_ms":           0.0,
+		"s3_route_ms":          clock.SamplesToMs(s.routeTs - s.commitTs),
+		"s4_generate_ms":       clock.SamplesToMs(s.llmTs - s.routeTs),
+		"s4_first_sentence_ms": firstSentenceMs,
+		"s5_tts_ttfb_ms":       ttsTTFBMs,
+		"s5_synth_ms":          clock.SamplesToMs(now - s.llmTs),
+	})
+	if s.genLog != nil {
+		s.genLog.LogAttrs(s.genCtx, slog.LevelInfo, "tts_first_audio",
+			slog.Float64("s5_tts_ttfb_ms", round1(ttsTTFBMs)),
+			slog.Float64("e2e_ms", round1(e2eMs)),
+		)
+	}
+	return true
+}
+
+func (s *Session) ttsLatencyMsLocked(audioTs int64) (firstSentenceMs, ttsTTFBMs float64) {
+	if s.firstChunkSentTs > 0 {
+		return clock.SamplesToMs(s.firstChunkSentTs - s.llmTs), clock.SamplesToMs(audioTs - s.firstChunkSentTs)
+	}
+	return 0.0, clock.SamplesToMs(audioTs - s.llmTs)
 }
 
 // ---- mock path -------------------------------------------------------------
@@ -927,47 +1026,7 @@ func (s *Session) completeLocked(gen uint64) {
 		s.hist = append(s.hist, provider.Message{Role: "assistant", Content: reply})
 		s.notifyText("agent", reply)
 	}
-	if s.genLog != nil && s.firstAudioTs > 0 {
-		firstSentenceMs := 0.0
-		ttsTTFBMs := clock.SamplesToMs(s.firstAudioTs - s.llmTs)
-		if s.firstChunkSentTs > 0 {
-			firstSentenceMs = clock.SamplesToMs(s.firstChunkSentTs - s.llmTs)
-			ttsTTFBMs = clock.SamplesToMs(s.firstAudioTs - s.firstChunkSentTs)
-		}
-		sumAttrs := make([]slog.Attr, 0, 15)
-		if s.d.Caps.VAD != "" {
-			sumAttrs = append(sumAttrs, slog.String("vad_strategy", s.d.Caps.VAD))
-		}
-		if s.d.Caps.Endpoint != "" {
-			sumAttrs = append(sumAttrs, slog.String("endpoint_strategy", s.d.Caps.Endpoint))
-		}
-		if s.d.Caps.BargeIn != "" {
-			sumAttrs = append(sumAttrs, slog.String("barge_in_strategy", s.d.Caps.BargeIn))
-		}
-		if s.d.Caps.Intent != "" {
-			sumAttrs = append(sumAttrs, slog.String("intent_strategy", s.d.Caps.Intent))
-		}
-		if s.d.Caps.ASR != "" {
-			sumAttrs = append(sumAttrs, slog.String("asr_cap", s.d.Caps.ASR))
-		}
-		if s.d.Caps.LLM != "" {
-			sumAttrs = append(sumAttrs, slog.String("llm_cap", s.d.Caps.LLM))
-		}
-		if s.d.Caps.TTS != "" {
-			sumAttrs = append(sumAttrs, slog.String("tts_cap", s.d.Caps.TTS))
-		}
-		sumAttrs = append(sumAttrs,
-			slog.Float64("e2e_ms", round1(clock.SamplesToMs(s.firstAudioTs-s.speechEndTs))),
-			slog.Float64("s1_endpoint_ms", round1(clock.SamplesToMs(s.commitTs-s.speechEndTs))),
-			slog.Float64("s3_route_ms", round1(clock.SamplesToMs(s.routeTs-s.commitTs))),
-			slog.Float64("s4_llm_ttft_ms", round1(clock.SamplesToMs(s.llmTs-s.routeTs))),
-			slog.Float64("s4_first_sentence_ms", round1(firstSentenceMs)),
-			slog.Float64("s5_tts_ttfb_ms", round1(ttsTTFBMs)),
-			slog.Float64("llm_reasoning_ms", round1(s.llmReasoningMs)),
-			slog.String("agent_text", reply),
-		)
-		s.genLog.LogAttrs(s.genCtx, slog.LevelInfo, "turn_summary", sumAttrs...)
-	}
+	s.logTurnSummaryLocked(reply)
 	s.id.CancelGen(gen)
 	s.genCancel()
 	s.resetGenLocked()
@@ -991,6 +1050,24 @@ func (s *Session) completeLocked(gen uint64) {
 		// Mock baseline keeps speech heard during agent playback carried over.
 		s.spokeThisTurn = s.userSpeaking || s.pendingEnd
 	}
+}
+
+func (s *Session) logTurnSummaryLocked(reply string) {
+	if s.genLog == nil || s.firstAudioTs <= 0 {
+		return
+	}
+	firstSentenceMs, ttsTTFBMs := s.ttsLatencyMsLocked(s.firstAudioTs)
+	sumAttrs := append(s.d.Caps.LogAttrs(),
+		slog.Float64("e2e_ms", round1(clock.SamplesToMs(s.firstAudioTs-s.speechEndTs))),
+		slog.Float64("s1_endpoint_ms", round1(clock.SamplesToMs(s.commitTs-s.speechEndTs))),
+		slog.Float64("s3_route_ms", round1(clock.SamplesToMs(s.routeTs-s.commitTs))),
+		slog.Float64("s4_llm_ttft_ms", round1(clock.SamplesToMs(s.llmTs-s.routeTs))),
+		slog.Float64("s4_first_sentence_ms", round1(firstSentenceMs)),
+		slog.Float64("s5_tts_ttfb_ms", round1(ttsTTFBMs)),
+		slog.Float64("llm_reasoning_ms", round1(s.llmReasoningMs)),
+		slog.String("agent_text", reply),
+	)
+	s.genLog.LogAttrs(s.genCtx, slog.LevelInfo, "turn_summary", sumAttrs...)
 }
 
 // lateContinuationLocked handles user speech after commit but before any

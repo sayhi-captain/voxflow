@@ -76,61 +76,7 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	llm, err := openai.New(openai.Config{
-		APIKey:           string(cfg.LLM.APIKey),
-		Model:            cfg.LLM.Model,
-		BaseURL:          cfg.LLM.BaseURL,
-		Provider:         cfg.LLM.Provider,
-		ExtraBody:        cfg.LLM.ExtraBody,
-		EnableThinking:   cfg.LLM.EnableThinking,
-		AllowCompression: cfg.LLM.AllowCompression,
-		OnTiming: func(t openai.Timing) {
-			lvl := slog.LevelInfo
-			errStr := ""
-			if t.Err != nil {
-				errStr = t.Err.Error()
-				if errors.Is(t.Err, context.Canceled) || errors.Is(t.Err, context.DeadlineExceeded) {
-					lvl = slog.LevelWarn
-				} else {
-					lvl = slog.LevelError
-				}
-			}
-			attrs := []slog.Attr{
-				slog.Int64("call_id", int64(t.Tags.Session)),
-				slog.Uint64("turn", t.Tags.TurnID),
-				slog.Uint64("gen", t.Tags.GenID),
-				slog.String("dialect", string(t.Dialect)),
-				slog.String("model", t.Model),
-				slog.String("thinking_param", t.ThinkingParam),
-				slog.Bool("reused_conn", t.ReusedConn),
-				slog.Int64("connect_ms", t.Connect.Milliseconds()),
-				slog.Int64("headers_ms", t.Headers.Milliseconds()),
-				slog.Bool("reasoning_seen", t.ReasoningSeen),
-				slog.Int64("reasoning_ms", t.ReasoningTime.Milliseconds()),
-				slog.Int64("first_token_ms", t.FirstToken.Milliseconds()),
-				slog.Int64("total_ms", t.Total.Milliseconds()),
-				slog.Int("status", t.Status),
-				slog.Bool("ok", t.CompletedOK),
-			}
-			if t.CancelStage != "" {
-				attrs = append(attrs, slog.String("cancel_stage", t.CancelStage))
-			}
-			if errStr != "" {
-				attrs = append(attrs, slog.String("err", errStr))
-			}
-			log.LogAttrs(ctx, lvl, "llm_timing", attrs...)
-		},
-	})
-	if err != nil {
-		return err
-	}
-	tts, err := cartesia.New(cartesia.Config{
-		APIKey:  string(cfg.TTS.APIKey),
-		VoiceID: cfg.TTS.VoiceID,
-		Model:   cfg.TTS.Model,
-		Version: cfg.TTS.Version,
-		URL:     cfg.TTS.URL,
-	})
+	llm, tts, err := initProviders(ctx, cfg, log)
 	if err != nil {
 		return err
 	}
@@ -151,17 +97,10 @@ func run() error {
 	}
 
 	srv, err := live.New(live.Config{
-		Experiment:      exp,
-		System:          cfg.Session.SystemPrompt,
-		DefaultLanguage: cfg.Session.DefaultLanguage,
-		NewASRWithLang: func(ctx context.Context, lang string) (live.ASR, error) {
-			return deepgram.Dial(ctx, deepgram.Config{
-				APIKey:   string(cfg.ASR.APIKey),
-				Model:    cfg.ASR.Model,
-				Language: lang,
-				URL:      cfg.ASR.URL,
-			})
-		},
+		Experiment:              exp,
+		System:                  cfg.Session.SystemPrompt,
+		DefaultLanguage:         cfg.Session.DefaultLanguage,
+		NewASRWithLang:          newASRFactory(cfg.ASR),
 		LLM:                     llm,
 		TTS:                     tts,
 		NewVADModel:             cfg.NewVADModel,
@@ -184,6 +123,87 @@ func run() error {
 		return err
 	}
 
+	return serveHTTP(ctx, cfg, srv, log, caps, llm.Dialect())
+}
+
+func initProviders(ctx context.Context, cfg config.Config, log *slog.Logger) (*openai.LLM, *cartesia.TTS, error) {
+	llm, err := openai.New(openai.Config{
+		APIKey:           string(cfg.LLM.APIKey),
+		Model:            cfg.LLM.Model,
+		BaseURL:          cfg.LLM.BaseURL,
+		Provider:         cfg.LLM.Provider,
+		ExtraBody:        cfg.LLM.ExtraBody,
+		EnableThinking:   cfg.LLM.EnableThinking,
+		AllowCompression: cfg.LLM.AllowCompression,
+		OnTiming: func(t openai.Timing) {
+			logLLMTiming(ctx, log, t)
+		},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	tts, err := cartesia.New(cartesia.Config{
+		APIKey:  string(cfg.TTS.APIKey),
+		VoiceID: cfg.TTS.VoiceID,
+		Model:   cfg.TTS.Model,
+		Version: cfg.TTS.Version,
+		URL:     cfg.TTS.URL,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return llm, tts, nil
+}
+
+func newASRFactory(asrCfg config.ASRConfig) func(context.Context, string) (live.ASR, error) {
+	return func(ctx context.Context, lang string) (live.ASR, error) {
+		return deepgram.Dial(ctx, deepgram.Config{
+			APIKey:   string(asrCfg.APIKey),
+			Model:    asrCfg.Model,
+			Language: lang,
+			URL:      asrCfg.URL,
+		})
+	}
+}
+
+func logLLMTiming(ctx context.Context, log *slog.Logger, t openai.Timing) {
+	lvl := slog.LevelInfo
+	errStr := ""
+	if t.Err != nil {
+		errStr = t.Err.Error()
+		if errors.Is(t.Err, context.Canceled) || errors.Is(t.Err, context.DeadlineExceeded) {
+			lvl = slog.LevelWarn
+		} else {
+			lvl = slog.LevelError
+		}
+	}
+	attrs := []slog.Attr{
+		slog.Int64("call_id", int64(t.Tags.Session)),
+		slog.Uint64("turn", t.Tags.TurnID),
+		slog.Uint64("gen", t.Tags.GenID),
+		slog.String("dialect", string(t.Dialect)),
+		slog.String("model", t.Model),
+		slog.String("thinking_param", t.ThinkingParam),
+		slog.Bool("reused_conn", t.ReusedConn),
+		slog.Int64("connect_ms", t.Connect.Milliseconds()),
+		slog.Int64("headers_ms", t.Headers.Milliseconds()),
+		slog.Bool("reasoning_seen", t.ReasoningSeen),
+		slog.Int64("reasoning_ms", t.ReasoningTime.Milliseconds()),
+		slog.Int64("first_token_ms", t.FirstToken.Milliseconds()),
+		slog.Int64("total_ms", t.Total.Milliseconds()),
+		slog.Int("status", t.Status),
+		slog.Bool("ok", t.CompletedOK),
+	}
+	if t.CancelStage != "" {
+		attrs = append(attrs, slog.String("cancel_stage", t.CancelStage))
+	}
+	if errStr != "" {
+		attrs = append(attrs, slog.String("err", errStr))
+	}
+	log.LogAttrs(ctx, lvl, "llm_timing", attrs...)
+}
+
+func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, log *slog.Logger, caps session.Capabilities, dialect openai.Dialect) error {
 	static, err := fs.Sub(web.FS, ".")
 	if err != nil {
 		return err
@@ -208,6 +228,22 @@ func run() error {
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServe() }()
+	logListening(ctx, log, cfg, caps, dialect)
+
+	select {
+	case err := <-errc:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	case <-ctx.Done():
+		sctx, c := context.WithTimeout(context.Background(), cfg.ShutdownTimeout())
+		defer c()
+		_ = hs.Shutdown(sctx)
+	}
+	return nil
+}
+
+func logListening(ctx context.Context, log *slog.Logger, cfg config.Config, caps session.Capabilities, dialect openai.Dialect) {
 	log.LogAttrs(ctx, slog.LevelInfo, "voxflow_listening",
 		slog.String("addr", cfg.Server.Addr),
 		slog.String("vad_strategy", caps.VAD),
@@ -221,23 +257,11 @@ func run() error {
 		slog.Int("min_speech_ms", cfg.VAD.MinSpeechMs),
 		slog.Int("vad_min_silence_ms", cfg.VAD.MinSilenceMs),
 		slog.Float64("vad_center_db", cfg.VAD.EnergyCenterDB),
-		slog.String("llm_dialect", string(llm.Dialect())),
+		slog.String("llm_dialect", string(dialect)),
 		slog.String("llm_model", cfg.LLM.Model),
 		slog.String("asr_model", cfg.ASR.Model),
 		slog.String("tts_model", cfg.TTS.Model),
-		slog.String("config_hash", exp.Hash()),
+		slog.String("config_hash", cfg.ExperimentConfig().Hash()),
 		slog.Int("max_calls", cfg.Server.MaxCalls),
 	)
-
-	select {
-	case err := <-errc:
-		if !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-	case <-ctx.Done():
-		sctx, c := context.WithTimeout(context.Background(), cfg.ShutdownTimeout())
-		defer c()
-		_ = hs.Shutdown(sctx)
-	}
-	return nil
 }
