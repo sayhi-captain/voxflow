@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>voxflow live test</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { max-width: 860px; margin: 1.5rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.2rem; margin: 0 0 .25rem; }
+  .row { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; margin: .75rem 0; }
+  button { font: inherit; padding: .5rem 1rem; border-radius: 6px; border: 1px solid #8886; cursor: pointer; }
+  button.primary { background: #2a6df4; color: #fff; border-color: #2a6df4; }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { font-size: .9rem; opacity: .8; }
+  .cols { display: grid; grid-template-columns: 3fr 2fr; gap: 1rem; }
+  @media (max-width: 700px) { .cols { grid-template-columns: 1fr; } }
+  .panel { border: 1px solid #8884; border-radius: 8px; padding: .5rem .75rem; height: 380px; overflow-y: auto; }
+  .msg { margin: .4rem 0; }
+  .msg b { font-size: .75rem; text-transform: uppercase; opacity: .6; display: block; }
+  .msg.agent { color: #1a7f4b; }
+  .ev { font: .75rem ui-monospace, monospace; margin: .1rem 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .note { font-size: .8rem; opacity: .7; }
+  input[type=text] { font: inherit; padding: .35rem; width: 14rem; }
+</style>
+</head>
+<body>
+<h1>voxflow live test client</h1>
+<div class="note">Use headphones: there is no barge-in yet and the agent ignores speech while it is talking.</div>
+<div class="row">
+  <button id="start" class="primary">Start call</button>
+  <button id="stop" disabled>Hang up</button>
+  <label id="tokenWrap" hidden>token <input type="text" id="token" autocomplete="off"></label>
+  <span id="status">idle</span>
+</div>
+<div class="cols">
+  <div class="panel" id="transcript" aria-label="transcript"></div>
+  <div class="panel" id="events" aria-label="timeline events"></div>
+</div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const tokenParam = new URLSearchParams(location.search).get("token");
+if (tokenParam === null && location.hash === "#token") $("tokenWrap").hidden = false;
+
+let ws, ctx, stream, node, playAt = 0, sources = [];
+
+function setStatus(s) { $("status").textContent = s; }
+function addMsg(role, text) {
+  const d = document.createElement("div");
+  d.className = "msg " + role;
+  const b = document.createElement("b"); b.textContent = role === "user" ? "you" : "agent";
+  const t = document.createElement("div"); t.textContent = text;
+  d.append(b, t);
+  const p = $("transcript"); p.append(d); p.scrollTop = p.scrollHeight;
+}
+function addEvent(e) {
+  const d = document.createElement("div"); d.className = "ev";
+  const ms = (e.ts_samples !== undefined ? (e.ts_samples / 16).toFixed(0) : "?");
+  d.textContent = ms + "ms " + (e.type || e.kind || JSON.stringify(e));
+  d.title = JSON.stringify(e);
+  const p = $("events"); p.append(d);
+  while (p.childElementCount > 400) p.firstChild.remove();
+  p.scrollTop = p.scrollHeight;
+}
+
+function playFrame(buf) {
+  const i16 = new Int16Array(buf);
+  const f32 = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768;
+  const ab = ctx.createBuffer(1, f32.length, 16000);
+  ab.copyToChannel(f32, 0);
+  const src = ctx.createBufferSource();
+  src.buffer = ab; src.connect(ctx.destination);
+  const now = ctx.currentTime;
+  // Keep a small jitter buffer; if we underran, re-anchor with lead.
+  if (playAt < now + 0.02) playAt = now + 0.08;
+  src.start(playAt);
+  playAt += ab.duration;
+  sources.push(src);
+  src.onended = () => { sources = sources.filter(s => s !== src); };
+}
+
+async function start() {
+  $("start").disabled = true;
+  try {
+    setStatus("requesting microphone…");
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    });
+    ctx = new AudioContext({ latencyHint: "interactive" });
+    await ctx.audioWorklet.addModule("mic-worklet.js");
+    const src = ctx.createMediaStreamSource(stream);
+    node = new AudioWorkletNode(ctx, "mic-processor");
+    src.connect(node); // not connected to destination: no mic monitoring
+
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const tok = tokenParam ?? $("token").value;
+    ws = new WebSocket(`${proto}//${location.host}/ws` + (tok ? `?token=${encodeURIComponent(tok)}` : ""));
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => setStatus("connecting…");
+    ws.onmessage = ev => {
+      if (typeof ev.data !== "string") { playFrame(ev.data); return; }
+      const m = JSON.parse(ev.data);
+      if (m.type === "ready") { setStatus("live — speak"); $("stop").disabled = false; }
+      else if (m.type === "transcript") addMsg(m.role, m.text);
+      else if (m.type === "event") addEvent(m.event);
+      else if (m.type === "error") { setStatus("error: " + m.message); addMsg("agent", "[" + m.message + "]"); }
+    };
+    ws.onclose = () => stop(false);
+    ws.onerror = () => setStatus("connection error");
+    node.port.onmessage = ev => { if (ws && ws.readyState === 1 && ws.bufferedAmount < 256 * 1024) ws.send(ev.data); };
+  } catch (e) {
+    setStatus("failed: " + e.message);
+    cleanup();
+  }
+}
+function cleanup() {
+  try { node && node.disconnect(); } catch {}
+  try { stream && stream.getTracks().forEach(t => t.stop()); } catch {}
+  try { ctx && ctx.close(); } catch {}
+  node = stream = ctx = null; sources = []; playAt = 0;
+  $("start").disabled = false; $("stop").disabled = true;
+}
+function stop(userInitiated = true) {
+  if (ws && ws.readyState === 1 && userInitiated) { try { ws.send(JSON.stringify({ type: "hangup" })); } catch {} }
+  try { ws && ws.close(); } catch {}
+  ws = null;
+  cleanup();
+  if (userInitiated || $("status").textContent.startsWith("live")) setStatus("call ended");
+}
+$("start").onclick = start;
+$("stop").onclick = () => stop(true);
+</script>
+</body>
+</html>

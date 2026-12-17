@@ -29,14 +29,26 @@ type StreamingASR interface {
 	Results() <-chan ASRResult
 }
 
+// Message is one turn of conversation history.
+type Message struct {
+	Role    string // "user" | "assistant"
+	Content string
+}
+
 type LLMRequest struct {
 	Tags     state.Tags
 	UserText string
+	// System and History are used by real providers; mocks ignore them.
+	System  string
+	History []Message // includes the current user message as the last entry
 }
 
+// LLMChunk is a text delta. Final marks the end of the reply (it may carry
+// text too). A non-nil Err ends the stream unsuccessfully.
 type LLMChunk struct {
 	Text  string
 	Final bool
+	Err   error
 }
 
 // LLM streams a reply. Cancelling ctx must stop upstream generation.
@@ -55,12 +67,27 @@ type TTSAudio struct {
 	First      bool
 	Final      bool
 	DurationMs int
-	PCM        []int16
+	PCM        []int16 // 16 kHz mono PCM16 for real providers
+	Err        error   // non-nil ends the stream unsuccessfully
 }
 
 // TTS streams synthesized audio. Cancelling ctx must stop synthesis.
 type TTS interface {
 	Synthesize(ctx context.Context, req TTSRequest, sink func(TTSAudio)) error
+}
+
+// TTSInput is the text side of a streaming-input synthesis context. Push
+// appends text; last=true closes the context after the text is spoken.
+type TTSInput interface {
+	Push(text string, last bool) error
+}
+
+// StreamingTTS synthesizes speech from text that arrives incrementally (LLM
+// deltas flushed by sentence) over one continuing context, so prosody carries
+// across chunks. Audio is delivered to sink as 16 kHz mono PCM16. Cancelling
+// ctx must stop synthesis and discard queued text.
+type StreamingTTS interface {
+	Open(ctx context.Context, req TTSRequest, sink func(TTSAudio)) (TTSInput, error)
 }
 
 // Mode values recorded in the run manifest.

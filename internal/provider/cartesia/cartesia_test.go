@@ -1,0 +1,299 @@
+package cartesia
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sayhi-captain/voxflow/internal/provider"
+	"github.com/sayhi-captain/voxflow/internal/ws"
+)
+
+type fakeSrv struct {
+	conns   atomic.Int32
+	mu      sync.Mutex
+	reqs    []map[string]any
+	apiKey  string
+	version string
+	query   string
+	// errorOn: transcript text that triggers an error message.
+	errorOn string
+}
+
+func pcmB64(vals ...int16) string {
+	b := make([]byte, 2*len(vals))
+	for i, v := range vals {
+		binary.LittleEndian.PutUint16(b[2*i:], uint16(v))
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+func (f *fakeSrv) handler(w http.ResponseWriter, r *http.Request) {
+	c, err := (&ws.Upgrader{}).Accept(w, r)
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	f.conns.Add(1)
+	f.mu.Lock()
+	f.apiKey, f.version, f.query = r.Header.Get("X-API-Key"), r.Header.Get("Cartesia-Version"), r.URL.RawQuery
+	f.mu.Unlock()
+	for {
+		_, data, err := c.ReadMessage()
+		if err != nil {
+			return
+		}
+		var m map[string]any
+		_ = json.Unmarshal(data, &m)
+		f.mu.Lock()
+		f.reqs = append(f.reqs, m)
+		f.mu.Unlock()
+		id, _ := m["context_id"].(string)
+		if m["cancel"] == true {
+			continue
+		}
+		text, _ := m["transcript"].(string)
+		if f.errorOn != "" && strings.Contains(text, f.errorOn) {
+			_ = c.WriteText(`{"type":"error","context_id":"` + id + `","status_code":400,"title":"Bad","message":"nope"}`)
+			continue
+		}
+		if text != "" {
+			_ = c.WriteText(`{"type":"chunk","context_id":"` + id + `","data":"` + pcmB64(1, 2, 3, -4) + `","done":false,"status_code":206}`)
+		}
+		if m["continue"] == false {
+			_ = c.WriteText(`{"type":"done","context_id":"` + id + `","done":true,"status_code":200}`)
+		}
+	}
+}
+
+func newTTS(t *testing.T, f *fakeSrv) (*TTS, func()) {
+	srv := httptest.NewServer(http.HandlerFunc(f.handler))
+	tts, err := New(Config{APIKey: "ck", VoiceID: "voice-1", URL: "ws" + strings.TrimPrefix(srv.URL, "http")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tts, func() { tts.Close(); srv.Close() }
+}
+
+func TestStreamingContextAndAudio(t *testing.T) {
+	f := &fakeSrv{}
+	tts, done := newTTS(t, f)
+	defer done()
+
+	got := make(chan provider.TTSAudio, 16)
+	in, err := tts.Open(context.Background(), provider.TTSRequest{}, func(a provider.TTSAudio) { got <- a })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := in.Push("Hello there.", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := in.Push("How are you?", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := in.Push("", true); err != nil {
+		t.Fatal(err)
+	}
+
+	recv := func() provider.TTSAudio {
+		select {
+		case a := <-got:
+			return a
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out")
+			return provider.TTSAudio{}
+		}
+	}
+	a1 := recv()
+	if !a1.First || len(a1.PCM) != 4 || a1.PCM[3] != -4 {
+		t.Fatalf("first chunk = %+v", a1)
+	}
+	if a2 := recv(); a2.First || len(a2.PCM) != 4 {
+		t.Fatalf("second chunk = %+v", a2)
+	}
+	if fin := recv(); !fin.Final || fin.Err != nil {
+		t.Fatalf("final = %+v", fin)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.apiKey != "ck" || f.version != DefaultVersion || !strings.Contains(f.query, "cartesia_version="+DefaultVersion) {
+		t.Fatalf("auth/version: key=%q ver=%q query=%q", f.apiKey, f.version, f.query)
+	}
+	if len(f.reqs) != 3 {
+		t.Fatalf("requests = %d", len(f.reqs))
+	}
+	id := f.reqs[0]["context_id"]
+	for i, r := range f.reqs {
+		if r["context_id"] != id {
+			t.Fatalf("req %d changed context", i)
+		}
+		of := r["output_format"].(map[string]any)
+		if r["model_id"] != "sonic-3" || r["voice"] != "voice-1" ||
+			of["container"] != "raw" || of["encoding"] != "pcm_s16le" || of["sample_rate"] != float64(16000) {
+			t.Fatalf("req %d fields: %v", i, r)
+		}
+	}
+	// continue flags and the trailing-space rule.
+	if f.reqs[0]["continue"] != true || f.reqs[0]["transcript"] != "Hello there. " ||
+		f.reqs[1]["transcript"] != "How are you? " || f.reqs[2]["continue"] != false || f.reqs[2]["transcript"] != "" {
+		t.Fatalf("continuation fields wrong: %v", f.reqs)
+	}
+}
+
+func TestConnectionReusedAcrossContexts(t *testing.T) {
+	f := &fakeSrv{}
+	tts, done := newTTS(t, f)
+	defer done()
+	for i := 0; i < 3; i++ {
+		fin := make(chan provider.TTSAudio, 8)
+		in, err := tts.Open(context.Background(), provider.TTSRequest{}, func(a provider.TTSAudio) {
+			if a.Final {
+				fin <- a
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = in.Push("hi", true)
+		select {
+		case <-fin:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("context %d never finished", i)
+		}
+	}
+	if n := f.conns.Load(); n != 1 {
+		t.Fatalf("connections = %d, want 1 (no idle pools, one persistent socket)", n)
+	}
+}
+
+func TestCancelSendsCancelAndSilencesSink(t *testing.T) {
+	f := &fakeSrv{}
+	tts, done := newTTS(t, f)
+	defer done()
+	ctx, cancel := context.WithCancel(context.Background())
+	var calls atomic.Int32
+	in, err := tts.Open(ctx, provider.TTSRequest{}, func(provider.TTSAudio) { calls.Add(1) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	deadline := time.Now().Add(2 * time.Second)
+	var sawCancel bool
+	for time.Now().Before(deadline) && !sawCancel {
+		f.mu.Lock()
+		for _, r := range f.reqs {
+			if r["cancel"] == true {
+				sawCancel = true
+			}
+		}
+		f.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !sawCancel {
+		t.Fatal("no cancel message sent to Cartesia")
+	}
+	if err := in.Push("late text", false); err == nil {
+		t.Fatal("Push after cancel should fail")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if calls.Load() != 0 {
+		t.Fatalf("sink called %d times after cancel", calls.Load())
+	}
+}
+
+func TestServerErrorEndsContext(t *testing.T) {
+	f := &fakeSrv{errorOn: "boom"}
+	tts, done := newTTS(t, f)
+	defer done()
+	got := make(chan provider.TTSAudio, 4)
+	in, _ := tts.Open(context.Background(), provider.TTSRequest{}, func(a provider.TTSAudio) { got <- a })
+	_ = in.Push("boom", false)
+	select {
+	case a := <-got:
+		if !a.Final || a.Err == nil || !strings.Contains(a.Err.Error(), "nope") {
+			t.Fatalf("got %+v", a)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no error delivered")
+	}
+}
+
+func TestConnectionLossFailsContextsAndRedials(t *testing.T) {
+	var drop atomic.Bool
+	var conns atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&ws.Upgrader{}).Accept(w, r)
+		if err != nil {
+			return
+		}
+		conns.Add(1)
+		if drop.Load() {
+			_, _, _ = c.ReadMessage()
+			c.CloseWith(ws.CloseInternalFail, "bye")
+			return
+		}
+		for {
+			_, data, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			var m map[string]any
+			_ = json.Unmarshal(data, &m)
+			id, _ := m["context_id"].(string)
+			_ = c.WriteText(`{"type":"done","context_id":"` + id + `","done":true}`)
+		}
+	}))
+	defer srv.Close()
+	tts, _ := New(Config{APIKey: "k", VoiceID: "v", URL: "ws" + strings.TrimPrefix(srv.URL, "http")})
+	defer tts.Close()
+
+	drop.Store(true)
+	got := make(chan provider.TTSAudio, 4)
+	in, _ := tts.Open(context.Background(), provider.TTSRequest{}, func(a provider.TTSAudio) { got <- a })
+	_ = in.Push("x", false)
+	select {
+	case a := <-got:
+		if !a.Final || a.Err == nil || !strings.Contains(a.Err.Error(), "connection lost") {
+			t.Fatalf("got %+v", a)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("lost connection not reported")
+	}
+
+	drop.Store(false)
+	got2 := make(chan provider.TTSAudio, 4)
+	in2, err := tts.Open(context.Background(), provider.TTSRequest{}, func(a provider.TTSAudio) { got2 <- a })
+	if err != nil {
+		t.Fatalf("redial failed: %v", err)
+	}
+	_ = in2.Push("y", true)
+	select {
+	case a := <-got2:
+		if !a.Final || a.Err != nil {
+			t.Fatalf("after redial: %+v", a)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no response after redial")
+	}
+	if conns.Load() != 2 {
+		t.Fatalf("connections = %d, want 2", conns.Load())
+	}
+}
+
+func TestNewValidates(t *testing.T) {
+	if _, err := New(Config{VoiceID: "v"}); err == nil {
+		t.Fatal("missing key accepted")
+	}
+	if _, err := New(Config{APIKey: "k"}); err == nil || !strings.Contains(err.Error(), "CARTESIA_VOICE_ID") {
+		t.Fatalf("err = %v", err)
+	}
+}
