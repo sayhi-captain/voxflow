@@ -1,8 +1,48 @@
+# Project build & run outputs
 /bin/
 /out/
 /runs/
+/server
+/llmprobe
+/replay
+/synthpause
+
+# Go build, test, coverage & profiling artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
 *.test
+*.out
 *.prof
+coverage.*
+go.work
+go.work.sum
+
+# Audio dumps (keep checked-in eval fixtures)
 *.wav
 !eval/testdata/**/*.wav
+
+# Local environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+
+# Frontend / Node
+node_modules/
+
+# IDEs & editors
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS metadata
 .DS_Store
+._*
+Thumbs.db

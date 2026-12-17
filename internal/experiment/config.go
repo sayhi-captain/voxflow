@@ -16,7 +16,8 @@ const (
 	ClockRealtime = "realtime"
 	ClockVirtual  = "virtual"
 
-	ArmFixed = "fixed" // only arm implemented in Phase 0
+	ArmFixed          = "fixed"
+	ArmDynamicLexical = "dynamic_lexical"
 )
 
 type VAD struct {
@@ -136,7 +137,8 @@ func (c Config) Validate() error {
 		"need 0 < neg_threshold <= pos_threshold < 1")
 	chk(c.VAD.MinSpeechMs >= 0, "vad.min_speech_ms must be >= 0")
 	chk(c.VAD.MinSilenceMs >= c.VAD.BlockMs, "vad.min_silence_ms must be >= one block")
-	chk(c.Endpoint.Arm == ArmFixed, "endpoint.arm %q not implemented in Phase 0", c.Endpoint.Arm)
+	chk(c.Endpoint.Arm == ArmFixed || c.Endpoint.Arm == ArmDynamicLexical,
+		"endpoint.arm %q not implemented", c.Endpoint.Arm)
 	chk(c.Endpoint.TTriggerMs > 0 && c.Endpoint.TTriggerMs%c.VAD.BlockMs == 0,
 		"t_trigger_ms must be a positive multiple of the VAD block")
 	chk(c.Endpoint.FixedSilenceMs >= c.Endpoint.TTriggerMs,

@@ -32,6 +32,8 @@ type Result struct {
 	Event      EventKind
 	EventTs    int64
 	Speaking   bool
+	SpeechMs   float64 // populated on EventSpeechEnd
+	PeakDB     float64 // peak dBFS across the utterance, populated on EventSpeechEnd
 }
 
 // Engine is the tick-batched interface from design 6.1: one block per active

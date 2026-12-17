@@ -11,12 +11,6 @@
 //     released as paced 20 ms frames by PumpFrame (called from the shared
 //     pacer). Enabled by setting Deps.STTS and Deps.Out.
 //
-// Scope: fixed-silence endpointing, committed generations only, and "late
-// continuation" (user resumes before any agent audio). Barge-in against an
-// audible agent (InterruptPending, cancel/fade/flush, history truncation) is
-// Phase 2: while the agent is Speaking, user speech is recorded on the
-// timeline but neither cancels playback nor is transcribed into the next turn.
-//
 // Concurrency: all methods are safe for concurrent use. Provider calls are
 // made with the session lock released, so providers may invoke their sink
 // synchronously. Deps.Rec and Deps.OnText are called WITH the lock held and
@@ -25,6 +19,8 @@ package session
 
 import (
 	"context"
+	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +39,27 @@ import (
 // maxHistory bounds the messages sent to the LLM per request.
 const maxHistory = 24
 
+// EndCallMarker is a trailing control token the LLM may emit to hang up after
+// its farewell message finishes playing. It is stripped before TTS/transcript.
+const EndCallMarker = "[[END_CALL]]"
+
+// postPlaybackEchoGuardMs ignores trailing ASR results from echo buffered
+// while the agent was speaking if the user has not started speaking yet.
+// Covers client playback buffering + acoustic path + ASR network RTT.
+const postPlaybackEchoGuardMs = 700
+
+// Capabilities identifies the active implementation of each pipeline module
+// so structured logs can be compared directly after switching strategies.
+type Capabilities struct {
+	VAD      string // e.g. "energy", "silero"
+	Endpoint string // e.g. "dynamic_lexical", "fixed", "smart_turn"
+	BargeIn  string // e.g. "disabled", "backchannel_classifier"
+	Intent   string // e.g. "direct_llm", "embed_fast_path"
+	ASR      string // e.g. "deepgram/nova-3"
+	LLM      string // e.g. "thinking_obj/deepseek-v4.1-flash"
+	TTS      string // e.g. "cartesia/sonic-3"
+}
+
 // Deps are the collaborators of one session.
 type Deps struct {
 	ID     uint32
@@ -53,6 +70,10 @@ type Deps struct {
 	LLM    provider.LLM
 	TTS    provider.TTS // mock path (one-shot)
 	Rec    telemetry.Recorder
+	// Log, if set, receives structured server-side call logs pre-bound with call_id.
+	Log *slog.Logger
+	// Caps records the active capability module identifiers for structured logging.
+	Caps Capabilities
 
 	// Live-call additions. Zero values keep the Phase-0 mock behaviour.
 
@@ -60,9 +81,24 @@ type Deps struct {
 	STTS provider.StreamingTTS
 	// System is the LLM system prompt.
 	System string
+	// Language is the optional preferred language code (e.g. "en-US", "zh-CN", "multi").
+	Language string
 	// RequireText discards turns whose transcript is empty (noise) instead of
 	// answering them, and stops no-speech timeouts from generating replies.
 	RequireText bool
+	// MaxSilenceTimeouts ends a live call after this many consecutive
+	// NoSpeechTimeoutMs windows without user speech (0 disables).
+	MaxSilenceTimeouts int
+	// OnHangup is called (with lock held, must not block) when the session
+	// decides to hang up automatically (reason: "agent_hangup" or "silence_timeout").
+	OnHangup func(reason string)
+	// MaxHistory bounds conversation messages sent to the LLM per request (0 = default 24).
+	MaxHistory int
+	// PostPlaybackEchoGuardMs ignores trailing ASR echo for this window after
+	// TTSCompleted when the user is not speaking (0 = default 700).
+	PostPlaybackEchoGuardMs int
+	// ChunkerCfg configures streaming TTS sentence chunking (zero = defaults).
+	ChunkerCfg chunker.Config
 	// Out receives 20 ms (320-sample) PCM frames from PumpFrame. The slice is
 	// only valid during the call.
 	Out func(frame []int16)
@@ -73,10 +109,13 @@ type Deps struct {
 
 // Stats is a snapshot of session counters.
 type Stats struct {
-	State      state.State
-	Turn       uint64
-	StaleUser  uint64
-	StaleAgent uint64
+	State          state.State
+	Turn           uint64
+	StaleUser      uint64
+	StaleAgent     uint64
+	TurnsAnswered  uint64
+	Cancelled      uint64
+	DiscardedEmpty uint64
 }
 
 type Session struct {
@@ -85,18 +124,32 @@ type Session struct {
 	m  state.Machine
 	id state.IDs
 
-	tTrigger int64 // samples
-	noSpeech int64 // samples
-	routeDur time.Duration
-	closed   bool
-	started  bool
+	tTrigger         int64 // samples
+	noSpeech         int64 // samples
+	routeDur         time.Duration
+	maxHistory       int
+	echoGuardSamples int64
+	chunkCfg         chunker.Config
+	lang             string
+	closed           bool
+	started          bool
+
+	hangupRequested bool
+	silenceTimeouts int
+
+	// call-level summary counters
+	turnsAnswered  uint64
+	cancelledCount uint64
+	discardedEmpty uint64
 
 	// user side
-	userSpeaking  bool
-	pendingEnd    bool // a speech end is waiting to be endpointed
-	endTs         int64
-	spokeThisTurn bool
-	turnOpenedAt  int64
+	userSpeaking   bool
+	pendingEnd     bool // a speech end is waiting to be endpointed
+	endTs          int64
+	lastSpeechMs   float64
+	spokeThisTurn  bool
+	turnOpenedAt   int64
+	echoGuardUntil int64
 
 	// transcript of the turn in progress
 	finals  []string
@@ -112,34 +165,62 @@ type Session struct {
 	gen       uint64
 	genCtx    context.Context
 	genCancel context.CancelFunc
+	genLog    *slog.Logger
+	genStage  string // "llm_headers", "llm_stream", or "tts"
 	route     clock.Timer
 	done      clock.Timer
 
-	speechEndTs int64
-	commitTs    int64
-	routeTs     int64
-	llmTs       int64
-	llmSeen     bool
+	speechEndTs      int64
+	commitTs         int64
+	routeTs          int64
+	llmTs            int64
+	firstChunkSentTs int64
+	firstAudioTs     int64
+	llmReasoningMs   float64
+	chunkIdx         int
+	llmSeen          bool
+	speechInThinking bool // VAD detected speech while Thinking; waits for ASR when RequireText
 
 	// live streaming path
-	chunk      chunker.Chunker
-	reply      strings.Builder
-	ttsIn      provider.TTSInput
-	pcm        []int16
-	ttsDone    bool
-	firstFrame bool
-	frame      [audio.Frame20ms]int16
+	chunk          chunker.Chunker
+	reply          strings.Builder
+	markerBuf      string
+	endCallPending bool
+	ttsIn          provider.TTSInput
+	pcm            []int16
+	ttsDone        bool
+	firstFrame     bool
+	frame          [audio.Frame20ms]int16
 }
 
 // New builds a session. Call Start before feeding it.
 func New(d Deps) *Session {
 	c := d.Cfg
-	return &Session{
-		d:        d,
-		tTrigger: clock.MsToSamples(int64(c.Endpoint.TTriggerMs)),
-		noSpeech: clock.MsToSamples(int64(c.Endpoint.NoSpeechTimeoutMs)),
-		routeDur: time.Duration(c.Providers.MockRouteMs) * time.Millisecond,
+	mh := d.MaxHistory
+	if mh <= 0 {
+		mh = maxHistory
 	}
+	egMs := d.PostPlaybackEchoGuardMs
+	if egMs <= 0 {
+		egMs = postPlaybackEchoGuardMs
+	}
+	return &Session{
+		d:                d,
+		tTrigger:         clock.MsToSamples(int64(c.Endpoint.TTriggerMs)),
+		noSpeech:         clock.MsToSamples(int64(c.Endpoint.NoSpeechTimeoutMs)),
+		routeDur:         time.Duration(c.Providers.MockRouteMs) * time.Millisecond,
+		maxHistory:       mh,
+		echoGuardSamples: clock.MsToSamples(int64(egMs)),
+		chunkCfg:         d.ChunkerCfg,
+		lang:             d.Language,
+	}
+}
+
+// SetLanguage updates the active conversation language for subsequent LLM turns.
+func (s *Session) SetLanguage(lang string) {
+	s.mu.Lock()
+	s.lang = lang
+	s.mu.Unlock()
 }
 
 func (s *Session) now() int64 { return s.d.Clock.NowSamples() }
@@ -156,6 +237,14 @@ func (s *Session) notifyText(role, text string) {
 		s.d.OnText(role, text)
 	}
 }
+
+func (s *Session) updatePolicyTextLocked() {
+	if ta, ok := s.d.Policy.(arbiter.TextAware); ok {
+		ta.OnText(s.peekUserTextLocked())
+	}
+}
+
+func round1(v float64) float64 { return math.Round(v*10) / 10 }
 
 // Start opens the first user turn and emits SessionStarted carrying the run
 // manifest (may be nil).
@@ -178,6 +267,23 @@ func (s *Session) Start(m *telemetry.Manifest) {
 
 // ---- user side -------------------------------------------------------------
 
+// IsSpeaking reports whether the agent is currently playing audio.
+func (s *Session) IsSpeaking() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.m.State() == state.Speaking
+}
+
+func (s *Session) requestHangupLocked(reason string) {
+	if s.hangupRequested || s.closed {
+		return
+	}
+	s.hangupRequested = true
+	if s.d.OnHangup != nil {
+		s.d.OnHangup(reason)
+	}
+}
+
 // OnVAD consumes one per-block VAD result for this session.
 func (s *Session) OnVAD(r vad.Result) {
 	s.mu.Lock()
@@ -192,11 +298,19 @@ func (s *Session) OnVAD(r vad.Result) {
 		s.userSpeaking = true
 		s.pendingEnd = false
 		s.spokeThisTurn = true
+		s.silenceTimeouts = 0
 		switch s.m.State() {
 		case state.EvaluatingEOU:
 			_, _ = s.m.Apply(state.SpeechResumed)
 		case state.Thinking:
-			s.lateContinuationLocked()
+			if s.d.RequireText {
+				// Live calls have real ASR: don't cancel the in-flight LLM on
+				// raw VAD onset alone (noise/breath would abort and re-commit
+				// s.carry in a loop). Wait for ASR to confirm new speech.
+				s.speechInThinking = true
+			} else {
+				s.lateContinuationLocked()
+			}
 		}
 	case vad.EventSpeechEnd:
 		s.emit(telemetry.VADSpeechEnd, r.EventTs, 0, 0, map[string]any{"decided_at": r.PtsSamples + audio.VADBlock})
@@ -204,6 +318,16 @@ func (s *Session) OnVAD(r vad.Result) {
 		s.userSpeaking = false
 		s.pendingEnd = true
 		s.endTs = r.EventTs
+		s.lastSpeechMs = r.SpeechMs
+		if s.d.Log != nil {
+			s.d.Log.LogAttrs(context.Background(), slog.LevelDebug, "vad_speech_end",
+				slog.Uint64("turn", s.id.Turn()),
+				slog.Float64("speech_ms", round1(r.SpeechMs)),
+				slog.Float64("peak_db", round1(r.PeakDB)),
+				slog.Int64("audio_sample", r.EventTs),
+				slog.Float64("audio_ms", round1(clock.SamplesToMs(r.EventTs))),
+			)
+		}
 	}
 }
 
@@ -219,15 +343,52 @@ func (s *Session) OnASR(r provider.ASRResult) {
 	if s.m.State() == state.Speaking {
 		return
 	}
+	if s.d.RequireText && s.m.State() == state.Listening {
+		if s.now() < s.echoGuardUntil && !s.userSpeaking {
+			// Delayed echo trailing out of ASR right after TTSCompleted.
+			return
+		}
+		if !s.userSpeaking && !s.spokeThisTurn && !r.Final {
+			// Drop stray interim results when no user speech has been detected
+			// yet in this turn (prevents delayed echo from polluting s.interim).
+			return
+		}
+	}
+	if s.d.RequireText && s.m.State() == state.Thinking {
+		if !s.speechInThinking {
+			// Trailing ASR result from the already-committed utterance.
+			return
+		}
+		s.lateContinuationLocked()
+	}
+	s.silenceTimeouts = 0
+	now := s.now()
 	typ := telemetry.ASRPartial
 	if r.Final {
 		typ = telemetry.ASRFinal
 		s.finals = append(s.finals, r.Text)
 		s.interim = ""
+		if s.d.RequireText && s.m.State() == state.Listening && !s.userSpeaking {
+			// ASR confirmed real speech even when energy VAD missed quiet
+			// speech or after an earlier empty_transcript discard: arm
+			// endpointing so the utterance is never stranded in s.finals.
+			s.spokeThisTurn = true
+			s.pendingEnd = true
+			s.endTs = now
+			s.d.Policy.OnSpeechEnd(now)
+		}
 	} else {
 		s.interim = r.Text
 	}
-	s.emit(typ, s.now(), 0, 0, map[string]any{"text": r.Text})
+	s.updatePolicyTextLocked()
+	payload := map[string]any{"text": r.Text}
+	if r.Language != "" {
+		payload["lang"] = r.Language
+	}
+	if r.Confidence > 0 {
+		payload["conf"] = r.Confidence
+	}
+	s.emit(typ, now, 0, 0, payload)
 }
 
 func (s *Session) peekUserTextLocked() string {
@@ -246,6 +407,7 @@ func (s *Session) clearUserTextLocked() {
 	s.finals = s.finals[:0]
 	s.interim = ""
 	s.carry = ""
+	s.updatePolicyTextLocked()
 }
 
 // Tick evaluates endpointing at the current clock position. Call once per
@@ -267,13 +429,17 @@ func (s *Session) Tick() {
 		case !s.pendingEnd && !s.userSpeaking && !s.spokeThisTurn && now-s.turnOpenedAt >= s.noSpeech:
 			s.emit(telemetry.UserSilenceTimeout, now, 0, 0, nil)
 			if s.d.RequireText {
-				s.turnOpenedAt = now // live: nothing to answer; just re-arm the timeout
+				s.silenceTimeouts++
+				if s.d.MaxSilenceTimeouts > 0 && s.silenceTimeouts >= s.d.MaxSilenceTimeouts {
+					s.requestHangupLocked("silence_timeout")
+				} else {
+					s.turnOpenedAt = now // live: nothing to answer; just re-arm the timeout
+				}
 			} else {
 				s.commitLocked(now, s.turnOpenedAt, "no_speech", state.NoSpeechTimeout)
 			}
 		}
-	}
-	if s.m.State() == state.EvaluatingEOU {
+	} else if s.m.State() == state.EvaluatingEOU {
 		if d := s.d.Policy.Tick(now); d.Commit {
 			s.pendingEnd = false
 			s.commitLocked(now, d.SpeechEndTs, "silence", state.CommitReady)
@@ -291,22 +457,71 @@ func (s *Session) Tick() {
 // ---- commit and generation -------------------------------------------------
 
 func (s *Session) resetGenLocked() {
-	s.chunk = chunker.Chunker{}
+	s.chunk = chunker.New(s.chunkCfg)
 	s.reply.Reset()
+	s.markerBuf = ""
+	s.endCallPending = false
 	s.ttsIn = nil
 	s.pcm = nil
 	s.ttsDone = false
 	s.firstFrame = false
 	s.llmSeen = false
+	s.speechInThinking = false
+	s.firstChunkSentTs = 0
+	s.firstAudioTs = 0
+	s.llmReasoningMs = 0
+	s.chunkIdx = 0
+	s.genStage = ""
+	s.genLog = nil
+}
+
+// stripEndCallMarkerLocked removes EndCallMarker from streamed LLM text while
+// holding back only a trailing prefix that could still complete the marker.
+func (s *Session) stripEndCallMarkerLocked(delta string, final bool) (string, bool) {
+	buf := s.markerBuf + delta
+	s.markerBuf = ""
+	found := false
+	for {
+		idx := strings.Index(buf, EndCallMarker)
+		if idx < 0 {
+			break
+		}
+		found = true
+		buf = buf[:idx] + buf[idx+len(EndCallMarker):]
+	}
+	if !final {
+		maxCheck := len(EndCallMarker) - 1
+		if len(buf) < maxCheck {
+			maxCheck = len(buf)
+		}
+		for n := maxCheck; n > 0; n-- {
+			if strings.HasPrefix(EndCallMarker, buf[len(buf)-n:]) {
+				s.markerBuf = buf[len(buf)-n:]
+				buf = buf[:len(buf)-n]
+				break
+			}
+		}
+	}
+	return buf, found
 }
 
 // commitLocked closes the user turn and starts a committed generation.
 func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.Trigger) {
+	hasPartial := s.interim != ""
 	text := s.peekUserTextLocked()
 	if s.d.RequireText && text == "" && trig == state.CommitReady {
 		// Noise, or a transcript that never arrived: nothing to answer. Go back
 		// to listening on the same user turn.
+		s.discardedEmpty++
 		s.emit(telemetry.TurnEvaluated, now, 0, 0, map[string]any{"discarded": "empty_transcript"})
+		if s.d.Log != nil {
+			s.d.Log.LogAttrs(context.Background(), slog.LevelWarn, "turn_discarded",
+				slog.Uint64("turn", s.id.Turn()),
+				slog.String("reason", "empty_transcript"),
+				slog.Float64("speech_ms", round1(s.lastSpeechMs)),
+				slog.Int64("audio_sample", now),
+			)
+		}
 		_, _ = s.m.Apply(state.SpeechResumed)
 		return
 	}
@@ -325,10 +540,34 @@ func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.T
 	s.gen = s.id.StartGen(false)
 	gen := s.gen
 	s.genCtx, s.genCancel = context.WithCancel(context.Background())
+	s.genStage = "llm_headers"
+	if s.d.Log != nil {
+		s.genLog = s.d.Log.With(slog.Uint64("turn", s.id.Turn()), slog.Uint64("gen", gen))
+	}
 	s1 := clock.SamplesToMs(now - speechEnd)
 	s.emit(telemetry.TurnCommitted, now, gen, s1, map[string]any{
 		"arm": s.d.Cfg.Endpoint.Arm, "reason": reason, "speech_end_ts": speechEnd,
 	})
+	if s.genLog != nil {
+		attrs := []slog.Attr{
+			slog.String("arm", s.d.Cfg.Endpoint.Arm),
+		}
+		if s.d.Caps.VAD != "" {
+			attrs = append(attrs, slog.String("vad_strategy", s.d.Caps.VAD))
+		}
+		if s.d.Caps.Endpoint != "" {
+			attrs = append(attrs, slog.String("endpoint_strategy", s.d.Caps.Endpoint))
+		}
+		attrs = append(attrs,
+			slog.String("reason", reason),
+			slog.Float64("endpoint_ms", round1(s1)),
+			slog.String("text", text),
+			slog.Bool("has_partial", hasPartial),
+			slog.Int64("audio_sample", now),
+			slog.Float64("audio_ms", round1(clock.SamplesToMs(now))),
+		)
+		s.genLog.LogAttrs(s.genCtx, slog.LevelInfo, "turn_committed", attrs...)
+	}
 	s.route = s.d.Clock.AfterFunc(s.routeDur, func() { s.onRoute(gen) })
 }
 
@@ -341,13 +580,20 @@ func (s *Session) onRoute(gen uint64) {
 	s.routeTs = s.now()
 	ctx := s.genCtx
 	h := s.hist
-	if len(h) > maxHistory {
-		h = h[len(h)-maxHistory:]
+	if len(h) > s.maxHistory {
+		h = h[len(h)-s.maxHistory:]
+	}
+	sys := s.d.System
+	if s.lang != "" && s.lang != "multi" {
+		if sys != "" {
+			sys += " "
+		}
+		sys += "Preferred language: " + s.lang + ". Reply in this language unless the user explicitly asks to speak another language."
 	}
 	req := provider.LLMRequest{
 		Tags:     state.Tags{Session: s.d.ID, TurnID: s.id.Turn(), GenID: gen},
 		UserText: s.userText,
-		System:   s.d.System,
+		System:   sys,
 		History:  append([]provider.Message(nil), h...),
 	}
 	s.mu.Unlock()
@@ -369,6 +615,8 @@ func (s *Session) onLLM(gen uint64, c provider.LLMChunk) {
 	}
 	s.llmSeen = true
 	s.llmTs = s.now()
+	s.firstChunkSentTs = s.llmTs
+	s.genStage = "tts"
 	s.emit(telemetry.LLMFirstToken, s.llmTs, gen, clock.SamplesToMs(s.llmTs-s.routeTs), nil)
 	ctx := s.genCtx
 	req := provider.TTSRequest{Tags: state.Tags{Session: s.d.ID, TurnID: s.id.Turn(), GenID: gen}, Text: c.Text}
@@ -390,18 +638,42 @@ func (s *Session) onLLMStream(gen uint64, c provider.LLMChunk) {
 		return
 	}
 	now := s.now()
-	if !s.llmSeen && c.Text != "" {
+	if c.Reasoning && !s.llmSeen {
+		s.genStage = "llm_reasoning"
+	}
+	if c.ReasoningDur > 0 {
+		s.llmReasoningMs = float64(c.ReasoningDur.Microseconds()) / 1000.0
+	}
+	if c.Reasoning && c.Text == "" && !c.Final && !c.EndCall {
+		s.mu.Unlock()
+		return
+	}
+	if c.EndCall {
+		s.endCallPending = true
+	}
+	clean, foundMarker := s.stripEndCallMarkerLocked(c.Text, c.Final)
+	if foundMarker {
+		s.endCallPending = true
+	}
+	if !s.llmSeen && clean != "" {
 		s.llmSeen = true
 		s.llmTs = now
+		s.genStage = "llm_stream"
 		s.emit(telemetry.LLMFirstToken, now, gen, clock.SamplesToMs(now-s.routeTs), nil)
 	}
-	s.reply.WriteString(c.Text)
-	chunks := s.chunk.Feed(c.Text)
+	s.reply.WriteString(clean)
+	chunks := s.chunk.Feed(clean)
 	if c.Final {
 		if r := s.chunk.Flush(); r != "" {
 			chunks = append(chunks, r)
 		}
 		if strings.TrimSpace(s.reply.String()) == "" {
+			if s.endCallPending {
+				// Model requested hangup with no extra spoken text.
+				s.requestHangupLocked("agent_hangup")
+				s.mu.Unlock()
+				return
+			}
 			s.failGenLocked(gen, "llm", errEmptyReply)
 			s.mu.Unlock()
 			return
@@ -427,12 +699,47 @@ func (s *Session) onLLMStream(gen uint64, c provider.LLMChunk) {
 		}
 		s.ttsIn = opened
 		in = opened
+		s.genStage = "tts"
 		s.mu.Unlock()
 	}
 	if in == nil {
 		return
 	}
 	for _, ch := range chunks {
+		s.mu.Lock()
+		if s.closed || !s.id.AcceptAgent(gen) {
+			s.mu.Unlock()
+			return
+		}
+		sentNow := s.now()
+		idx := s.chunkIdx
+		s.chunkIdx++
+		var firstSentenceMs float64
+		if idx == 0 {
+			s.firstChunkSentTs = sentNow
+			if s.llmTs > 0 {
+				firstSentenceMs = clock.SamplesToMs(sentNow - s.llmTs)
+			}
+			s.emit(telemetry.TTSRequestSent, sentNow, gen, firstSentenceMs, map[string]any{
+				"chunk_idx":            idx,
+				"chars":                len([]rune(ch)),
+				"s4_first_sentence_ms": firstSentenceMs,
+			})
+		}
+		glog := s.genLog
+		s.mu.Unlock()
+
+		if glog != nil {
+			attrs := []slog.Attr{
+				slog.Int("chunk_idx", idx),
+				slog.Int("chars", len([]rune(ch))),
+			}
+			if idx == 0 {
+				attrs = append(attrs, slog.Float64("s4_first_sentence_ms", round1(firstSentenceMs)))
+			}
+			glog.LogAttrs(ctx, slog.LevelInfo, "tts_request_sent", attrs...)
+		}
+
 		if err := in.Push(ch, false); err != nil {
 			s.mu.Lock()
 			s.failGenLocked(gen, "tts", err)
@@ -522,14 +829,33 @@ func (s *Session) PumpFrame() {
 			}
 			s.firstFrame = true
 			s.clearUserTextLocked() // anything transcribed so far is stale or echo
+			if !s.userSpeaking {
+				s.pendingEnd = false // discard any noise blip that ended during Thinking
+			}
 			now := s.now()
-			s.emit(telemetry.TTSFirstAudio, now, gen, clock.SamplesToMs(now-s.speechEndTs), map[string]any{
-				"s1_endpoint_ms": clock.SamplesToMs(s.commitTs - s.speechEndTs),
-				"s2_text_ms":     0.0,
-				"s3_route_ms":    clock.SamplesToMs(s.routeTs - s.commitTs),
-				"s4_generate_ms": clock.SamplesToMs(s.llmTs - s.routeTs),
-				"s5_synth_ms":    clock.SamplesToMs(now - s.llmTs),
+			s.firstAudioTs = now
+			e2eMs := clock.SamplesToMs(now - s.speechEndTs)
+			firstSentenceMs := 0.0
+			ttsTTFBMs := clock.SamplesToMs(now - s.llmTs)
+			if s.firstChunkSentTs > 0 {
+				firstSentenceMs = clock.SamplesToMs(s.firstChunkSentTs - s.llmTs)
+				ttsTTFBMs = clock.SamplesToMs(now - s.firstChunkSentTs)
+			}
+			s.emit(telemetry.TTSFirstAudio, now, gen, e2eMs, map[string]any{
+				"s1_endpoint_ms":       clock.SamplesToMs(s.commitTs - s.speechEndTs),
+				"s2_text_ms":           0.0,
+				"s3_route_ms":          clock.SamplesToMs(s.routeTs - s.commitTs),
+				"s4_generate_ms":       clock.SamplesToMs(s.llmTs - s.routeTs),
+				"s4_first_sentence_ms": firstSentenceMs,
+				"s5_tts_ttfb_ms":       ttsTTFBMs,
+				"s5_synth_ms":          clock.SamplesToMs(now - s.llmTs),
 			})
+			if s.genLog != nil {
+				s.genLog.LogAttrs(s.genCtx, slog.LevelInfo, "tts_first_audio",
+					slog.Float64("s5_tts_ttfb_ms", round1(ttsTTFBMs)),
+					slog.Float64("e2e_ms", round1(e2eMs)),
+				)
+			}
 		}
 		n := copy(s.frame[:], s.pcm)
 		for i := n; i < audio.Frame20ms; i++ {
@@ -563,12 +889,15 @@ func (s *Session) onTTS(gen uint64, a provider.TTSAudio) {
 		return
 	}
 	now := s.now()
+	s.firstAudioTs = now
 	stages := map[string]any{
-		"s1_endpoint_ms": clock.SamplesToMs(s.commitTs - s.speechEndTs),
-		"s2_text_ms":     0.0, // NullASR: transcript never gates the commit
-		"s3_route_ms":    clock.SamplesToMs(s.routeTs - s.commitTs),
-		"s4_generate_ms": clock.SamplesToMs(s.llmTs - s.routeTs),
-		"s5_synth_ms":    clock.SamplesToMs(now - s.llmTs),
+		"s1_endpoint_ms":       clock.SamplesToMs(s.commitTs - s.speechEndTs),
+		"s2_text_ms":           0.0, // NullASR: transcript never gates the commit
+		"s3_route_ms":          clock.SamplesToMs(s.routeTs - s.commitTs),
+		"s4_generate_ms":       clock.SamplesToMs(s.llmTs - s.routeTs),
+		"s4_first_sentence_ms": 0.0,
+		"s5_tts_ttfb_ms":       clock.SamplesToMs(now - s.llmTs),
+		"s5_synth_ms":          clock.SamplesToMs(now - s.llmTs),
 	}
 	s.emit(telemetry.TTSFirstAudio, now, gen, clock.SamplesToMs(now-s.speechEndTs), stages)
 	dur := time.Duration(a.DurationMs) * time.Millisecond
@@ -590,20 +919,78 @@ func (s *Session) completeLocked(gen uint64) {
 		return
 	}
 	now := s.now()
+	endCall := s.endCallPending
+	s.turnsAnswered++
 	s.emit(telemetry.TTSCompleted, now, gen, 0, nil)
-	if reply := strings.TrimSpace(s.reply.String()); reply != "" {
+	reply := strings.TrimSpace(s.reply.String())
+	if reply != "" {
 		s.hist = append(s.hist, provider.Message{Role: "assistant", Content: reply})
 		s.notifyText("agent", reply)
+	}
+	if s.genLog != nil && s.firstAudioTs > 0 {
+		firstSentenceMs := 0.0
+		ttsTTFBMs := clock.SamplesToMs(s.firstAudioTs - s.llmTs)
+		if s.firstChunkSentTs > 0 {
+			firstSentenceMs = clock.SamplesToMs(s.firstChunkSentTs - s.llmTs)
+			ttsTTFBMs = clock.SamplesToMs(s.firstAudioTs - s.firstChunkSentTs)
+		}
+		sumAttrs := make([]slog.Attr, 0, 15)
+		if s.d.Caps.VAD != "" {
+			sumAttrs = append(sumAttrs, slog.String("vad_strategy", s.d.Caps.VAD))
+		}
+		if s.d.Caps.Endpoint != "" {
+			sumAttrs = append(sumAttrs, slog.String("endpoint_strategy", s.d.Caps.Endpoint))
+		}
+		if s.d.Caps.BargeIn != "" {
+			sumAttrs = append(sumAttrs, slog.String("barge_in_strategy", s.d.Caps.BargeIn))
+		}
+		if s.d.Caps.Intent != "" {
+			sumAttrs = append(sumAttrs, slog.String("intent_strategy", s.d.Caps.Intent))
+		}
+		if s.d.Caps.ASR != "" {
+			sumAttrs = append(sumAttrs, slog.String("asr_cap", s.d.Caps.ASR))
+		}
+		if s.d.Caps.LLM != "" {
+			sumAttrs = append(sumAttrs, slog.String("llm_cap", s.d.Caps.LLM))
+		}
+		if s.d.Caps.TTS != "" {
+			sumAttrs = append(sumAttrs, slog.String("tts_cap", s.d.Caps.TTS))
+		}
+		sumAttrs = append(sumAttrs,
+			slog.Float64("e2e_ms", round1(clock.SamplesToMs(s.firstAudioTs-s.speechEndTs))),
+			slog.Float64("s1_endpoint_ms", round1(clock.SamplesToMs(s.commitTs-s.speechEndTs))),
+			slog.Float64("s3_route_ms", round1(clock.SamplesToMs(s.routeTs-s.commitTs))),
+			slog.Float64("s4_llm_ttft_ms", round1(clock.SamplesToMs(s.llmTs-s.routeTs))),
+			slog.Float64("s4_first_sentence_ms", round1(firstSentenceMs)),
+			slog.Float64("s5_tts_ttfb_ms", round1(ttsTTFBMs)),
+			slog.Float64("llm_reasoning_ms", round1(s.llmReasoningMs)),
+			slog.String("agent_text", reply),
+		)
+		s.genLog.LogAttrs(s.genCtx, slog.LevelInfo, "turn_summary", sumAttrs...)
 	}
 	s.id.CancelGen(gen)
 	s.genCancel()
 	s.resetGenLocked()
 	s.userText = ""
-	// Next user turn opens. Speech heard while the agent was talking is
-	// carried over and becomes the start of that turn (design 4.5 L2 item 7).
+	if endCall {
+		s.requestHangupLocked("agent_hangup")
+		return
+	}
+	// Next user turn opens.
 	s.id.NextTurn()
 	s.turnOpenedAt = now
-	s.spokeThisTurn = s.userSpeaking || s.pendingEnd
+	if s.d.RequireText {
+		// Live mode has no barge-in yet: clear any echo/noise speech state
+		// left over from playback so we don't fire a phantom empty
+		// TurnEvaluated immediately after TTSCompleted.
+		s.pendingEnd = false
+		s.spokeThisTurn = false
+		s.clearUserTextLocked()
+		s.echoGuardUntil = now + s.echoGuardSamples
+	} else {
+		// Mock baseline keeps speech heard during agent playback carried over.
+		s.spokeThisTurn = s.userSpeaking || s.pendingEnd
+	}
 }
 
 // lateContinuationLocked handles user speech after commit but before any
@@ -614,6 +1001,13 @@ func (s *Session) lateContinuationLocked() {
 		return
 	}
 	gen := s.gen
+	stage := s.genStage
+	if stage == "" {
+		stage = "llm_headers"
+	}
+	glog := s.genLog
+	gctx := s.genCtx
+	s.cancelledCount++
 	if s.route != nil {
 		s.route.Stop()
 	}
@@ -625,14 +1019,36 @@ func (s *Session) lateContinuationLocked() {
 		s.userText = ""
 	}
 	s.resetGenLocked()
-	s.emit(telemetry.TTSCancelled, s.now(), gen, 0, map[string]any{"reason": "late_continuation"})
+	now := s.now()
+	if !s.userSpeaking && s.pendingEnd {
+		// Speech already ended while we were waiting in Thinking for ASR;
+		// re-arm the silence window from now so ASR.Finalize has time to flush
+		// before commit instead of committing immediately on a partial transcript.
+		s.endTs = now
+		s.d.Policy.OnSpeechEnd(now)
+	}
+	s.emit(telemetry.TTSCancelled, now, gen, 0, map[string]any{"reason": "late_continuation", "stage": stage})
+	if glog != nil {
+		glog.LogAttrs(gctx, slog.LevelWarn, "generation_cancelled",
+			slog.String("reason", "late_continuation"),
+			slog.String("stage", stage),
+		)
+	}
 }
 
 // Stats returns a snapshot of counters.
 func (s *Session) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Stats{State: s.m.State(), Turn: s.id.Turn(), StaleUser: s.id.StaleUser, StaleAgent: s.id.StaleAgent}
+	return Stats{
+		State:          s.m.State(),
+		Turn:           s.id.Turn(),
+		StaleUser:      s.id.StaleUser,
+		StaleAgent:     s.id.StaleAgent,
+		TurnsAnswered:  s.turnsAnswered,
+		Cancelled:      s.cancelledCount,
+		DiscardedEmpty: s.discardedEmpty,
+	}
 }
 
 // Close hangs up. It is idempotent.

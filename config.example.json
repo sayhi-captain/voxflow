@@ -1,0 +1,72 @@
+{
+  "server": {
+    "addr": "127.0.0.1:8080",
+    "max_calls": 2,
+    "max_call_minutes": 10,
+    "max_silence_timeouts": 3,
+    "read_header_timeout_ms": 10000,
+    "shutdown_timeout_ms": 5000,
+    "log_level": "info",
+    "log_format": "text"
+  },
+  "session": {
+    "default_language": "en-US",
+    "max_history": 24,
+    "post_playback_echo_guard_ms": 700,
+    "agent_hangup_drain_ms": 650,
+    "other_hangup_drain_ms": 150
+  },
+  "vad": {
+    "strategy": "energy",
+    "min_speech_ms": 128,
+    "min_silence_ms": 224,
+    "energy_center_db": -28,
+    "energy_slope_db": 3,
+    "pos_threshold": 0.5,
+    "neg_threshold": 0.35,
+    "hiss_zcr": 0.45,
+    "hiss_level_db": -30,
+    "hiss_factor": 0.5
+  },
+  "endpoint": {
+    "strategy": "dynamic_lexical",
+    "fixed_silence_ms": 750,
+    "hesitation_silence_ms": 1200,
+    "terminal_silence_ms": 450,
+    "hesitation_max_words": 2,
+    "hesitation_words": [
+      "yeah", "yes", "okay", "ok", "well", "so",
+      "um", "uh", "uhh", "umm", "hmm", "hm",
+      "erm", "like", "right", "wait", "actually",
+      "and", "but", "or",
+      "嗯", "呃", "那个", "就是", "然后"
+    ],
+    "terminal_phrases": [
+      "bye", "bye bye", "goodbye", "good bye", "see you",
+      "thanks", "thank you",
+      "拜拜", "再见", "谢谢"
+    ]
+  },
+  "chunker": {
+    "min_sentence": 8,
+    "min_sentence_cjk": 3,
+    "first_clause": 18,
+    "first_clause_cjk": 8,
+    "first_chunk_max_words": 8,
+    "first_chunk_min_runes": 36,
+    "max_unflushed": 160
+  },
+  "asr": {
+    "model": "nova-3",
+    "language": "en-US"
+  },
+  "llm": {
+    "provider": "",
+    "enable_thinking": false,
+    "allow_compression": false
+  },
+  "tts": {
+    "model": "sonic-3",
+    "version": "2026-08-14"
+  }
+}

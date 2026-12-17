@@ -21,7 +21,8 @@
   .msg.agent { color: #1a7f4b; }
   .ev { font: .75rem ui-monospace, monospace; margin: .1rem 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .note { font-size: .8rem; opacity: .7; }
-  input[type=text] { font: inherit; padding: .35rem; width: 14rem; }
+  input[type=text], select { font: inherit; padding: .35rem .5rem; border-radius: 6px; border: 1px solid #8886; }
+  input[type=text] { width: 14rem; }
 </style>
 </head>
 <body>
@@ -30,6 +31,18 @@
 <div class="row">
   <button id="start" class="primary">Start call</button>
   <button id="stop" disabled>Hang up</button>
+  <label>Language
+    <select id="lang" aria-label="Language">
+      <option value="en-US" selected>English (US)</option>
+      <option value="zh-CN">中文 (普通话)</option>
+      <option value="es">Español</option>
+      <option value="ja">日本語</option>
+      <option value="fr">Français</option>
+      <option value="de">Deutsch</option>
+      <option value="ko">한국어</option>
+      <option value="multi">Auto (Multi)</option>
+    </select>
+  </label>
   <label id="tokenWrap" hidden>token <input type="text" id="token" autocomplete="off"></label>
   <span id="status">idle</span>
 </div>
@@ -46,7 +59,9 @@ if (tokenParam === null && location.hash === "#token") $("tokenWrap").hidden = f
 
 let ws, ctx, pctx, stream, node, player, resample = (x) => x;
 
-function setStatus(s) { $("status").textContent = s; }
+function setStatus(s) {
+  $("status").textContent = s;
+}
 function addMsg(role, text) {
   const d = document.createElement("div");
   d.className = "msg " + role;
@@ -88,11 +103,13 @@ function playFrame(buf) {
 
 async function start() {
   $("start").disabled = true;
+  $("transcript").textContent = "";
+  $("events").textContent = "";
   try {
     setStatus("requesting microphone…");
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-    });
+    const audioConstraints = { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+    stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    const trackSettings = stream.getAudioTracks()[0]?.getSettings?.() || {};
     ctx = new AudioContext({ latencyHint: "interactive" });
     await ctx.audioWorklet.addModule("mic-worklet.js");
     // Playback runs in its own 16 kHz context so agent audio is never resampled
@@ -109,18 +126,49 @@ async function start() {
     node = new AudioWorkletNode(ctx, "mic-processor");
     src.connect(node); // not connected to destination: no mic monitoring
 
+    const clientMeta = {
+      type: "client_meta",
+      mic_hz: ctx.sampleRate,
+      play_hz: pctx.sampleRate,
+      aec: trackSettings.echoCancellation ?? audioConstraints.echoCancellation,
+      ns: trackSettings.noiseSuppression ?? audioConstraints.noiseSuppression,
+      agc: trackSettings.autoGainControl ?? audioConstraints.autoGainControl,
+      resampler: ctx.sampleRate === 16000 ? "native-16k" : "fir-lpf-linear"
+    };
+
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const tok = tokenParam ?? $("token").value;
-    ws = new WebSocket(`${proto}//${location.host}/ws` + (tok ? `?token=${encodeURIComponent(tok)}` : ""));
+    const qs = new URLSearchParams();
+    if (tok) qs.set("token", tok);
+    if ($("lang").value) qs.set("lang", $("lang").value);
+    const qstr = qs.toString();
+    ws = new WebSocket(`${proto}//${location.host}/ws` + (qstr ? `?${qstr}` : ""));
     ws.binaryType = "arraybuffer";
-    ws.onopen = () => setStatus("connecting…");
+    ws.onopen = () => {
+      setStatus("connecting…");
+      try { ws.send(JSON.stringify(clientMeta)); } catch {}
+    };
     ws.onmessage = ev => {
       if (typeof ev.data !== "string") { playFrame(ev.data); return; }
       const m = JSON.parse(ev.data);
-      if (m.type === "ready") { setStatus("live — speak"); $("stop").disabled = false; }
+      if (m.type === "ready") {
+        if (m.language) $("lang").value = m.language;
+        setStatus("live — speak");
+        $("stop").disabled = false;
+      }
+      else if (m.type === "language") {
+        if (m.language) $("lang").value = m.language;
+        setStatus("live — speak (" + m.language + ")");
+      }
       else if (m.type === "transcript") { if (m.role === "user") addUser(m.text); else addMsg(m.role, m.text); }
       else if (m.type === "event") addEvent(m.event);
-      else if (m.type === "error") { setStatus("error: " + m.message); addMsg("agent", "[" + m.message + "]"); }
+      else if (m.type === "call_end") {
+        setStatus("call ended (" + (m.reason || "auto") + ")");
+      }
+      else if (m.type === "error") {
+        setStatus("error: " + m.message);
+        addMsg("agent", "[" + m.message + "]");
+      }
     };
     ws.onclose = () => stop(false);
     ws.onerror = () => setStatus("connection error");
@@ -148,6 +196,12 @@ function stop(userInitiated = true) {
 }
 $("start").onclick = start;
 $("stop").onclick = () => stop(true);
+$("lang").onchange = () => {
+  if (ws && ws.readyState === 1) {
+    setStatus("switching language…");
+    ws.send(JSON.stringify({ type: "set_language", language: $("lang").value }));
+  }
+};
 </script>
 </body>
 </html>

@@ -1,50 +1,90 @@
 package vad
 
-import "github.com/sayhi-captain/voxflow/internal/audio"
+import (
+	"math"
+
+	"github.com/sayhi-captain/voxflow/internal/audio"
+)
 
 // tracker applies hysteresis and the min-silence hangover to a probability
 // stream for one session.
 type tracker struct {
 	speaking      bool
 	silentBlocks  int
+	speechStart   int64
 	lastSpeechEnd int64
+	peakDB        float64
 	// onset candidate: consecutive positive blocks not yet confirmed as speech
 	pendingBlocks int
 	pendingStart  int64
+	pendingPeakDB float64
 }
 
-func (t *tracker) step(cfg Config, hangoverBlocks, minSpeechBlocks int, pts int64, p float32) (EventKind, int64) {
+func blockPeakDB(samples []int16) float64 {
+	var peak int32
+	for _, s := range samples {
+		v := int32(s)
+		if v < 0 {
+			v = -v
+		}
+		if v > peak {
+			peak = v
+		}
+	}
+	if peak == 0 {
+		return -120.0
+	}
+	return 20 * math.Log10(float64(peak)/32768.0)
+}
+
+func (t *tracker) step(cfg Config, hangoverBlocks, minSpeechBlocks int, pts int64, p float32, db float64) (ev EventKind, ts int64, speechMs, peakDB float64) {
 	blockEnd := pts + audio.VADBlock
 	if !t.speaking {
 		if p < cfg.PosThreshold {
-			t.pendingBlocks = 0
-			return EventNone, 0
+			if t.pendingBlocks == 0 || p < cfg.NegThreshold {
+				t.pendingBlocks = 0
+				return EventNone, 0, 0, 0
+			}
+			// Keep onset alive across a brief syllable dip within hysteresis band.
+			if db > t.pendingPeakDB {
+				t.pendingPeakDB = db
+			}
+			return EventNone, 0, 0, 0
 		}
 		if t.pendingBlocks == 0 {
 			t.pendingStart = pts
+			t.pendingPeakDB = db
+		} else if db > t.pendingPeakDB {
+			t.pendingPeakDB = db
 		}
 		t.pendingBlocks++
 		if t.pendingBlocks < minSpeechBlocks {
-			return EventNone, 0
+			return EventNone, 0, 0, 0
 		}
 		t.pendingBlocks = 0
 		t.speaking = true
 		t.silentBlocks = 0
+		t.speechStart = t.pendingStart
 		t.lastSpeechEnd = blockEnd
-		return EventSpeechStart, t.pendingStart
+		t.peakDB = t.pendingPeakDB
+		return EventSpeechStart, t.pendingStart, 0, 0
 	}
 	if p >= cfg.NegThreshold {
 		t.silentBlocks = 0
 		t.lastSpeechEnd = blockEnd
-		return EventNone, 0
+		if db > t.peakDB {
+			t.peakDB = db
+		}
+		return EventNone, 0, 0, 0
 	}
 	t.silentBlocks++
 	if t.silentBlocks >= hangoverBlocks {
 		t.speaking = false
 		t.silentBlocks = 0
-		return EventSpeechEnd, t.lastSpeechEnd
+		durMs := float64(t.lastSpeechEnd-t.speechStart) * 1000.0 / float64(audio.SampleRate)
+		return EventSpeechEnd, t.lastSpeechEnd, durMs, t.peakDB
 	}
-	return EventNone, 0
+	return EventNone, 0, 0, 0
 }
 
 // TickEngine adapts a Model + hysteresis into the tick-batched Engine.
@@ -88,7 +128,8 @@ func (e *TickEngine) ProcessTick(batch []Block) []Result {
 			t = &tracker{}
 			e.state[b.Session] = t
 		}
-		ev, ts := t.step(e.cfg, e.hangoverBlocks, e.minSpeechBlocks, b.PtsSamples, probs[i])
+		db := blockPeakDB(b.Samples)
+		ev, ts, speechMs, peakDB := t.step(e.cfg, e.hangoverBlocks, e.minSpeechBlocks, b.PtsSamples, probs[i], db)
 		out[i] = Result{
 			Session:    b.Session,
 			PtsSamples: b.PtsSamples,
@@ -96,6 +137,8 @@ func (e *TickEngine) ProcessTick(batch []Block) []Result {
 			Event:      ev,
 			EventTs:    ts,
 			Speaking:   t.speaking,
+			SpeechMs:   speechMs,
+			PeakDB:     peakDB,
 		}
 	}
 	return out

@@ -1,12 +1,15 @@
 // Command server runs live voice calls over WebSocket with Deepgram (ASR),
-// OpenAI (LLM) and Cartesia (TTS) on the fixed-silence endpoint arm.
+// OpenAI-compatible (LLM) and Cartesia (TTS).
 //
-// Configuration is by environment variable; see README.md.
+// Configuration layers: built-in defaults -> optional JSON file (-config or
+// VOXFLOW_CONFIG) -> environment variable overrides; see config.example.json
+// and README.md.
 package main
 
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -14,24 +17,20 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/clock"
-	"github.com/sayhi-captain/voxflow/internal/experiment"
+	"github.com/sayhi-captain/voxflow/internal/config"
 	"github.com/sayhi-captain/voxflow/internal/live"
 	"github.com/sayhi-captain/voxflow/internal/pacer"
 	"github.com/sayhi-captain/voxflow/internal/provider/cartesia"
 	"github.com/sayhi-captain/voxflow/internal/provider/deepgram"
 	"github.com/sayhi-captain/voxflow/internal/provider/openai"
+	"github.com/sayhi-captain/voxflow/internal/session"
 	"github.com/sayhi-captain/voxflow/web"
 )
-
-const defaultSystem = "You are Vox, a friendly voice assistant on a phone call. If asked your name, say you are Vox. " +
-	"Reply in one to three short spoken sentences. Plain text only: no lists, markdown, emoji or URLs. " +
-	"If you did not understand, ask a brief clarifying question."
 
 func main() {
 	if err := run(); err != nil {
@@ -40,110 +39,146 @@ func main() {
 	}
 }
 
-func env(key, def string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
+func parseLogLevel(raw string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
 	}
-	return def
 }
 
-func envInt(key string, def int) (int, error) {
-	v := strings.TrimSpace(os.Getenv(key))
-	if v == "" {
-		return def, nil
+func newLogger(levelStr, format string) *slog.Logger {
+	var level slog.LevelVar
+	level.Set(parseLogLevel(levelStr))
+	opts := &slog.HandlerOptions{Level: &level}
+	if strings.EqualFold(format, "json") {
+		return slog.New(slog.NewJSONHandler(os.Stderr, opts))
 	}
-	n, err := strconv.Atoi(v)
-	if err != nil {
-		return 0, fmt.Errorf("%s: %w", key, err)
-	}
-	return n, nil
+	return slog.New(slog.NewTextHandler(os.Stderr, opts))
 }
 
 func run() error {
-	var missing []string
-	need := func(key string) string {
-		v := strings.TrimSpace(os.Getenv(key))
-		if v == "" {
-			missing = append(missing, key)
-		}
-		return v
-	}
-	dgKey, oaKey, oaModel := need("DEEPGRAM_API_KEY"), need("OPENAI_API_KEY"), need("OPENAI_MODEL")
-	cKey, cVoice := need("CARTESIA_API_KEY"), need("CARTESIA_VOICE_ID")
-	if len(missing) > 0 {
-		return fmt.Errorf("missing required environment: %s", strings.Join(missing, ", "))
-	}
+	configPath := flag.String("config", "", "path to JSON config file (overrides VOXFLOW_CONFIG)")
+	flag.Parse()
 
-	addr := env("VOXFLOW_ADDR", "127.0.0.1:8080")
-	fixedMs, err := envInt("VOXFLOW_FIXED_SILENCE_MS", 500)
+	cfg, err := config.Load(*configPath, os.Getenv)
 	if err != nil {
 		return err
 	}
-	minSpeech, err := envInt("VOXFLOW_MIN_SPEECH_MS", 96)
-	if err != nil {
-		return err
-	}
-	maxCalls, err := envInt("VOXFLOW_MAX_CALLS", 2)
-	if err != nil {
-		return err
-	}
-	maxMin, err := envInt("VOXFLOW_MAX_CALL_MINUTES", 10)
-	if err != nil {
-		return err
-	}
+	exp := cfg.ExperimentConfig()
+	log := newLogger(cfg.Server.LogLevel, cfg.Server.LogFormat)
 
-	cfg := experiment.Default()
-	cfg.Endpoint.FixedSilenceMs = fixedMs
-	cfg.VAD.MinSpeechMs = minSpeech
-	cfg.Providers.MockRouteMs = 0
-	if err := cfg.Validate(); err != nil {
-		return err
-	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	llm, err := openai.New(openai.Config{
-		APIKey: oaKey, Model: oaModel, BaseURL: env("OPENAI_BASE_URL", ""),
+		APIKey:           string(cfg.LLM.APIKey),
+		Model:            cfg.LLM.Model,
+		BaseURL:          cfg.LLM.BaseURL,
+		Provider:         cfg.LLM.Provider,
+		ExtraBody:        cfg.LLM.ExtraBody,
+		EnableThinking:   cfg.LLM.EnableThinking,
+		AllowCompression: cfg.LLM.AllowCompression,
 		OnTiming: func(t openai.Timing) {
-			log.Info("llm timing", "model", oaModel,
-				"reused_conn", t.ReusedConn, "connect_ms", t.Connect.Milliseconds(),
-				"headers_ms", t.Headers.Milliseconds(), "first_token_ms", t.FirstToken.Milliseconds(),
-				"total_ms", t.Total.Milliseconds(), "status", t.Status, "ok", t.CompletedOK)
+			lvl := slog.LevelInfo
+			errStr := ""
+			if t.Err != nil {
+				errStr = t.Err.Error()
+				if errors.Is(t.Err, context.Canceled) || errors.Is(t.Err, context.DeadlineExceeded) {
+					lvl = slog.LevelWarn
+				} else {
+					lvl = slog.LevelError
+				}
+			}
+			attrs := []slog.Attr{
+				slog.Int64("call_id", int64(t.Tags.Session)),
+				slog.Uint64("turn", t.Tags.TurnID),
+				slog.Uint64("gen", t.Tags.GenID),
+				slog.String("dialect", string(t.Dialect)),
+				slog.String("model", t.Model),
+				slog.String("thinking_param", t.ThinkingParam),
+				slog.Bool("reused_conn", t.ReusedConn),
+				slog.Int64("connect_ms", t.Connect.Milliseconds()),
+				slog.Int64("headers_ms", t.Headers.Milliseconds()),
+				slog.Bool("reasoning_seen", t.ReasoningSeen),
+				slog.Int64("reasoning_ms", t.ReasoningTime.Milliseconds()),
+				slog.Int64("first_token_ms", t.FirstToken.Milliseconds()),
+				slog.Int64("total_ms", t.Total.Milliseconds()),
+				slog.Int("status", t.Status),
+				slog.Bool("ok", t.CompletedOK),
+			}
+			if t.CancelStage != "" {
+				attrs = append(attrs, slog.String("cancel_stage", t.CancelStage))
+			}
+			if errStr != "" {
+				attrs = append(attrs, slog.String("err", errStr))
+			}
+			log.LogAttrs(ctx, lvl, "llm_timing", attrs...)
 		},
 	})
 	if err != nil {
 		return err
 	}
 	tts, err := cartesia.New(cartesia.Config{
-		APIKey: cKey, VoiceID: cVoice, Model: env("CARTESIA_MODEL", ""), Version: env("CARTESIA_VERSION", ""),
+		APIKey:  string(cfg.TTS.APIKey),
+		VoiceID: cfg.TTS.VoiceID,
+		Model:   cfg.TTS.Model,
+		Version: cfg.TTS.Version,
+		URL:     cfg.TTS.URL,
 	})
 	if err != nil {
 		return err
 	}
 	defer tts.Close()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	pc := clock.NewReal()
 	pw := pacer.New()
 	go pw.Run(ctx, pc)
 
+	caps := session.Capabilities{
+		VAD:      cfg.VAD.Strategy,
+		Endpoint: cfg.Endpoint.Strategy,
+		BargeIn:  "disabled",
+		Intent:   "direct_llm",
+		ASR:      "deepgram/" + cfg.ASR.Model,
+		LLM:      string(llm.Dialect()) + "/" + cfg.LLM.Model,
+		TTS:      "cartesia/" + cfg.TTS.Model,
+	}
+
 	srv, err := live.New(live.Config{
-		Experiment: cfg,
-		System:     env("VOXFLOW_SYSTEM_PROMPT", defaultSystem),
-		NewASR: func(ctx context.Context) (live.ASR, error) {
+		Experiment:      exp,
+		System:          cfg.Session.SystemPrompt,
+		DefaultLanguage: cfg.Session.DefaultLanguage,
+		NewASRWithLang: func(ctx context.Context, lang string) (live.ASR, error) {
 			return deepgram.Dial(ctx, deepgram.Config{
-				APIKey: dgKey, Model: env("DEEPGRAM_MODEL", ""), Language: env("DEEPGRAM_LANGUAGE", ""),
+				APIKey:   string(cfg.ASR.APIKey),
+				Model:    cfg.ASR.Model,
+				Language: lang,
+				URL:      cfg.ASR.URL,
 			})
 		},
-		LLM:        llm,
-		TTS:        tts,
-		Pacer:      pw,
-		PacerClock: pc,
-		MaxCalls:   maxCalls,
-		MaxCall:    time.Duration(maxMin) * time.Minute,
-		Token:      os.Getenv("VOXFLOW_TOKEN"),
-		Log:        log,
+		LLM:                     llm,
+		TTS:                     tts,
+		NewVADModel:             cfg.NewVADModel,
+		NewEndpoint:             cfg.NewEndpoint,
+		Capabilities:            caps,
+		ChunkerCfg:              cfg.ChunkerCfg(),
+		MaxHistory:              cfg.Session.MaxHistory,
+		PostPlaybackEchoGuardMs: cfg.Session.PostPlaybackEchoGuardMs,
+		AgentHangupDrain:        time.Duration(cfg.Session.AgentHangupDrainMs) * time.Millisecond,
+		OtherHangupDrain:        time.Duration(cfg.Session.OtherHangupDrainMs) * time.Millisecond,
+		Pacer:                   pw,
+		PacerClock:              pc,
+		MaxCalls:                cfg.Server.MaxCalls,
+		MaxCall:                 time.Duration(cfg.Server.MaxCallMinutes) * time.Minute,
+		MaxSilenceTimeouts:      cfg.Server.MaxSilenceTimeouts,
+		Token:                   string(cfg.Server.Token),
+		Log:                     log,
 	})
 	if err != nil {
 		return err
@@ -158,15 +193,41 @@ func run() error {
 	mux.HandleFunc("/ws", srv.ServeWS)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
 
-	host, _, _ := net.SplitHostPort(addr)
-	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) && os.Getenv("VOXFLOW_TOKEN") == "" {
-		log.Warn("listening on a non-loopback address without VOXFLOW_TOKEN: anyone who can reach it can spend your API credits")
+	host, _, _ := net.SplitHostPort(cfg.Server.Addr)
+	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) && cfg.Server.Token == "" {
+		log.LogAttrs(ctx, slog.LevelWarn, "insecure_listen_addr",
+			slog.String("addr", cfg.Server.Addr),
+			slog.String("detail", "listening on non-loopback without VOXFLOW_TOKEN"),
+		)
 	}
 
-	hs := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	hs := &http.Server{
+		Addr:              cfg.Server.Addr,
+		Handler:           mux,
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout(),
+	}
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServe() }()
-	log.Info("voxflow listening", "addr", "http://"+addr, "fixed_silence_ms", fixedMs, "max_calls", maxCalls)
+	log.LogAttrs(ctx, slog.LevelInfo, "voxflow_listening",
+		slog.String("addr", cfg.Server.Addr),
+		slog.String("vad_strategy", caps.VAD),
+		slog.String("endpoint_strategy", caps.Endpoint),
+		slog.String("barge_in_strategy", caps.BargeIn),
+		slog.String("intent_strategy", caps.Intent),
+		slog.String("asr_cap", caps.ASR),
+		slog.String("llm_cap", caps.LLM),
+		slog.String("tts_cap", caps.TTS),
+		slog.Int("fixed_silence_ms", cfg.Endpoint.FixedSilenceMs),
+		slog.Int("min_speech_ms", cfg.VAD.MinSpeechMs),
+		slog.Int("vad_min_silence_ms", cfg.VAD.MinSilenceMs),
+		slog.Float64("vad_center_db", cfg.VAD.EnergyCenterDB),
+		slog.String("llm_dialect", string(llm.Dialect())),
+		slog.String("llm_model", cfg.LLM.Model),
+		slog.String("asr_model", cfg.ASR.Model),
+		slog.String("tts_model", cfg.TTS.Model),
+		slog.String("config_hash", exp.Hash()),
+		slog.Int("max_calls", cfg.Server.MaxCalls),
+	)
 
 	select {
 	case err := <-errc:
@@ -174,7 +235,7 @@ func run() error {
 			return err
 		}
 	case <-ctx.Done():
-		sctx, c := context.WithTimeout(context.Background(), 5*time.Second)
+		sctx, c := context.WithTimeout(context.Background(), cfg.ShutdownTimeout())
 		defer c()
 		_ = hs.Shutdown(sctx)
 	}

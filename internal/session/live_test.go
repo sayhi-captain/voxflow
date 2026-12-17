@@ -1,10 +1,14 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/arbiter"
 	"github.com/sayhi-captain/voxflow/internal/clock"
@@ -290,16 +294,20 @@ func TestLateContinuationMergesTranscriptAndHistory(t *testing.T) {
 	}
 	ctx := lr.llm.ctx
 
-	// LLM has not produced audio yet; the user keeps talking.
+	// LLM has not produced audio yet; VAD fires first, which alone must not
+	// cancel until ASR confirms actual speech.
 	resume := lr.now + blk
 	lr.speechStart(resume)
+	if ctx.Err() != nil {
+		t.Fatal("LLM/TTS context cancelled on raw VAD onset before ASR confirmed speech")
+	}
+	lr.s.OnASR(provider.ASRResult{Text: "five five five one two", Final: true})
 	if ctx.Err() == nil {
-		t.Fatal("LLM/TTS context not cancelled on late continuation")
+		t.Fatal("LLM/TTS context not cancelled once ASR confirmed late continuation")
 	}
 	if st := lr.s.Stats(); st.State != state.Listening || st.Turn != 1 {
 		t.Fatalf("stats = %+v, want Listening on SAME turn", st)
 	}
-	lr.s.OnASR(provider.ASRResult{Text: "five five five one two", Final: true})
 	lr.speechEnd(resume + 8000)
 	lr.run(resume + 8000 + 8000 + 3*blk)
 
@@ -312,6 +320,49 @@ func TestLateContinuationMergesTranscriptAndHistory(t *testing.T) {
 	}
 	if len(req.History) != 1 || req.History[0].Content != req.UserText {
 		t.Fatalf("history = %+v (the superseded user message must be replaced, not duplicated)", req.History)
+	}
+}
+
+func TestNoiseDuringThinkingDoesNotCancelOrRecommit(t *testing.T) {
+	lr := newLiveRig(t)
+	lr.speakAndCommit("hello")
+	if lr.llm.calls() != 1 {
+		t.Fatalf("calls = %d", lr.llm.calls())
+	}
+	ctx := lr.llm.ctx
+
+	// Multiple short VAD noise bursts with zero ASR output while Thinking
+	// must neither cancel the in-flight LLM nor trigger s.carry re-commits.
+	for i := 0; i < 3; i++ {
+		start := lr.now + 2*blk
+		lr.speechStart(start)
+		lr.speechEnd(start + 3*blk) // 96 ms noise burst
+		lr.run(lr.now + 10000)      // > 500 ms silence
+	}
+	if ctx.Err() != nil {
+		t.Fatal("noise burst cancelled in-flight LLM")
+	}
+	if got := telemetry.Count(lr.tl.Events(), telemetry.TTSCancelled); got != 0 {
+		t.Fatalf("TTSCancelled = %d, want 0", got)
+	}
+	if lr.llm.calls() != 1 {
+		t.Fatalf("LLM calls = %d, want 1", lr.llm.calls())
+	}
+	if lr.s.Stats().State != state.Thinking {
+		t.Fatalf("state = %s, want Thinking", lr.s.Stats().State)
+	}
+
+	// The original generation finishes and plays out normally.
+	lr.llm.sink(provider.LLMChunk{Text: "Hi there.", Final: true})
+	lr.tts.sink(provider.TTSAudio{First: true, PCM: pcm(320, 5), Final: true})
+	lr.pump(2)
+	if st := lr.s.Stats(); st.State != state.Listening || st.Turn != 2 {
+		t.Fatalf("after reply: %+v, want Listening turn 2", st)
+	}
+	// Stale noise pendingEnd must not trigger a phantom follow-up commit.
+	lr.run(lr.now + 10000)
+	if lr.llm.calls() != 1 {
+		t.Fatalf("LLM calls after reply = %d, want 1", lr.llm.calls())
 	}
 }
 
@@ -426,5 +477,185 @@ func TestCloseCancelsLiveGeneration(t *testing.T) {
 	lr.pump(2)
 	if lr.tts.opens != 0 || len(lr.frames) != 0 {
 		t.Fatal("work happened after hangup")
+	}
+}
+
+func TestAgentAutoHangupStripsMarkerAcrossDeltas(t *testing.T) {
+	lr := newLiveRig(t)
+	var reasons []string
+	lr.s.d.OnHangup = func(r string) { reasons = append(reasons, r) }
+
+	lr.speakAndCommit("goodbye")
+	// Split [[END_CALL]] across awkward deltas.
+	lr.llm.sink(provider.LLMChunk{Text: "Take care, goodbye! [[END_"})
+	lr.llm.sink(provider.LLMChunk{Text: "CALL]]"})
+	lr.llm.sink(provider.LLMChunk{Final: true})
+
+	for _, p := range lr.tts.texts() {
+		if p.text != "" && (p.text == "[[END_CALL]]" || p.text[len(p.text)-1] == '[' || p.text[len(p.text)-1] == ']') {
+			t.Fatalf("marker leaked to TTS: %q", p.text)
+		}
+	}
+	if len(reasons) != 0 {
+		t.Fatalf("hung up before farewell audio played: %v", reasons)
+	}
+	lr.tts.sink(provider.TTSAudio{First: true, PCM: pcm(320, 4), Final: true})
+	lr.pump(2) // 1 audio frame + completion
+	if len(reasons) != 1 || reasons[0] != "agent_hangup" {
+		t.Fatalf("hangup reasons = %v, want [agent_hangup]", reasons)
+	}
+	if len(lr.texts) != 2 || lr.texts[1][1] != "Take care, goodbye!" {
+		t.Fatalf("transcript leaked marker: %+v", lr.texts)
+	}
+}
+
+func TestSilenceTimeoutAutoHangup(t *testing.T) {
+	lr := newLiveRig(t)
+	lr.s.d.MaxSilenceTimeouts = 2
+	var reasons []string
+	lr.s.d.OnHangup = func(r string) { reasons = append(reasons, r) }
+
+	// First 10s silence window: warns via event, does not hang up yet.
+	lr.run(clock.MsToSamples(10000) + 3*blk)
+	if len(reasons) != 0 {
+		t.Fatalf("hung up too early: %v", reasons)
+	}
+	// Second 10s silence window: triggers auto hangup.
+	lr.run(lr.now + clock.MsToSamples(10000) + 3*blk)
+	if len(reasons) != 1 || reasons[0] != "silence_timeout" {
+		t.Fatalf("hangup reasons = %v, want [silence_timeout]", reasons)
+	}
+}
+
+func TestDelayedEchoAfterTTSCompletedIsIgnored(t *testing.T) {
+	lr := newLiveRig(t)
+	lr.speakAndCommit("hi")
+	lr.llm.sink(provider.LLMChunk{Text: "Hello there.", Final: true})
+	lr.tts.sink(provider.TTSAudio{First: true, PCM: pcm(320, 3), Final: true})
+	lr.pump(2)
+	if lr.s.Stats().State != state.Listening {
+		t.Fatal("expected Listening after TTSCompleted")
+	}
+	// Trailing echo 520ms after TTSCompleted with no VADSpeechStart must be dropped.
+	lr.run(lr.now + clock.MsToSamples(520))
+	lr.s.OnASR(provider.ASRResult{Text: "hello there", Final: true})
+	// Stray interim even after the 700ms guard with no VADSpeechStart must be dropped.
+	lr.run(lr.now + clock.MsToSamples(500))
+	lr.s.OnASR(provider.ASRResult{Text: "stray ghost", Final: false})
+	lr.run(lr.now + clock.MsToSamples(1000))
+	if got := telemetry.Count(lr.tl.Events(), telemetry.ASRFinal); got != 1 {
+		t.Fatalf("ASRFinal count = %d, want 1 (post-playback echo should be dropped)", got)
+	}
+	if got := telemetry.Count(lr.tl.Events(), telemetry.ASRPartial); got != 1 {
+		t.Fatalf("ASRPartial count = %d, want 1 (stray interim without speech should be dropped)", got)
+	}
+	if got := telemetry.Count(lr.tl.Events(), telemetry.TurnEvaluated); got != 0 {
+		t.Fatalf("unexpected TurnEvaluated count = %d", got)
+	}
+}
+
+func TestLateContinuationAfterSpeechEndWaitsForSilenceWindow(t *testing.T) {
+	lr := newLiveRig(t)
+	lr.speakAndCommit("Ok. Kind")
+	if lr.llm.calls() != 1 {
+		t.Fatalf("calls = %d, want 1", lr.llm.calls())
+	}
+
+	// User speaks and stops while still in Thinking; >500ms passes before ASR arrives.
+	resume := lr.now + blk
+	lr.speechStart(resume)
+	lr.speechEnd(resume + 3200)
+	lr.run(resume + 3200 + clock.MsToSamples(550))
+
+	// ASR partial arrives and cancels gen 1.
+	lr.s.OnASR(provider.ASRResult{Text: "Japanese", Final: false})
+	if lr.s.Stats().State != state.Listening {
+		t.Fatalf("state = %s, want Listening", lr.s.Stats().State)
+	}
+
+	// One tick later must NOT immediately commit before Finalize/final arrives.
+	lr.run(lr.now + blk)
+	if lr.llm.calls() != 1 {
+		t.Fatalf("committed immediately on partial after late_continuation: calls=%d", lr.llm.calls())
+	}
+
+	// Final transcript arrives before the re-armed silence window expires.
+	lr.s.OnASR(provider.ASRResult{Text: "Japanese?", Final: true})
+	lr.run(lr.now + clock.MsToSamples(500) + 3*blk)
+	if lr.llm.calls() != 2 {
+		t.Fatalf("calls = %d, want 2", lr.llm.calls())
+	}
+	if got := lr.llm.last().UserText; got != "Ok. Kind Japanese?" {
+		t.Fatalf("merged text = %q, want %q", got, "Ok. Kind Japanese?")
+	}
+}
+
+func TestStructuredLogsAndFirstSentenceTTSSplit(t *testing.T) {
+	var buf bytes.Buffer
+	callLog := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})).
+		With(slog.Int64("call_id", 42))
+
+	lr := newLiveRig(t)
+	lr.s.d.Log = callLog
+
+	lr.speakAndCommit("hello there")
+	// Advance 100ms before first LLM token, then 200ms before sentence end, then 150ms before TTS audio.
+	lr.clk.Advance(100 * time.Millisecond)
+	lr.llm.sink(provider.LLMChunk{Text: "Sure thing", ReasoningDur: 25 * time.Millisecond})
+	lr.clk.Advance(200 * time.Millisecond)
+	lr.llm.sink(provider.LLMChunk{Text: ". How are you?", Final: true})
+	lr.clk.Advance(150 * time.Millisecond)
+	lr.tts.sink(provider.TTSAudio{First: true, PCM: pcm(320, 7), Final: true})
+	lr.pump(2)
+
+	ev, ok := lr.first(telemetry.TTSRequestSent)
+	if !ok {
+		t.Fatal("missing TTSRequestSent event")
+	}
+	if v, _ := ev.Payload["s4_first_sentence_ms"].(float64); v < 199 || v > 201 {
+		t.Fatalf("s4_first_sentence_ms = %v, want ~200", v)
+	}
+	fa, ok := lr.first(telemetry.TTSFirstAudio)
+	if !ok {
+		t.Fatal("missing TTSFirstAudio event")
+	}
+	if v, _ := fa.Payload["s5_tts_ttfb_ms"].(float64); v < 149 || v > 151 {
+		t.Fatalf("s5_tts_ttfb_ms = %v, want ~150", v)
+	}
+
+	out := buf.String()
+	for _, want := range []string{
+		"call_id=42",
+		"msg=vad_speech_end",
+		"msg=turn_committed",
+		"msg=tts_request_sent",
+		"msg=tts_first_audio",
+		"msg=turn_summary",
+		"llm_reasoning_ms=25",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in structured logs:\n%s", want, out)
+		}
+	}
+}
+
+func TestASRFinalWithoutVADStillCommitsTurn(t *testing.T) {
+	lr := newLiveRig(t)
+	// First utterance discarded because ASR was late.
+	lr.speechStart(0)
+	lr.speechEnd(8000)
+	lr.run(8000 + 8000 + 3*blk)
+	if lr.llm.calls() != 0 {
+		t.Fatalf("expected empty turn discard, got %d calls", lr.llm.calls())
+	}
+
+	// Late ASRFinal arrives while Listening with no new VAD onset.
+	lr.s.OnASR(provider.ASRResult{Text: "hello can you hear me", Final: true})
+	lr.run(lr.now + clock.MsToSamples(500) + 4*blk)
+	if lr.llm.calls() != 1 {
+		t.Fatalf("LLM calls = %d, want 1 (ASRFinal must arm endpointing)", lr.llm.calls())
+	}
+	if got := lr.llm.last().UserText; got != "hello can you hear me" {
+		t.Fatalf("UserText = %q", got)
 	}
 }

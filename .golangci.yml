@@ -1,0 +1,18 @@
+version: "2"
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - staticcheck
+    - revive
+    - bodyclose
+    - contextcheck
+    - sloglint
+
+  settings:
+    sloglint:
+      attr-only: true
+      static-msg: true
+      key-naming-case: snake
+      context: scope

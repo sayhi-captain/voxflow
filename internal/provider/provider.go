@@ -9,6 +9,7 @@ package provider
 
 import (
 	"context"
+	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/state"
 )
@@ -19,6 +20,8 @@ type ASRResult struct {
 	Final        bool
 	StartSamples int64
 	EndSamples   int64
+	Confidence   float64 // optional provider confidence [0,1]
+	Language     string  // optional detected language (e.g. "en", "zh")
 }
 
 // StreamingASR is the ASR seam. Finalize forces a vendor flush so a final
@@ -44,11 +47,15 @@ type LLMRequest struct {
 }
 
 // LLMChunk is a text delta. Final marks the end of the reply (it may carry
-// text too). A non-nil Err ends the stream unsuccessfully.
+// text too). EndCall requests closing the call after this reply finishes
+// playing. A non-nil Err ends the stream unsuccessfully.
 type LLMChunk struct {
-	Text  string
-	Final bool
-	Err   error
+	Text         string
+	Final        bool
+	EndCall      bool
+	Reasoning    bool          // true when hidden reasoning tokens are streaming before content
+	ReasoningDur time.Duration // optional reasoning duration observed before content
+	Err          error
 }
 
 // LLM streams a reply. Cancelling ctx must stop upstream generation.

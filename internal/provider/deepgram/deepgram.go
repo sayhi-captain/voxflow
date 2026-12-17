@@ -114,8 +114,10 @@ type resultsMsg struct {
 	Duration float64 `json:"duration"`
 	IsFinal  bool    `json:"is_final"`
 	Channel  struct {
-		Alternatives []struct {
-			Transcript string `json:"transcript"`
+		DetectedLanguage string `json:"detected_language"`
+		Alternatives     []struct {
+			Transcript string  `json:"transcript"`
+			Confidence float64 `json:"confidence"`
 		} `json:"alternatives"`
 	} `json:"channel"`
 }
@@ -141,15 +143,17 @@ func (a *ASR) readLoop() {
 		if json.Unmarshal(data, &m) != nil || m.Type != "Results" || len(m.Channel.Alternatives) == 0 {
 			continue // Metadata, UtteranceEnd, SpeechStarted, ...
 		}
-		text := m.Channel.Alternatives[0].Transcript
-		if text == "" {
+		alt := m.Channel.Alternatives[0]
+		if alt.Transcript == "" {
 			continue
 		}
 		a.results <- provider.ASRResult{
-			Text:         text,
+			Text:         alt.Transcript,
 			Final:        m.IsFinal,
 			StartSamples: int64(m.Start * clock.SampleRate),
 			EndSamples:   int64((m.Start + m.Duration) * clock.SampleRate),
+			Confidence:   alt.Confidence,
+			Language:     m.Channel.DetectedLanguage,
 		}
 	}
 }

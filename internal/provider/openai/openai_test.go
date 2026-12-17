@@ -1,13 +1,16 @@
 package openai
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,9 +47,20 @@ func sse(w http.ResponseWriter, lines ...string) {
 	}
 }
 
+type decodedReq struct {
+	Model              string         `json:"model"`
+	Messages           []chatMessage  `json:"messages"`
+	Stream             bool           `json:"stream"`
+	ReasoningEffort    string         `json:"reasoning_effort"`
+	Thinking           map[string]any `json:"thinking"`
+	EnableThinking     *bool          `json:"enable_thinking"`
+	Reasoning          map[string]any `json:"reasoning"`
+	ChatTemplateKwargs map[string]any `json:"chat_template_kwargs"`
+}
+
 func TestStreamsDeltasAndSendsExpectedRequest(t *testing.T) {
 	var gotAuth, gotPath string
-	var gotBody chatRequest
+	var gotBody decodedReq
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth, gotPath = r.Header.Get("Authorization"), r.URL.Path
 		_ = json.NewDecoder(r.Body).Decode(&gotBody)
@@ -82,7 +96,7 @@ func TestStreamsDeltasAndSendsExpectedRequest(t *testing.T) {
 }
 
 func TestUserTextFallbackWhenNoHistory(t *testing.T) {
-	var body chatRequest
+	var body decodedReq
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		sse(w, `data: [DONE]`)
@@ -230,5 +244,181 @@ func TestRequestsIdentityEncodingAndDecodesStrayGzip(t *testing.T) {
 	}
 	if enc != "identity" {
 		t.Errorf("Accept-Encoding = %q, want identity", enc)
+	}
+}
+
+func TestDisablesThinkingByDialectAndTracksReasoningTiming(t *testing.T) {
+	var gotBody []decodedReq
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req decodedReq
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		gotBody = append(gotBody, req)
+		sse(w,
+			`data: {"choices":[{"delta":{"reasoning_content":"hmm"}}]}`,
+			`data: {"choices":[{"delta":{"content":"Hi."}}]}`,
+			`data: [DONE]`)
+	}))
+	defer srv.Close()
+
+	timings := make(chan Timing, 2)
+	lDefault, _ := New(Config{APIKey: "k", Model: "m", BaseURL: srv.URL, Provider: "deepseek", OnTiming: func(tm Timing) { timings <- tm }})
+	if _, final, err := collect(t, lDefault, provider.LLMRequest{UserText: "x"}); err != nil || !final {
+		t.Fatalf("default call failed: final=%v err=%v", final, err)
+	}
+	tm := <-timings
+	if !tm.ReasoningSeen {
+		t.Error("expected ReasoningSeen=true when reasoning_content arrives")
+	}
+	if tm.Dialect != DialectThinkingObj || tm.ThinkingParam != "thinking.type=disabled" {
+		t.Errorf("dialect=%q param=%q", tm.Dialect, tm.ThinkingParam)
+	}
+
+	lEnabled, _ := New(Config{APIKey: "k", Model: "m", BaseURL: srv.URL, Provider: "deepseek", EnableThinking: true})
+	if _, final, err := collect(t, lEnabled, provider.LLMRequest{UserText: "x"}); err != nil || !final {
+		t.Fatalf("enabled call failed: final=%v err=%v", final, err)
+	}
+
+	if len(gotBody) != 2 {
+		t.Fatalf("got %d requests, want 2", len(gotBody))
+	}
+	if gotBody[0].Thinking["type"] != "disabled" {
+		t.Fatalf("default request thinking = %+v, want disabled", gotBody[0].Thinking)
+	}
+	if gotBody[1].Thinking != nil {
+		t.Fatalf("EnableThinking=true request thinking = %+v, want omitted", gotBody[1].Thinking)
+	}
+}
+
+func TestThinkingControllerDialectsAndExtraBody(t *testing.T) {
+	mkURL := func(host string) string { return "https" + "://" + host + "/v1" }
+	cases := []struct {
+		name     string
+		provider string
+		host     string
+		wantDia  Dialect
+		wantDesc string
+	}{
+		{"deepseek_host", "", "api.deepseek.com", DialectThinkingObj, "thinking.type=disabled"},
+		{"ark_provider", "ark", "custom.local", DialectThinkingObj, "thinking.type=disabled"},
+		{"dashscope_host", "", "dashscope.aliyuncs.com", DialectDashScope, "enable_thinking=false"},
+		{"openrouter_host", "", "openrouter.ai", DialectOpenRouter, "reasoning.enabled=false"},
+		{"groq_host", "", "api.groq.com", DialectStrictLowOnly, "reasoning_effort=low"},
+		{"vllm_provider", "vllm", "127.0.0.1:8000", DialectSelfHosted, "chat_template_kwargs.enable_thinking=false"},
+		{"openai_default", "", "api.openai.com", DialectOpenAI, "reasoning_effort=none"},
+		{"none_provider", "none", "api.openai.com", DialectNone, "omitted"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := NewThinkingController(WithProvider(tc.provider), WithBaseURL(mkURL(tc.host)))
+			if ctrl.Dialect() != tc.wantDia {
+				t.Fatalf("Dialect() = %q, want %q", ctrl.Dialect(), tc.wantDia)
+			}
+			payload := map[string]any{"model": "x"}
+			got := ctrl.Apply("k", payload)
+			if got != tc.wantDesc {
+				t.Fatalf("Apply() = %q, want %q (payload=%v)", got, tc.wantDesc, payload)
+			}
+		})
+	}
+
+	// ExtraBody must copy map on entry and override default dialect.
+	eb := map[string]any{"custom_flag": true}
+	ctrl := NewThinkingController(WithProvider("openai"), WithExtraBody(eb))
+	eb["custom_flag"] = false
+	payload := map[string]any{}
+	if got := ctrl.Apply("k", payload); got != "extra_body_override" {
+		t.Fatalf("Apply = %q", got)
+	}
+	if payload["custom_flag"] != true {
+		t.Fatalf("ExtraBody was not copied defensively: %v", payload)
+	}
+}
+
+func TestHTTP400AutomaticThinkingFallback(t *testing.T) {
+	var attempts atomic.Int32
+	var seenParams []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		var body decodedReq
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenParams = append(seenParams, body.ReasoningEffort)
+		if body.ReasoningEffort == "none" {
+			http.Error(w, `{"error":{"message":"invalid reasoning_effort value: none"}}`, http.StatusBadRequest)
+			return
+		}
+		if body.ReasoningEffort == "minimal" {
+			http.Error(w, `{"error":{"message":"unrecognized request argument: reasoning_effort"}}`, http.StatusBadRequest)
+			return
+		}
+		sse(w, `data: {"choices":[{"delta":{"content":"Recovered."}}]}`, `data: [DONE]`)
+	}))
+	defer srv.Close()
+
+	l, err := New(Config{APIKey: "k", Model: "m", BaseURL: srv.URL, Provider: "openai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, final, err := collect(t, l, provider.LLMRequest{UserText: "hi"})
+	if err != nil || !final || text != "Recovered." {
+		t.Fatalf("text=%q final=%v err=%v", text, final, err)
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("attempts = %d, want 3 (none -> minimal -> omit)", got)
+	}
+	if strings.Join(seenParams, ",") != "none,minimal," {
+		t.Fatalf("seenParams = %v", seenParams)
+	}
+	// Next request should remember FallbackOmit and succeed on attempt 1.
+	if _, final, err := collect(t, l, provider.LLMRequest{UserText: "hi2"}); err != nil || !final {
+		t.Fatalf("second call failed: final=%v err=%v", final, err)
+	}
+	if got := attempts.Load(); got != 4 {
+		t.Fatalf("total attempts = %d, want 4 (cached omit)", got)
+	}
+}
+
+func TestReasoningTimePreservedOnCancel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sse(w, `data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}`)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	timings := make(chan Timing, 1)
+	l, _ := New(Config{APIKey: "k", Model: "m", BaseURL: srv.URL, OnTiming: func(tm Timing) { timings <- tm }})
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := l.Generate(ctx, provider.LLMRequest{UserText: "x"}, func(provider.LLMChunk) {}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	cancel()
+
+	select {
+	case tm := <-timings:
+		if !tm.ReasoningSeen {
+			t.Fatal("expected ReasoningSeen=true")
+		}
+		if tm.ReasoningTime <= 0 {
+			t.Fatalf("ReasoningTime = %v, want > 0 even when cancelled mid-reasoning", tm.ReasoningTime)
+		}
+		if tm.CancelStage != "llm_reasoning" {
+			t.Fatalf("CancelStage = %q, want llm_reasoning", tm.CancelStage)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no timing reported on cancel")
+	}
+}
+
+func TestConfigLogValueRedactsAPIKey(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	cfg := Config{APIKey: "sk-super-secret-value", Model: "gpt-4o", BaseURL: DefaultBaseURL}
+	logger.LogAttrs(context.Background(), slog.LevelInfo, "config_check", slog.Any("cfg", cfg))
+	out := buf.String()
+	if strings.Contains(out, "sk-super-secret-value") {
+		t.Fatalf("APIKey leaked in log output: %s", out)
+	}
+	if !strings.Contains(out, "[redacted]") {
+		t.Fatalf("expected [redacted] in log output: %s", out)
 	}
 }

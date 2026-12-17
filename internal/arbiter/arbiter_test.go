@@ -37,3 +37,75 @@ func TestFixedIdleNeverCommits(t *testing.T) {
 		t.Fatal("committed with no speech")
 	}
 }
+
+func TestDynamicEndpointingAdjustsWindowByUtterance(t *testing.T) {
+	const (
+		base       = 12000 // 750 ms @ 16 kHz
+		hesitation = 19200 // 1200 ms
+		terminal   = 7200  // 450 ms
+	)
+
+	t.Run("hesitation_relaxes_to_1200ms", func(t *testing.T) {
+		d := NewDynamic(base, hesitation, terminal)
+		d.OnSpeechStart(0)
+		d.OnText("yeah, um")
+		d.OnSpeechEnd(16000)
+		if dec := d.Tick(16000 + base); dec.Commit {
+			t.Fatal("committed at 750ms for short hesitation")
+		}
+		if dec := d.Tick(16000 + hesitation); !dec.Commit {
+			t.Fatal("did not commit at 1200ms for short hesitation")
+		}
+	})
+
+	t.Run("terminal_tightens_to_450ms", func(t *testing.T) {
+		d := NewDynamic(base, hesitation, terminal)
+		d.OnSpeechStart(0)
+		d.OnText("Bye bye!")
+		d.OnSpeechEnd(16000)
+		if dec := d.Tick(16000 + terminal - 1); dec.Commit {
+			t.Fatal("committed before 450ms")
+		}
+		if dec := d.Tick(16000 + terminal); !dec.Commit {
+			t.Fatal("did not commit at 450ms for terminal phrase")
+		}
+	})
+
+	t.Run("terminal_suffix_matches_multi_clause_farewell", func(t *testing.T) {
+		d := NewDynamic(base, hesitation, terminal)
+		d.OnSpeechStart(0)
+		d.OnText("Okay. Bye bye.")
+		d.OnSpeechEnd(16000)
+		if dec := d.Tick(16000 + terminal); !dec.Commit {
+			t.Fatal("did not commit at 450ms for multi-clause farewell")
+		}
+	})
+
+	t.Run("normal_utterance_uses_baseline_750ms", func(t *testing.T) {
+		d := NewDynamic(base, hesitation, terminal)
+		d.OnSpeechStart(0)
+		d.OnText("What is the weather in Tokyo")
+		d.OnSpeechEnd(16000)
+		if dec := d.Tick(16000 + terminal); dec.Commit {
+			t.Fatal("committed early for normal sentence")
+		}
+		if dec := d.Tick(16000 + base); !dec.Commit {
+			t.Fatal("did not commit at baseline 750ms")
+		}
+	})
+}
+
+func TestNewEndpointStrategies(t *testing.T) {
+	if _, err := NewEndpoint(EndpointConfig{Strategy: StrategyFixed, BaseSamples: 8000}); err != nil {
+		t.Fatalf("fixed strategy failed: %v", err)
+	}
+	if _, err := NewEndpoint(EndpointConfig{Strategy: StrategyDynamicLexical, BaseSamples: 12000}); err != nil {
+		t.Fatalf("dynamic_lexical strategy failed: %v", err)
+	}
+	if _, err := NewEndpoint(EndpointConfig{Strategy: StrategySmartTurn, BaseSamples: 12000}); err == nil {
+		t.Fatal("smart_turn placeholder should return ErrModelNotImplemented")
+	}
+	if _, err := NewEndpoint(EndpointConfig{Strategy: "unknown", BaseSamples: 12000}); err == nil {
+		t.Fatal("unknown strategy should error")
+	}
+}

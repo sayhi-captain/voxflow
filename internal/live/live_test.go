@@ -420,11 +420,15 @@ func TestClickDuringThinkingDoesNotCancelReply(t *testing.T) {
 	}
 }
 
-func TestWithoutMinSpeechAClickCancelsReply(t *testing.T) {
-	// Documents the failure the confirmation exists to prevent.
-	cancelled, _ := blipCall(t, 0)
-	if !cancelled {
-		t.Error("expected the click to cancel the generation when min speech is 0")
+func TestWithoutMinSpeechAClickStillDoesNotCancelWithoutASR(t *testing.T) {
+	// Even with min speech disabled, live mode gates late continuation on ASR
+	// so a noise click without transcribed speech does not abort the reply.
+	cancelled, answered := blipCall(t, 0)
+	if cancelled {
+		t.Error("a noise click without ASR cancelled the generation")
+	}
+	if !answered {
+		t.Error("agent never answered")
 	}
 }
 
@@ -450,5 +454,91 @@ func TestTTSIsWarmedWhenCallStarts(t *testing.T) {
 	}
 	if w.warmed.Load() != 1 {
 		t.Fatalf("Warm called %d times, want 1", w.warmed.Load())
+	}
+}
+
+func TestLanguageQueryParamAndMidCallSwitch(t *testing.T) {
+	var mu sync.Mutex
+	var langs []string
+	var asrs []*fakeASR
+	r := newRig(t, func(c *Config) {
+		c.NewASR = nil
+		c.NewASRWithLang = func(_ context.Context, lang string) (ASR, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			langs = append(langs, lang)
+			a := newFakeASR()
+			asrs = append(asrs, a)
+			return a, nil
+		}
+	})
+
+	c, err := ws.Dial(context.Background(), r.url+"?lang=ja", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// Read ready message and verify initial language.
+	var readyLang string
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for readyLang == "" {
+		op, data, err := c.ReadMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if op != ws.OpText {
+			continue
+		}
+		var m struct {
+			Type     string `json:"type"`
+			Language string `json:"language"`
+		}
+		if json.Unmarshal(data, &m) == nil && m.Type == "ready" {
+			readyLang = m.Language
+		}
+	}
+	if readyLang != "ja" {
+		t.Fatalf("ready language = %q, want ja", readyLang)
+	}
+
+	// Switch language mid-call to zh-CN.
+	if err := c.WriteText(`{"type":"set_language","language":"zh-CN"}`); err != nil {
+		t.Fatal(err)
+	}
+	var switchedLang string
+	for switchedLang == "" {
+		op, data, err := c.ReadMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if op != ws.OpText {
+			continue
+		}
+		var m struct {
+			Type     string `json:"type"`
+			Language string `json:"language"`
+		}
+		if json.Unmarshal(data, &m) == nil && m.Type == "language" {
+			switchedLang = m.Language
+		}
+	}
+	if switchedLang != "zh-CN" {
+		t.Fatalf("switched language = %q, want zh-CN", switchedLang)
+	}
+	_ = c.WriteText(`{"type":"hangup"}`)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(langs) != 2 || langs[0] != "ja" || langs[1] != "zh-CN" {
+		t.Fatalf("dialed languages = %v, want [ja zh-CN]", langs)
+	}
+	// First ASR should have been closed on swap.
+	deadline := time.Now().Add(2 * time.Second)
+	for !asrs[0].closed.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !asrs[0].closed.Load() {
+		t.Fatal("previous ASR was not closed after language switch")
 	}
 }

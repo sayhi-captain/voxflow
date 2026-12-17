@@ -208,3 +208,16 @@ func TestMinSpeechZeroKeepsFirstBlockOnset(t *testing.T) {
 		t.Fatalf("default config must still report a 1-block onset, got %v", starts)
 	}
 }
+
+func TestNewModelStrategies(t *testing.T) {
+	m, err := NewModel(StrategyEnergy, EnergyConfig{CenterDB: -28, SlopeDB: 3})
+	if err != nil || m == nil {
+		t.Fatalf("energy strategy failed: m=%v err=%v", m, err)
+	}
+	if _, err := NewModel(StrategySilero, EnergyConfig{}); err == nil {
+		t.Fatal("silero placeholder should return ErrModelNotImplemented")
+	}
+	if _, err := NewModel("unknown", EnergyConfig{}); err == nil {
+		t.Fatal("unknown strategy should error")
+	}
+}

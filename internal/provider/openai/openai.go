@@ -1,10 +1,5 @@
 // Package openai implements provider.LLM over the Chat Completions streaming
 // API (POST {base}/chat/completions with stream=true, server-sent events).
-//
-// Wire format note: this follows the long-standing SSE shape
-// (`data: {"choices":[{"delta":{"content":"..."}}]}` ... `data: [DONE]`). The
-// current reference page could not be fetched while building this, so confirm
-// the request fields against it when running against the live API.
 package openai
 
 import (
@@ -16,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptrace"
 	"strings"
@@ -23,9 +19,17 @@ import (
 	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/provider"
+	"github.com/sayhi-captain/voxflow/internal/state"
 )
 
 const DefaultBaseURL = "https://api.openai.com/v1"
+
+// Secret is a sensitive credential string that always redacts itself when logged
+// through log/slog.
+type Secret string
+
+// LogValue implements slog.LogValuer so secrets are never leaked in structured logs.
+func (Secret) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 // Config selects the endpoint and model. APIKey and Model are required; the
 // model is deliberately not defaulted because model names are retired over time.
@@ -34,30 +38,64 @@ type Config struct {
 	Model   string
 	BaseURL string       // default DefaultBaseURL
 	Client  *http.Client // default http.DefaultClient (honours HTTPS_PROXY)
+	// Provider optionally names the upstream vendor (e.g. "deepseek", "dashscope",
+	// "groq", "openrouter", "openai", "vllm") for thinking-parameter dialect selection.
+	// When empty, the dialect is inferred from BaseURL.
+	Provider string
+	// ExtraBody optionally overrides the default dialect thinking parameters.
+	ExtraBody map[string]any
 	// OnTiming, if set, is called once per request (from the reader goroutine)
 	// with a latency breakdown, so slow first tokens can be attributed to
-	// connection setup, server queueing or generation.
+	// connection setup, server queueing, reasoning, or generation.
 	OnTiming func(Timing)
 	// AllowCompression lets the client negotiate gzip. Off by default: a
 	// compressed SSE stream can be held back by a proxy/CDN until a buffer
 	// fills, delaying the first token behind the response headers.
 	AllowCompression bool
+	// EnableThinking leaves reasoning/thinking enabled when true. By default
+	// (false) ThinkingController injects provider-appropriate parameters to
+	// disable hidden reasoning tokens before the first spoken word.
+	EnableThinking bool
+}
+
+// LogValue implements slog.LogValuer so logging Config never leaks APIKey.
+func (c Config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.Any("api_key", Secret(c.APIKey)),
+		slog.String("model", c.Model),
+		slog.String("base_url", c.BaseURL),
+		slog.String("provider", c.Provider),
+		slog.Bool("enable_thinking", c.EnableThinking),
+		slog.Bool("allow_compression", c.AllowCompression),
+	)
 }
 
 // Timing is the latency breakdown of one streamed request. All durations are
-// measured from the moment the request was handed to the HTTP client.
+// measured using Go's monotonic clock from the moment the request was handed
+// to the HTTP client.
 type Timing struct {
-	ReusedConn  bool          // an idle keep-alive connection was reused
-	Connect     time.Duration // DNS + TCP + TLS (0 when reused)
-	Headers     time.Duration // until the response status line arrived
-	FirstToken  time.Duration // until the first non-empty content delta
-	Total       time.Duration // until the stream ended
-	Status      int
-	CompletedOK bool
+	Tags          state.Tags
+	Dialect       Dialect
+	Model         string
+	ThinkingParam string
+	ReusedConn    bool          // an idle keep-alive connection was reused
+	Connect       time.Duration // DNS + TCP + TLS (0 when reused)
+	Headers       time.Duration // until the response status line arrived
+	FirstToken    time.Duration // until the first non-empty content delta
+	ReasoningSeen bool          // upstream emitted delta.reasoning_content
+	ReasoningTime time.Duration // elapsed from first reasoning delta to first content delta (or cancel/end)
+	Total         time.Duration // until the stream ended
+	Status        int
+	CompletedOK   bool
+	CancelStage   string // "llm_headers", "llm_reasoning", or "llm_stream" when cancelled
+	Err           error
 }
 
 // LLM streams replies.
-type LLM struct{ cfg Config }
+type LLM struct {
+	cfg      Config
+	thinking *ThinkingController
+}
 
 var _ provider.LLM = (*LLM)(nil)
 
@@ -75,24 +113,27 @@ func New(cfg Config) (*LLM, error) {
 	if cfg.Client == nil {
 		cfg.Client = http.DefaultClient
 	}
-	return &LLM{cfg: cfg}, nil
+	tc := NewThinkingController(
+		WithProvider(cfg.Provider),
+		WithBaseURL(cfg.BaseURL),
+		WithExtraBody(cfg.ExtraBody),
+	)
+	return &LLM{cfg: cfg, thinking: tc}, nil
 }
+
+// Dialect returns the resolved upstream protocol dialect.
+func (l *LLM) Dialect() Dialect { return l.thinking.Dialect() }
 
 type chatMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
 }
 
-type chatRequest struct {
-	Model    string        `json:"model"`
-	Messages []chatMessage `json:"messages"`
-	Stream   bool          `json:"stream"`
-}
-
 type chatChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content string `json:"content"`
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
@@ -115,13 +156,33 @@ func (l *LLM) Generate(ctx context.Context, req provider.LLMRequest, sink func(p
 	if len(req.History) == 0 && req.UserText != "" {
 		msgs = append(msgs, chatMessage{Role: "user", Content: req.UserText})
 	}
-	body, err := json.Marshal(chatRequest{Model: l.cfg.Model, Messages: msgs, Stream: true})
-	if err != nil {
-		return err
+
+	endpoint := strings.TrimRight(l.cfg.BaseURL, "/") + "/chat/completions"
+	cacheKey := l.cfg.BaseURL + "|" + l.cfg.Model
+
+	go func() {
+		l.stream(ctx, req.Tags, endpoint, cacheKey, msgs, sink)
+	}()
+	return nil
+}
+
+func (l *LLM) buildRequest(ctx context.Context, endpoint, cacheKey string, msgs []chatMessage) (*http.Request, string, error) {
+	payload := map[string]any{
+		"model":    l.cfg.Model,
+		"messages": msgs,
+		"stream":   true,
 	}
-	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(l.cfg.BaseURL, "/")+"/chat/completions", bytes.NewReader(body))
+	thinkingParam := "enabled"
+	if !l.cfg.EnableThinking {
+		thinkingParam = l.thinking.Apply(cacheKey, payload)
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
-		return err
+		return nil, thinkingParam, err
+	}
+	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, thinkingParam, err
 	}
 	hr.Header.Set("Authorization", "Bearer "+l.cfg.APIKey)
 	hr.Header.Set("Content-Type", "application/json")
@@ -129,20 +190,71 @@ func (l *LLM) Generate(ctx context.Context, req provider.LLMRequest, sink func(p
 	if !l.cfg.AllowCompression {
 		hr.Header.Set("Accept-Encoding", "identity")
 	}
+	return hr, thinkingParam, nil
+}
 
-	go func() {
-		emit := func(c provider.LLMChunk) {
-			if ctx.Err() == nil {
-				sink(c)
-			}
+func (l *LLM) stream(ctx context.Context, tags state.Tags, endpoint, cacheKey string, msgs []chatMessage, sink func(provider.LLMChunk)) {
+	emit := func(c provider.LLMChunk) {
+		if ctx.Err() == nil {
+			sink(c)
 		}
-		var tm Timing
-		t0 := time.Now()
+	}
+
+	tm := Timing{
+		Tags:    tags,
+		Dialect: l.thinking.Dialect(),
+		Model:   l.cfg.Model,
+	}
+	t0 := time.Now()
+	var (
+		mu             sync.Mutex
+		connStart      time.Time
+		reasoningStart time.Time
+		stage          = "llm_headers"
+	)
+
+	if l.cfg.OnTiming != nil {
+		defer func() {
+			mu.Lock()
+			if tm.ReasoningSeen && tm.ReasoningTime == 0 && !reasoningStart.IsZero() {
+				tm.ReasoningTime = time.Since(reasoningStart)
+			}
+			if ctx.Err() != nil && !tm.CompletedOK {
+				tm.CancelStage = stage
+				if tm.Err == nil {
+					tm.Err = ctx.Err()
+				}
+			}
+			tm.Total = time.Since(t0)
+			out := tm
+			mu.Unlock()
+			l.cfg.OnTiming(out)
+		}()
+	}
+
+	var resp *http.Response
+	const maxAttempts = 3
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		hr, thinkingParam, err := l.buildRequest(ctx, endpoint, cacheKey, msgs)
+		if err != nil {
+			mu.Lock()
+			tm.ThinkingParam = thinkingParam
+			tm.Err = err
+			mu.Unlock()
+			emit(provider.LLMChunk{Err: fmt.Errorf("openai: %w", err)})
+			return
+		}
+		mu.Lock()
+		tm.ThinkingParam = thinkingParam
+		mu.Unlock()
+
 		if l.cfg.OnTiming != nil {
-			var mu sync.Mutex
-			var connStart time.Time
 			trace := &httptrace.ClientTrace{
-				GetConn: func(string) { mu.Lock(); connStart = time.Now(); mu.Unlock() },
+				GetConn: func(string) {
+					mu.Lock()
+					connStart = time.Now()
+					mu.Unlock()
+				},
 				GotConn: func(i httptrace.GotConnInfo) {
 					mu.Lock()
 					defer mu.Unlock()
@@ -153,87 +265,155 @@ func (l *LLM) Generate(ctx context.Context, req provider.LLMRequest, sink func(p
 				},
 			}
 			hr = hr.WithContext(httptrace.WithClientTrace(hr.Context(), trace))
-			defer func() {
-				mu.Lock()
-				tm.Total = time.Since(t0)
-				out := tm
-				mu.Unlock()
-				l.cfg.OnTiming(out)
-			}()
 		}
-		resp, err := l.cfg.Client.Do(hr)
+
+		r, err := l.cfg.Client.Do(hr)
 		if err != nil {
+			mu.Lock()
+			tm.Err = err
+			mu.Unlock()
 			emit(provider.LLMChunk{Err: fmt.Errorf("openai: %w", err)})
 			return
 		}
-		defer resp.Body.Close()
+		mu.Lock()
 		tm.Headers = time.Since(t0)
-		tm.Status = resp.StatusCode
-		if resp.StatusCode != http.StatusOK {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-			emit(provider.LLMChunk{Err: fmt.Errorf("openai: %s: %s", resp.Status, strings.TrimSpace(string(b)))})
-			return
+		tm.Status = r.StatusCode
+		mu.Unlock()
+
+		if r.StatusCode == http.StatusOK {
+			resp = r
+			break
 		}
-		var body io.Reader = resp.Body
-		if resp.Header.Get("Content-Encoding") == "gzip" && !resp.Uncompressed {
-			// We asked for identity, but a server may compress anyway; Go only
-			// decodes transparently when it set the header itself.
-			zr, err := gzip.NewReader(resp.Body)
-			if err != nil {
-				emit(provider.LLMChunk{Err: fmt.Errorf("openai: gzip: %w", err)})
-				return
-			}
-			defer zr.Close()
-			body = zr
-		}
-		sc := bufio.NewScanner(body)
-		sc.Buffer(make([]byte, 64*1024), 1<<20)
-		finished := false
-		for sc.Scan() {
-			line := sc.Text()
-			if !strings.HasPrefix(line, "data:") {
-				continue // blank separators, comments, event: lines
-			}
-			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			if payload == "[DONE]" {
-				tm.CompletedOK = true
-				emit(provider.LLMChunk{Final: true})
-				return
-			}
-			var ck chatChunk
-			if json.Unmarshal([]byte(payload), &ck) != nil {
+
+		b, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+		_ = r.Body.Close()
+		errBody := strings.TrimSpace(string(b))
+
+		if r.StatusCode == http.StatusBadRequest && !l.cfg.EnableThinking && attempt+1 < maxAttempts {
+			if _, shouldRetry := l.thinking.RecordBadRequest(cacheKey, errBody); shouldRetry {
 				continue
 			}
-			if ck.Error != nil {
-				emit(provider.LLMChunk{Err: fmt.Errorf("openai: %s", ck.Error.Message)})
-				return
-			}
-			for _, ch := range ck.Choices {
-				if ch.Delta.Content != "" {
-					if tm.FirstToken == 0 {
-						tm.FirstToken = time.Since(t0)
-					}
-					emit(provider.LLMChunk{Text: ch.Delta.Content})
-				}
-				if ch.FinishReason != nil {
-					finished = true
-				}
-			}
 		}
-		switch {
-		case ctx.Err() != nil:
-		case finished:
+
+		reqErr := fmt.Errorf("openai: %s: %s", r.Status, errBody)
+		mu.Lock()
+		tm.Err = reqErr
+		mu.Unlock()
+		emit(provider.LLMChunk{Err: reqErr})
+		return
+	}
+
+	if resp == nil {
+		return
+	}
+	defer resp.Body.Close()
+
+	mu.Lock()
+	stage = "llm_stream"
+	mu.Unlock()
+
+	var body io.Reader = resp.Body
+	if resp.Header.Get("Content-Encoding") == "gzip" && !resp.Uncompressed {
+		// We asked for identity, but a server may compress anyway; Go only
+		// decodes transparently when it set the header itself.
+		zr, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			mu.Lock()
+			tm.Err = err
+			mu.Unlock()
+			emit(provider.LLMChunk{Err: fmt.Errorf("openai: gzip: %w", err)})
+			return
+		}
+		defer zr.Close()
+		body = zr
+	}
+
+	sc := bufio.NewScanner(body)
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	finished := false
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "data:") {
+			continue // blank separators, comments, event: lines
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "[DONE]" {
+			mu.Lock()
 			tm.CompletedOK = true
-			emit(provider.LLMChunk{Final: true})
-		default:
-			err := sc.Err()
-			if err == nil {
-				err = io.ErrUnexpectedEOF
-			}
-			emit(provider.LLMChunk{Err: fmt.Errorf("openai: stream ended early: %w", err)})
+			reasoningDur := tm.ReasoningTime
+			mu.Unlock()
+			emit(provider.LLMChunk{Final: true, ReasoningDur: reasoningDur})
+			return
 		}
-	}()
-	return nil
+		var ck chatChunk
+		if json.Unmarshal([]byte(payload), &ck) != nil {
+			continue
+		}
+		if ck.Error != nil {
+			streamErr := fmt.Errorf("openai: %s", ck.Error.Message)
+			mu.Lock()
+			tm.Err = streamErr
+			mu.Unlock()
+			emit(provider.LLMChunk{Err: streamErr})
+			return
+		}
+		for _, ch := range ck.Choices {
+			if ch.Delta.ReasoningContent != "" {
+				firstReasoning := false
+				mu.Lock()
+				if !tm.ReasoningSeen {
+					tm.ReasoningSeen = true
+					reasoningStart = time.Now()
+					stage = "llm_reasoning"
+					firstReasoning = true
+				}
+				mu.Unlock()
+				if firstReasoning {
+					emit(provider.LLMChunk{Reasoning: true})
+				}
+			}
+			if ch.Delta.Content != "" {
+				var reasoningDur time.Duration
+				mu.Lock()
+				if tm.FirstToken == 0 {
+					tm.FirstToken = time.Since(t0)
+					stage = "llm_stream"
+					if tm.ReasoningSeen && tm.ReasoningTime == 0 && !reasoningStart.IsZero() {
+						tm.ReasoningTime = time.Since(reasoningStart)
+					}
+					reasoningDur = tm.ReasoningTime
+				}
+				mu.Unlock()
+				emit(provider.LLMChunk{Text: ch.Delta.Content, ReasoningDur: reasoningDur})
+			}
+			if ch.FinishReason != nil {
+				finished = true
+			}
+		}
+	}
+
+	switch {
+	case ctx.Err() != nil:
+		mu.Lock()
+		tm.Err = ctx.Err()
+		mu.Unlock()
+	case finished:
+		mu.Lock()
+		tm.CompletedOK = true
+		reasoningDur := tm.ReasoningTime
+		mu.Unlock()
+		emit(provider.LLMChunk{Final: true, ReasoningDur: reasoningDur})
+	default:
+		err := sc.Err()
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		streamErr := fmt.Errorf("openai: stream ended early: %w", err)
+		mu.Lock()
+		tm.Err = streamErr
+		mu.Unlock()
+		emit(provider.LLMChunk{Err: streamErr})
+	}
 }
 
 // Warm establishes (and leaves idle in the client's pool) a connection to the

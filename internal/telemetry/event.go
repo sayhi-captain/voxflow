@@ -21,6 +21,7 @@ const (
 	EchoSuspected        EventType = "EchoSuspected"
 	UserInterrupted      EventType = "UserInterrupted"
 	LLMFirstToken        EventType = "LLMFirstToken"
+	TTSRequestSent       EventType = "TTSRequestSent"
 	TTSFirstAudio        EventType = "TTSFirstAudio"
 	TTSCancelled         EventType = "TTSCancelled"
 	TTSCompleted         EventType = "TTSCompleted"

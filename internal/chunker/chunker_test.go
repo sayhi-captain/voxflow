@@ -90,3 +90,32 @@ func TestNoTextIsEverLost(t *testing.T) {
 		}
 	}
 }
+
+func TestMultilingualPunctuationSplits(t *testing.T) {
+	zh := feedAll("好的没问题。今天天气不错！需要我帮什么忙？", 3)
+	wantZh := []string{"好的没问题。", "今天天气不错！", "需要我帮什么忙？"}
+	if !reflect.DeepEqual(zh, wantZh) {
+		t.Fatalf("zh = %q, want %q", zh, wantZh)
+	}
+	ja := feedAll("はい、日本語も話せます。どうしましたか？", 3)
+	wantJa := []string{"はい、日本語も話せます。", "どうしましたか？"}
+	if !reflect.DeepEqual(ja, wantJa) {
+		t.Fatalf("ja = %q, want %q", ja, wantJa)
+	}
+	fa := feedAll("سلام! چطور می‌تونم کمکتون کنم؟", 4)
+	wantFa := []string{"سلام! چطور می‌تونم کمکتون کنم؟"}
+	if !reflect.DeepEqual(fa, wantFa) {
+		t.Fatalf("fa = %q, want %q", fa, wantFa)
+	}
+}
+
+func TestFirstChunkFlushesEarlyByWordCountWithoutPunctuation(t *testing.T) {
+	var c Chunker
+	got := c.Feed("One two three four five six seven eight nine ten ")
+	if len(got) < 1 {
+		t.Fatal("expected early flush for first chunk after 8 words")
+	}
+	if got[0] != "One two three four five six seven eight" {
+		t.Fatalf("first chunk = %q", got[0])
+	}
+}
