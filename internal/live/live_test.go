@@ -427,3 +427,28 @@ func TestWithoutMinSpeechAClickCancelsReply(t *testing.T) {
 		t.Error("expected the click to cancel the generation when min speech is 0")
 	}
 }
+
+type warmTTS struct {
+	toneTTS
+	warmed atomic.Int32
+}
+
+func (w *warmTTS) Warm(context.Context) error { w.warmed.Add(1); return nil }
+
+func TestTTSIsWarmedWhenCallStarts(t *testing.T) {
+	w := &warmTTS{}
+	r := newRig(t, func(c *Config) { c.TTS = w })
+	c, err := ws.Dial(context.Background(), r.url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_, _, _ = c.ReadMessage() // ready
+	deadline := time.Now().Add(2 * time.Second)
+	for w.warmed.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if w.warmed.Load() != 1 {
+		t.Fatalf("Warm called %d times, want 1", w.warmed.Load())
+	}
+}

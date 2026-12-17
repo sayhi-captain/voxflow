@@ -156,6 +156,14 @@ func (t *TTS) ensureConn(ctx context.Context) (*ws.Conn, uint64, error) {
 	return conn, g, nil
 }
 
+// Warm opens the shared connection ahead of the first reply so the TLS and
+// WebSocket handshake are not paid on the first turn of a call. It is safe to
+// call repeatedly and concurrently; a later Open redials if the socket died.
+func (t *TTS) Warm(ctx context.Context) error {
+	_, _, err := t.ensureConn(ctx)
+	return err
+}
+
 // Open starts a generation context. Text is supplied via the returned
 // TTSInput; audio is delivered to sink until Final/Err or ctx is cancelled.
 func (t *TTS) Open(ctx context.Context, _ provider.TTSRequest, sink func(provider.TTSAudio)) (provider.TTSInput, error) {

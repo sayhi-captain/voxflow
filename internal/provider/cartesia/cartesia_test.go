@@ -297,3 +297,32 @@ func TestNewValidates(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestWarmDialsOnceAndOpenReusesIt(t *testing.T) {
+	f := &fakeSrv{}
+	tts, cleanup := newTTS(t, f)
+	defer cleanup()
+	ctx := context.Background()
+	if err := tts.Warm(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tts.Warm(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for f.conns.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := f.conns.Load(); got != 1 {
+		t.Fatalf("connections after two Warm calls = %d, want 1", got)
+	}
+	in, err := tts.Open(ctx, provider.TTSRequest{}, func(provider.TTSAudio) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = in.Push("hello there", true)
+	time.Sleep(50 * time.Millisecond)
+	if got := f.conns.Load(); got != 1 {
+		t.Fatalf("Open dialed again after Warm: %d connections", got)
+	}
+}
