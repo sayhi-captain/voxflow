@@ -56,6 +56,11 @@ type Config struct {
 	PosThreshold float32
 	NegThreshold float32
 	MinSilenceMs int
+	// MinSpeechMs requires this much consecutive above-threshold audio before
+	// SpeechStart is declared (0 = declare on the first block). The event
+	// timestamp is still the first block of the run. It keeps clicks and other
+	// 1-2 block transients from being reported as the user starting to talk.
+	MinSpeechMs int
 }
 
 // DefaultConfig matches Appendix B with a 64 ms hangover.

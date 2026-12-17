@@ -166,3 +166,45 @@ func BenchmarkEnergyTick32Sessions(b *testing.B) {
 		eng.ProcessTick(batch)
 	}
 }
+
+func TestMinSpeechRejectsShortTransients(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MinSpeechMs = 96 // 3 blocks
+	eng := NewEngine(NewEnergyModel(-40, 3), cfg)
+	rng := rand.New(rand.NewSource(1))
+	buf := make([]int16, audio.VADBlock)
+	var starts, ends []int64
+	feed := func(i int, speech bool) {
+		pts := int64(i * audio.VADBlock)
+		amp := 0.0
+		if speech {
+			amp = 0.2
+		}
+		tone(buf, pts, amp, rng)
+		r := eng.ProcessTick([]Block{{Session: 1, PtsSamples: pts, Samples: buf}})[0]
+		switch r.Event {
+		case EventSpeechStart:
+			starts = append(starts, r.EventTs)
+		case EventSpeechEnd:
+			ends = append(ends, r.EventTs)
+		}
+	}
+	// 1-block and 2-block clicks, then a real 10-block utterance at block 20.
+	pat := pattern([2]int{3, 0}, [2]int{1, 1}, [2]int{5, 0}, [2]int{2, 1}, [2]int{9, 0}, [2]int{10, 1}, [2]int{10, 0})
+	for i, sp := range pat {
+		feed(i, sp)
+	}
+	if len(starts) != 1 || starts[0] != 20*audio.VADBlock {
+		t.Fatalf("starts = %v, want one at block 20 (back-dated to the first speech block)", starts)
+	}
+	if len(ends) != 1 || ends[0] != 30*audio.VADBlock {
+		t.Fatalf("ends = %v, want one at block 30", ends)
+	}
+}
+
+func TestMinSpeechZeroKeepsFirstBlockOnset(t *testing.T) {
+	starts, _, _ := run(t, pattern([2]int{3, 0}, [2]int{1, 1}, [2]int{10, 0}))
+	if len(starts) != 1 {
+		t.Fatalf("default config must still report a 1-block onset, got %v", starts)
+	}
+}

@@ -79,6 +79,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	minSpeech, err := envInt("VOXFLOW_MIN_SPEECH_MS", 96)
+	if err != nil {
+		return err
+	}
 	maxCalls, err := envInt("VOXFLOW_MAX_CALLS", 2)
 	if err != nil {
 		return err
@@ -90,6 +94,7 @@ func run() error {
 
 	cfg := experiment.Default()
 	cfg.Endpoint.FixedSilenceMs = fixedMs
+	cfg.VAD.MinSpeechMs = minSpeech
 	cfg.Providers.MockRouteMs = 0
 	if err := cfg.Validate(); err != nil {
 		return err

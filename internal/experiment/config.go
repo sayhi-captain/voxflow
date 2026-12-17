@@ -26,6 +26,9 @@ type VAD struct {
 	// MinSilenceMs is the hangover before VADSpeechEnd is declared. The
 	// event timestamp is still the acoustic end of the last speech block.
 	MinSilenceMs int `json:"min_silence_ms"`
+	// MinSpeechMs confirms speech onset (see vad.Config). Omitted when 0 so
+	// existing config hashes are unchanged.
+	MinSpeechMs int `json:"min_speech_ms,omitempty"`
 	// Energy fallback model parameters (sigmoid over block RMS in dBFS).
 	EnergyCenterDB float64 `json:"energy_center_db"`
 	EnergySlopeDB  float64 `json:"energy_slope_db"`
@@ -131,6 +134,7 @@ func (c Config) Validate() error {
 	chk(c.VAD.BlockMs == 32, "vad.block_ms must be 32 (512 samples), got %d", c.VAD.BlockMs)
 	chk(c.VAD.NegThreshold > 0 && c.VAD.NegThreshold <= c.VAD.PosThreshold && c.VAD.PosThreshold < 1,
 		"need 0 < neg_threshold <= pos_threshold < 1")
+	chk(c.VAD.MinSpeechMs >= 0, "vad.min_speech_ms must be >= 0")
 	chk(c.VAD.MinSilenceMs >= c.VAD.BlockMs, "vad.min_silence_ms must be >= one block")
 	chk(c.Endpoint.Arm == ArmFixed, "endpoint.arm %q not implemented in Phase 0", c.Endpoint.Arm)
 	chk(c.Endpoint.TTriggerMs > 0 && c.Endpoint.TTriggerMs%c.VAD.BlockMs == 0,

@@ -54,7 +54,22 @@ function addMsg(role, text) {
   d.append(b, t);
   const p = $("transcript"); p.append(d); p.scrollTop = p.scrollHeight;
 }
+function addUser(text) {
+  // A late continuation re-commits the SAME turn with the earlier text as a
+  // prefix: update that line in place instead of repeating it.
+  const p = $("transcript"), last = p.lastElementChild;
+  if (last && last.classList.contains("user") && last.dataset.text && text.startsWith(last.dataset.text)) {
+    last.dataset.text = text;
+    last.lastElementChild.textContent = text;
+    return;
+  }
+  addMsg("user", text);
+  p.lastElementChild.dataset.text = text;
+}
 function addEvent(e) {
+  if (e.type === "InferenceDegraded" && e.payload) {
+    addMsg("agent", "[" + e.payload.component + " error: " + e.payload.error + "]");
+  }
   const d = document.createElement("div"); d.className = "ev";
   const ms = (e.ts_samples !== undefined ? (e.ts_samples / 16).toFixed(0) : "?");
   d.textContent = ms + "ms " + (e.type || e.kind || JSON.stringify(e));
@@ -103,7 +118,7 @@ async function start() {
       if (typeof ev.data !== "string") { playFrame(ev.data); return; }
       const m = JSON.parse(ev.data);
       if (m.type === "ready") { setStatus("live — speak"); $("stop").disabled = false; }
-      else if (m.type === "transcript") addMsg(m.role, m.text);
+      else if (m.type === "transcript") { if (m.role === "user") addUser(m.text); else addMsg(m.role, m.text); }
       else if (m.type === "event") addEvent(m.event);
       else if (m.type === "error") { setStatus("error: " + m.message); addMsg("agent", "[" + m.message + "]"); }
     };

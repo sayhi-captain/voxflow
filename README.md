@@ -61,7 +61,7 @@ export CARTESIA_API_KEY=...          # TTS
 export CARTESIA_VOICE_ID=...         # required
 # optional: CARTESIA_MODEL (sonic-3), CARTESIA_VERSION, OPENAI_BASE_URL,
 #   VOXFLOW_ADDR (127.0.0.1:8080), VOXFLOW_FIXED_SILENCE_MS (500),
-#   VOXFLOW_MAX_CALLS (2), VOXFLOW_MAX_CALL_MINUTES (10),
+#   VOXFLOW_MIN_SPEECH_MS (96), VOXFLOW_MAX_CALLS (2), VOXFLOW_MAX_CALL_MINUTES (10),
 #   VOXFLOW_SYSTEM_PROMPT, VOXFLOW_TOKEN
 go run ./cmd/server
 # open http://127.0.0.1:8080 and press "Start call"
@@ -78,6 +78,14 @@ server sends binary 20 ms PCM16 frames (640 bytes) plus JSON `ready`, `transcrip
 `event` (the telemetry timeline) and `error` messages. Transcripts travel in
 timeline payloads and over the socket, so treat logs and recordings of live
 calls as containing user speech.
+
+`VOXFLOW_MIN_SPEECH_MS` (default 96) is the speech-onset confirmation: audio must
+stay above the VAD threshold for that long before the user counts as talking.
+Without it, a keyboard click or mouth noise during the reply delay is read as
+the user resuming, the pending reply is cancelled, and the same text is
+re-committed 500 ms later in a loop (seen on the first real run). Provider
+failures are logged by the server (`inference degraded`) and shown in the
+transcript panel.
 
 What has and has not been verified:
 

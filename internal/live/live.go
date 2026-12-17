@@ -148,9 +148,17 @@ func (c *call) sendJSON(v any) {
 	}
 }
 
-type recorder struct{ c *call }
+type recorder struct {
+	c   *call
+	log *slog.Logger
+}
 
 func (r recorder) Emit(e telemetry.Event) {
+	if e.Type == telemetry.InferenceDegraded {
+		// Provider failures must be visible in the server log, not only in the
+		// browser's event list.
+		r.log.Warn("inference degraded", "component", e.Payload["component"], "error", e.Payload["error"], "turn", e.TurnID)
+	}
 	r.c.sendJSON(struct {
 		Type  string          `json:"type"`
 		Event telemetry.Event `json:"event"`
@@ -209,7 +217,7 @@ func (s *Server) runCall(id uint32, conn *ws.Conn, log *slog.Logger) {
 		STTS:        s.cfg.TTS,
 		System:      s.cfg.System,
 		RequireText: true,
-		Rec:         recorder{c},
+		Rec:         recorder{c, log},
 		OnText: func(role, text string) {
 			c.sendJSON(map[string]string{"type": "transcript", "role": role, "text": text})
 		},
@@ -264,7 +272,7 @@ func (s *Server) ingest(ctx context.Context, c *call, sess *session.Session, asr
 
 	eng := vad.NewEngine(
 		vad.NewEnergyModel(cfg.VAD.EnergyCenterDB, cfg.VAD.EnergySlopeDB),
-		vad.Config{PosThreshold: cfg.VAD.PosThreshold, NegThreshold: cfg.VAD.NegThreshold, MinSilenceMs: cfg.VAD.MinSilenceMs},
+		vad.Config{PosThreshold: cfg.VAD.PosThreshold, NegThreshold: cfg.VAD.NegThreshold, MinSilenceMs: cfg.VAD.MinSilenceMs, MinSpeechMs: cfg.VAD.MinSpeechMs},
 	)
 	rf := audio.NewReframer(audio.VADBlock)
 	ring := audio.NewRing(audio.RawRingSamples, 0) // raw branch (design 4.1 item 5)
