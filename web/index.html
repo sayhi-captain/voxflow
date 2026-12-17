@@ -37,13 +37,14 @@
   <div class="panel" id="transcript" aria-label="transcript"></div>
   <div class="panel" id="events" aria-label="timeline events"></div>
 </div>
+<script src="pcm.js"></script>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
 const tokenParam = new URLSearchParams(location.search).get("token");
 if (tokenParam === null && location.hash === "#token") $("tokenWrap").hidden = false;
 
-let ws, ctx, stream, node, playAt = 0, sources = [];
+let ws, ctx, pctx, stream, node, player, resample = (x) => x;
 
 function setStatus(s) { $("status").textContent = s; }
 function addMsg(role, text) {
@@ -80,20 +81,9 @@ function addEvent(e) {
 }
 
 function playFrame(buf) {
-  const i16 = new Int16Array(buf);
-  const f32 = new Float32Array(i16.length);
-  for (let i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768;
-  const ab = ctx.createBuffer(1, f32.length, 16000);
-  ab.copyToChannel(f32, 0);
-  const src = ctx.createBufferSource();
-  src.buffer = ab; src.connect(ctx.destination);
-  const now = ctx.currentTime;
-  // Keep a small jitter buffer; if we underran, re-anchor with lead.
-  if (playAt < now + 0.02) playAt = now + 0.08;
-  src.start(playAt);
-  playAt += ab.duration;
-  sources.push(src);
-  src.onended = () => { sources = sources.filter(s => s !== src); };
+  // Hand the frame to the playback worklet, which plays one continuous stream.
+  const f = resample(PCM.int16ToFloat(new Int16Array(buf)));
+  if (f.length) player.port.postMessage(f, [f.buffer]);
 }
 
 async function start() {
@@ -105,6 +95,16 @@ async function start() {
     });
     ctx = new AudioContext({ latencyHint: "interactive" });
     await ctx.audioWorklet.addModule("mic-worklet.js");
+    // Playback runs in its own 16 kHz context so agent audio is never resampled
+    // per frame (that produced a 50 Hz crackle). If the browser refuses 16 kHz,
+    // fall back to its native rate with one continuous resampler.
+    try { pctx = new AudioContext({ latencyHint: "interactive", sampleRate: 16000 }); }
+    catch { pctx = new AudioContext({ latencyHint: "interactive" }); }
+    resample = PCM.makeResampler(16000, pctx.sampleRate);
+    await pctx.audioWorklet.addModule("player-worklet.js");
+    player = new AudioWorkletNode(pctx, "player-processor", { numberOfOutputs: 1, outputChannelCount: [1] });
+    player.connect(pctx.destination);
+    await pctx.resume();
     const src = ctx.createMediaStreamSource(stream);
     node = new AudioWorkletNode(ctx, "mic-processor");
     src.connect(node); // not connected to destination: no mic monitoring
@@ -133,8 +133,10 @@ async function start() {
 function cleanup() {
   try { node && node.disconnect(); } catch {}
   try { stream && stream.getTracks().forEach(t => t.stop()); } catch {}
+  try { player && player.disconnect(); } catch {}
   try { ctx && ctx.close(); } catch {}
-  node = stream = ctx = null; sources = []; playAt = 0;
+  try { pctx && pctx.close(); } catch {}
+  node = stream = ctx = pctx = player = null; resample = (x) => x;
   $("start").disabled = false; $("stop").disabled = true;
 }
 function stop(userInitiated = true) {

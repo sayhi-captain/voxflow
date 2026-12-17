@@ -84,7 +84,8 @@ type genCtx struct {
 	t     *TTS
 	sink  func(provider.TTSAudio)
 	first bool
-	ended bool // done/error/cancelled: no more sink calls, no more pushes
+	ended bool   // done/error/cancelled: no more sink calls, no more pushes
+	odd   []byte // trailing half-sample from the previous chunk (readLoop only)
 }
 
 type outputFormat struct {
@@ -243,7 +244,21 @@ func (t *TTS) readLoop(conn *ws.Conn, gen uint64) {
 		switch m.Type {
 		case "chunk":
 			raw, err := base64.StdEncoding.DecodeString(m.Data)
-			if err != nil || len(raw) < 2 {
+			if err != nil || len(raw) == 0 {
+				continue
+			}
+			// A chunk boundary can fall inside a 16-bit sample. Carry the odd
+			// byte into the next chunk: dropping it would shift every later
+			// sample by one byte and turn the rest of the reply into static.
+			if len(g.odd) > 0 {
+				raw = append(g.odd, raw...)
+				g.odd = nil
+			}
+			if len(raw)%2 == 1 {
+				g.odd = []byte{raw[len(raw)-1]}
+				raw = raw[:len(raw)-1]
+			}
+			if len(raw) == 0 {
 				continue
 			}
 			pcm := make([]int16, len(raw)/2)

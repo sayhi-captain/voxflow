@@ -26,6 +26,8 @@ type fakeSrv struct {
 	query   string
 	// errorOn: transcript text that triggers an error message.
 	errorOn string
+	// rawChunks, if set, replaces the default audio chunk for each text push.
+	rawChunks [][]byte
 }
 
 func pcmB64(vals ...int16) string {
@@ -65,7 +67,11 @@ func (f *fakeSrv) handler(w http.ResponseWriter, r *http.Request) {
 			_ = c.WriteText(`{"type":"error","context_id":"` + id + `","status_code":400,"title":"Bad","message":"nope"}`)
 			continue
 		}
-		if text != "" {
+		if text != "" && f.rawChunks != nil {
+			for _, rc := range f.rawChunks {
+				_ = c.WriteText(`{"type":"chunk","context_id":"` + id + `","data":"` + base64.StdEncoding.EncodeToString(rc) + `","done":false,"status_code":206}`)
+			}
+		} else if text != "" {
 			_ = c.WriteText(`{"type":"chunk","context_id":"` + id + `","data":"` + pcmB64(1, 2, 3, -4) + `","done":false,"status_code":206}`)
 		}
 		if m["continue"] == false {
@@ -324,5 +330,48 @@ func TestWarmDialsOnceAndOpenReusesIt(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if got := f.conns.Load(); got != 1 {
 		t.Fatalf("Open dialed again after Warm: %d connections", got)
+	}
+}
+
+func TestChunkBoundaryInsideASampleDoesNotShiftAudio(t *testing.T) {
+	// Samples 1..6 as little-endian bytes, split 5 / 3 / 4 bytes: both
+	// boundaries fall inside a sample.
+	var all []byte
+	for v := int16(1); v <= 6; v++ {
+		all = append(all, byte(v), byte(v>>8))
+	}
+	f := &fakeSrv{rawChunks: [][]byte{all[:5], all[5:8], all[8:]}}
+	tts, cleanup := newTTS(t, f)
+	defer cleanup()
+	var mu sync.Mutex
+	var got []int16
+	done := make(chan struct{})
+	in, err := tts.Open(context.Background(), provider.TTSRequest{}, func(a provider.TTSAudio) {
+		mu.Lock()
+		got = append(got, a.PCM...)
+		mu.Unlock()
+		if a.Final {
+			close(done)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = in.Push("hello", true)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no final")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []int16{1, 2, 3, 4, 5, 6}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
 	}
 }

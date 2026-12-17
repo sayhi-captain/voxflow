@@ -160,3 +160,50 @@ func TestNewValidates(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestWarmThenGenerateReusesConnectionAndReportsTiming(t *testing.T) {
+	var models, chats int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models":
+			models++
+			if r.Header.Get("Authorization") != "Bearer k" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			fmt.Fprint(w, `{"data":[]}`)
+		case "/chat/completions":
+			chats++
+			time.Sleep(30 * time.Millisecond)
+			sse(w, `data: {"choices":[{"delta":{"content":"Hi."}}]}`, `data: [DONE]`)
+		}
+	}))
+	defer srv.Close()
+
+	timings := make(chan Timing, 1)
+	l, err := New(Config{APIKey: "k", Model: "m", BaseURL: srv.URL, Client: &http.Client{Transport: &http.Transport{}},
+		OnTiming: func(tm Timing) { timings <- tm }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, final, err := collect(t, l, provider.LLMRequest{UserText: "x"}); err != nil || !final {
+		t.Fatalf("final=%v err=%v", final, err)
+	}
+	select {
+	case tm := <-timings:
+		if !tm.ReusedConn {
+			t.Error("request did not reuse the warmed connection")
+		}
+		if tm.FirstToken < 30*time.Millisecond || tm.FirstToken > tm.Total || tm.Status != 200 || !tm.CompletedOK {
+			t.Errorf("implausible timing: %+v", tm)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no timing reported")
+	}
+	if models != 1 || chats != 1 {
+		t.Errorf("models=%d chats=%d", models, chats)
+	}
+}

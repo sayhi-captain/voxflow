@@ -2,7 +2,7 @@ GO      ?= go
 OUT     ?= out
 DATASET ?= $(OUT)/pause-set
 
-.PHONY: all fmt fmt-check vet test race bench-allocs smoke synth baseline proto clean
+.PHONY: all fmt fmt-check vet test race web-test bench-allocs smoke synth baseline proto clean
 
 all: fmt-check vet race
 
@@ -20,6 +20,11 @@ test:
 
 race:
 	$(GO) test -race ./...
+
+# Browser-client logic that can run without a browser (needs node).
+web-test:
+	node web/pcm.test.js
+	node web/player-worklet.test.js
 
 # Zero-allocation guards for re-framer, ring and pacer (design 4.1 item 9).
 bench-allocs:

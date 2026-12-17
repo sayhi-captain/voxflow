@@ -238,15 +238,21 @@ func (s *Server) runCall(id uint32, conn *ws.Conn, log *slog.Logger) {
 	// Open the TTS connection now: otherwise the first reply of the call pays
 	// the TLS + WebSocket handshake (seen as ~1.8 s from first token to first
 	// audio on the first real run, vs ~0.3 s once warm).
-	if w, ok := s.cfg.TTS.(interface{ Warm(context.Context) error }); ok {
+	warm := func(name string, v any) {
+		w, ok := v.(interface{ Warm(context.Context) error })
+		if !ok {
+			return
+		}
 		go func() {
 			wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
 			defer wcancel()
 			if err := w.Warm(wctx); err != nil {
-				log.Warn("tts warm-up failed (will retry on first reply)", "err", err)
+				log.Warn(name+" warm-up failed (will connect on first use)", "err", err)
 			}
 		}()
 	}
+	warm("tts", s.cfg.TTS)
+	warm("llm", s.cfg.LLM)
 	s.cfg.Pacer.Add(id, s.cfg.PacerClock.Now(), func(pacer.Due) { sess.PumpFrame() })
 
 	// ASR results -> session.

@@ -87,6 +87,15 @@ re-committed 500 ms later in a loop (seen on the first real run). Provider
 failures are logged by the server (`inference degraded`) and shown in the
 transcript panel.
 
+Latency: each reply logs `llm timing` (`reused_conn`, `connect_ms`, `headers_ms`,
+`first_token_ms`). If `first_token_ms` is large while `reused_conn=true` and
+`connect_ms=0`, the delay is the model/provider, not this server: try a smaller
+non-reasoning model (on Groq, `llama-3.1-8b-instant`; check the console for
+current names). The LLM and TTS connections are opened when the call starts.
+Agent audio plays through an AudioWorklet on a 16 kHz context
+(`web/player-worklet.js`); `make web-test` runs the node tests for the client's
+PCM and buffering logic.
+
 What has and has not been verified:
 
 - Verified: the transport, session wiring, chunking, history, failure recovery

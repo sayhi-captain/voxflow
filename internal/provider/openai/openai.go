@@ -16,7 +16,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/provider"
 )
@@ -30,6 +33,22 @@ type Config struct {
 	Model   string
 	BaseURL string       // default DefaultBaseURL
 	Client  *http.Client // default http.DefaultClient (honours HTTPS_PROXY)
+	// OnTiming, if set, is called once per request (from the reader goroutine)
+	// with a latency breakdown, so slow first tokens can be attributed to
+	// connection setup, server queueing or generation.
+	OnTiming func(Timing)
+}
+
+// Timing is the latency breakdown of one streamed request. All durations are
+// measured from the moment the request was handed to the HTTP client.
+type Timing struct {
+	ReusedConn  bool          // an idle keep-alive connection was reused
+	Connect     time.Duration // DNS + TCP + TLS (0 when reused)
+	Headers     time.Duration // until the response status line arrived
+	FirstToken  time.Duration // until the first non-empty content delta
+	Total       time.Duration // until the stream ended
+	Status      int
+	CompletedOK bool
 }
 
 // LLM streams replies.
@@ -109,12 +128,39 @@ func (l *LLM) Generate(ctx context.Context, req provider.LLMRequest, sink func(p
 				sink(c)
 			}
 		}
+		var tm Timing
+		t0 := time.Now()
+		if l.cfg.OnTiming != nil {
+			var mu sync.Mutex
+			var connStart time.Time
+			trace := &httptrace.ClientTrace{
+				GetConn: func(string) { mu.Lock(); connStart = time.Now(); mu.Unlock() },
+				GotConn: func(i httptrace.GotConnInfo) {
+					mu.Lock()
+					defer mu.Unlock()
+					tm.ReusedConn = i.Reused
+					if !i.Reused {
+						tm.Connect = time.Since(connStart)
+					}
+				},
+			}
+			hr = hr.WithContext(httptrace.WithClientTrace(hr.Context(), trace))
+			defer func() {
+				mu.Lock()
+				tm.Total = time.Since(t0)
+				out := tm
+				mu.Unlock()
+				l.cfg.OnTiming(out)
+			}()
+		}
 		resp, err := l.cfg.Client.Do(hr)
 		if err != nil {
 			emit(provider.LLMChunk{Err: fmt.Errorf("openai: %w", err)})
 			return
 		}
 		defer resp.Body.Close()
+		tm.Headers = time.Since(t0)
+		tm.Status = resp.StatusCode
 		if resp.StatusCode != http.StatusOK {
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 			emit(provider.LLMChunk{Err: fmt.Errorf("openai: %s: %s", resp.Status, strings.TrimSpace(string(b)))})
@@ -130,6 +176,7 @@ func (l *LLM) Generate(ctx context.Context, req provider.LLMRequest, sink func(p
 			}
 			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if payload == "[DONE]" {
+				tm.CompletedOK = true
 				emit(provider.LLMChunk{Final: true})
 				return
 			}
@@ -143,6 +190,9 @@ func (l *LLM) Generate(ctx context.Context, req provider.LLMRequest, sink func(p
 			}
 			for _, ch := range ck.Choices {
 				if ch.Delta.Content != "" {
+					if tm.FirstToken == 0 {
+						tm.FirstToken = time.Since(t0)
+					}
 					emit(provider.LLMChunk{Text: ch.Delta.Content})
 				}
 				if ch.FinishReason != nil {
@@ -153,6 +203,7 @@ func (l *LLM) Generate(ctx context.Context, req provider.LLMRequest, sink func(p
 		switch {
 		case ctx.Err() != nil:
 		case finished:
+			tm.CompletedOK = true
 			emit(provider.LLMChunk{Final: true})
 		default:
 			err := sc.Err()
@@ -163,4 +214,22 @@ func (l *LLM) Generate(ctx context.Context, req provider.LLMRequest, sink func(p
 		}
 	}()
 	return nil
+}
+
+// Warm establishes (and leaves idle in the client's pool) a connection to the
+// API host so the first real request skips DNS/TCP/TLS. It issues a cheap
+// authenticated GET of {BaseURL}/models and ignores the response status;
+// providers that lack that route still complete the handshake.
+func (l *LLM) Warm(ctx context.Context) error {
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(l.cfg.BaseURL, "/")+"/models", nil)
+	if err != nil {
+		return err
+	}
+	r.Header.Set("Authorization", "Bearer "+l.cfg.APIKey)
+	resp, err := l.cfg.Client.Do(r)
+	if err != nil {
+		return fmt.Errorf("openai: %w", err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	return resp.Body.Close()
 }

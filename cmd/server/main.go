@@ -100,7 +100,16 @@ func run() error {
 		return err
 	}
 
-	llm, err := openai.New(openai.Config{APIKey: oaKey, Model: oaModel, BaseURL: env("OPENAI_BASE_URL", "")})
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	llm, err := openai.New(openai.Config{
+		APIKey: oaKey, Model: oaModel, BaseURL: env("OPENAI_BASE_URL", ""),
+		OnTiming: func(t openai.Timing) {
+			log.Info("llm timing",
+				"reused_conn", t.ReusedConn, "connect_ms", t.Connect.Milliseconds(),
+				"headers_ms", t.Headers.Milliseconds(), "first_token_ms", t.FirstToken.Milliseconds(),
+				"total_ms", t.Total.Milliseconds(), "status", t.Status, "ok", t.CompletedOK)
+		},
+	})
 	if err != nil {
 		return err
 	}
@@ -112,7 +121,6 @@ func run() error {
 	}
 	defer tts.Close()
 
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
