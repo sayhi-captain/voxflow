@@ -104,7 +104,7 @@ func run() error {
 	llm, err := openai.New(openai.Config{
 		APIKey: oaKey, Model: oaModel, BaseURL: env("OPENAI_BASE_URL", ""),
 		OnTiming: func(t openai.Timing) {
-			log.Info("llm timing",
+			log.Info("llm timing", "model", oaModel,
 				"reused_conn", t.ReusedConn, "connect_ms", t.Connect.Milliseconds(),
 				"headers_ms", t.Headers.Milliseconds(), "first_token_ms", t.FirstToken.Milliseconds(),
 				"total_ms", t.Total.Milliseconds(), "status", t.Status, "ok", t.CompletedOK)

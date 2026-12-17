@@ -92,6 +92,10 @@ Latency: each reply logs `llm timing` (`reused_conn`, `connect_ms`, `headers_ms`
 `connect_ms=0`, the delay is the model/provider, not this server: try a smaller
 non-reasoning model (on Groq, `llama-3.1-8b-instant`; check the console for
 current names). The LLM and TTS connections are opened when the call starts.
+`go run ./cmd/llmprobe -models a,b -n 4 -encodings` measures model latency
+(headers, first token, total) outside a call, e.g. to compare Groq models or
+providers by changing `OPENAI_BASE_URL`; the LLM stream requests
+`Accept-Encoding: identity` so a CDN cannot hold compressed chunks back.
 Agent audio plays through an AudioWorklet on a 16 kHz context
 (`web/player-worklet.js`); `make web-test` runs the node tests for the client's
 PCM and buffering logic.

@@ -10,6 +10,7 @@ package openai
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,6 +38,10 @@ type Config struct {
 	// with a latency breakdown, so slow first tokens can be attributed to
 	// connection setup, server queueing or generation.
 	OnTiming func(Timing)
+	// AllowCompression lets the client negotiate gzip. Off by default: a
+	// compressed SSE stream can be held back by a proxy/CDN until a buffer
+	// fills, delaying the first token behind the response headers.
+	AllowCompression bool
 }
 
 // Timing is the latency breakdown of one streamed request. All durations are
@@ -121,6 +126,9 @@ func (l *LLM) Generate(ctx context.Context, req provider.LLMRequest, sink func(p
 	hr.Header.Set("Authorization", "Bearer "+l.cfg.APIKey)
 	hr.Header.Set("Content-Type", "application/json")
 	hr.Header.Set("Accept", "text/event-stream")
+	if !l.cfg.AllowCompression {
+		hr.Header.Set("Accept-Encoding", "identity")
+	}
 
 	go func() {
 		emit := func(c provider.LLMChunk) {
@@ -166,7 +174,19 @@ func (l *LLM) Generate(ctx context.Context, req provider.LLMRequest, sink func(p
 			emit(provider.LLMChunk{Err: fmt.Errorf("openai: %s: %s", resp.Status, strings.TrimSpace(string(b)))})
 			return
 		}
-		sc := bufio.NewScanner(resp.Body)
+		var body io.Reader = resp.Body
+		if resp.Header.Get("Content-Encoding") == "gzip" && !resp.Uncompressed {
+			// We asked for identity, but a server may compress anyway; Go only
+			// decodes transparently when it set the header itself.
+			zr, err := gzip.NewReader(resp.Body)
+			if err != nil {
+				emit(provider.LLMChunk{Err: fmt.Errorf("openai: gzip: %w", err)})
+				return
+			}
+			defer zr.Close()
+			body = zr
+		}
+		sc := bufio.NewScanner(body)
 		sc.Buffer(make([]byte, 64*1024), 1<<20)
 		finished := false
 		for sc.Scan() {

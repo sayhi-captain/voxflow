@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -205,5 +206,29 @@ func TestWarmThenGenerateReusesConnectionAndReportsTiming(t *testing.T) {
 	}
 	if models != 1 || chats != 1 {
 		t.Errorf("models=%d chats=%d", models, chats)
+	}
+}
+
+func TestRequestsIdentityEncodingAndDecodesStrayGzip(t *testing.T) {
+	var enc string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		enc = r.Header.Get("Accept-Encoding")
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Content-Encoding", "gzip") // server ignores identity
+		zw := gzip.NewWriter(w)
+		fmt.Fprint(zw, "data: {\"choices\":[{\"delta\":{\"content\":\"zipped\"}}]}\n\ndata: [DONE]\n\n")
+		zw.Close()
+	}))
+	defer srv.Close()
+	l, err := New(Config{APIKey: "k", Model: "m", BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, final, err := collect(t, l, provider.LLMRequest{UserText: "x"})
+	if err != nil || !final || text != "zipped" {
+		t.Fatalf("text=%q final=%v err=%v", text, final, err)
+	}
+	if enc != "identity" {
+		t.Errorf("Accept-Encoding = %q, want identity", enc)
 	}
 }
