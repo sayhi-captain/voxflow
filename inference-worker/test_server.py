@@ -110,5 +110,231 @@ class TestHeuristicPredictor(unittest.TestCase):
                 os.environ["SMART_TURN_THREADS"] = old
 
 
+class TestMetricsAndMultiWorker(unittest.TestCase):
+    def test_parse_worker_count_and_thread_scaling(self) -> None:
+        from server import _parse_worker_count, _resolve_threads
+
+        self.assertEqual(_parse_worker_count(""), 1)
+        self.assertEqual(_parse_worker_count("0"), 1)
+        self.assertEqual(_parse_worker_count("-3"), 1)
+        self.assertEqual(_parse_worker_count("invalid"), 1)
+        self.assertEqual(_parse_worker_count("4"), 4)
+        self.assertGreaterEqual(_resolve_threads("SMART_TURN_THREADS", parallel_models=1, workers=4), 1)
+
+    def test_metrics_endpoint_prometheus_exposition(self) -> None:
+        import http.client
+        import json
+        import threading
+        from server import (
+            HeuristicBackchannelClassifier,
+            HeuristicPredictor,
+            PROM_CONTENT_TYPE,
+            ThreadingTCPHTTPServer,
+            WorkerState,
+            make_handler,
+        )
+
+        state = WorkerState(HeuristicPredictor(), HeuristicBackchannelClassifier())
+        srv = ThreadingTCPHTTPServer(("127.0.0.1", 0), make_handler(state))
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/healthz")
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            r.read()
+
+            body = json.dumps({"user_text": "今天天气不错。", "language": "zh-CN"}).encode("utf-8")
+            conn.request("POST", "/v1/predict_turn", body=body, headers={"Content-Type": "application/json"})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            r.read()
+
+            bc_body = json.dumps({"text": "嗯嗯", "speech_ms": 250, "language": "zh-CN"}).encode("utf-8")
+            conn.request("POST", "/v1/classify_backchannel", body=bc_body, headers={"Content-Type": "application/json"})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            r.read()
+
+            conn.request("GET", "/does-not-exist")
+            r = conn.getresponse()
+            self.assertEqual(r.status, 404)
+            r.read()
+
+            conn.request("GET", "/metrics")
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.getheader("Content-Type"), PROM_CONTENT_TYPE)
+            metrics_text = r.read().decode("utf-8")
+            conn.close()
+
+            self.assertIn("# TYPE voxflow_infer_inflight_requests gauge", metrics_text)
+            self.assertIn("voxflow_infer_inflight_requests 0", metrics_text)
+            self.assertIn('voxflow_infer_requests_total{endpoint="/healthz",status="200"} 1', metrics_text)
+            self.assertIn('voxflow_infer_requests_total{endpoint="/v1/predict_turn",status="200"} 1', metrics_text)
+            self.assertIn('voxflow_infer_requests_total{endpoint="/v1/classify_backchannel",status="200"} 1', metrics_text)
+            self.assertIn('voxflow_infer_requests_total{endpoint="/does-not-exist",status="404"} 1', metrics_text)
+            self.assertIn('# TYPE voxflow_infer_duration_ms histogram', metrics_text)
+            self.assertIn('voxflow_infer_duration_ms_bucket{endpoint="/v1/predict_turn",le="+Inf"} 1', metrics_text)
+            self.assertIn('voxflow_infer_duration_ms_count{endpoint="/v1/predict_turn"} 1', metrics_text)
+            self.assertIn('voxflow_infer_duration_ms_sum{endpoint="/v1/predict_turn"}', metrics_text)
+            self.assertIn('# TYPE voxflow_infer_queue_wait_ms histogram', metrics_text)
+            self.assertIn('voxflow_infer_queue_wait_ms_count{endpoint="/v1/predict_turn"} 1', metrics_text)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
+    def test_multi_worker_tcp_reuseport(self) -> None:
+        import http.client
+        import json
+        import os
+        import signal
+        import socket
+        import subprocess
+        import sys
+        import time
+
+        # Find an available TCP port on localhost.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        env = os.environ.copy()
+        env["INFER_TCP_ADDR"] = f"127.0.0.1:{port}"
+        env["INFER_WORKERS"] = "2"
+        env["INFER_BACKEND"] = "heuristic"
+        server_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
+
+        proc = subprocess.Popen(
+            [sys.executable, server_py],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            ready = False
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                    conn.request("GET", "/healthz")
+                    resp = conn.getresponse()
+                    data = json.loads(resp.read().decode("utf-8"))
+                    conn.close()
+                    if resp.status == 200 and data.get("ok"):
+                        ready = True
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            self.assertTrue(ready, "multi-worker TCP server did not become ready in time")
+
+            for _ in range(4):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                body = json.dumps({"user_text": "hello there.", "language": "en-US"}).encode("utf-8")
+                conn.request("POST", "/v1/predict_turn", body=body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                payload = json.loads(resp.read().decode("utf-8"))
+                self.assertIn("eou_prob", payload)
+                conn.close()
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+    def test_multi_worker_uds_pool(self) -> None:
+        import json
+        import os
+        import signal
+        import socket
+        import subprocess
+        import sys
+        import tempfile
+        import time
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = os.path.join(tmpdir, "infer.sock")
+            env = os.environ.copy()
+            env.pop("INFER_TCP_ADDR", None)
+            env["INFER_SOCKET"] = sock_path
+            env["INFER_WORKERS"] = "2"
+            env["INFER_BACKEND"] = "heuristic"
+            server_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
+
+            proc = subprocess.Popen(
+                [sys.executable, server_py],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                ready = False
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if os.path.exists(sock_path):
+                        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        try:
+                            s.connect(sock_path)
+                            s.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                            raw = b""
+                            while True:
+                                chunk = s.recv(4096)
+                                if not chunk:
+                                    break
+                                raw += chunk
+                            if b"200 OK" in raw and b'"ok": true' in raw:
+                                ready = True
+                                break
+                        except OSError:
+                            pass
+                        finally:
+                            s.close()
+                    time.sleep(0.1)
+                self.assertTrue(ready, "multi-worker UDS pool did not become ready in time")
+
+                # Send several requests over the UDS pool to exercise round-robin forwarding.
+                req_body = json.dumps({"user_text": "好的再见", "language": "zh-CN"}).encode("utf-8")
+                http_req = (
+                    b"POST /v1/predict_turn HTTP/1.1\r\n"
+                    b"Host: localhost\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(req_body)}\r\n".encode("ascii")
+                    + b"Connection: close\r\n\r\n"
+                    + req_body
+                )
+                for _ in range(4):
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    try:
+                        s.connect(sock_path)
+                        s.sendall(http_req)
+                        raw = b""
+                        while True:
+                            chunk = s.recv(4096)
+                            if not chunk:
+                                break
+                            raw += chunk
+                    finally:
+                        s.close()
+                    self.assertIn(b"200 OK", raw)
+                    self.assertIn(b'"eou_prob"', raw)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                if proc.stderr is not None:
+                    proc.stderr.close()
+
+
 if __name__ == "__main__":
     unittest.main()

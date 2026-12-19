@@ -20,9 +20,12 @@ import hashlib
 import http.server
 import json
 import math
+import multiprocessing
 import os
 import re
+import selectors
 import signal
+import socket
 import socketserver
 import struct
 import sys
@@ -244,7 +247,19 @@ def _detect_cpu_cores() -> int:
     return max(1, min(64, eff))
 
 
-def _resolve_threads(env_var: str, parallel_models: int = 1) -> int:
+def _parse_worker_count(raw: Optional[str] = None) -> int:
+    """Parse INFER_WORKERS env var (default 1, minimum 1)."""
+    val = (os.environ.get("INFER_WORKERS", "1") if raw is None else raw).strip()
+    if not val:
+        return 1
+    try:
+        n = int(val)
+        return max(1, n)
+    except ValueError:
+        return 1
+
+
+def _resolve_threads(env_var: str, parallel_models: int = 1, workers: int = 1) -> int:
     """Resolve ONNX intra-op thread count from env or auto-detected CPU budget."""
     raw = os.environ.get(env_var, "").strip().lower()
     if raw and raw != "auto":
@@ -255,7 +270,8 @@ def _resolve_threads(env_var: str, parallel_models: int = 1) -> int:
         except ValueError:
             pass
     cores = _detect_cpu_cores()
-    return max(1, min(4, cores // max(1, parallel_models)))
+    denom = max(1, parallel_models * max(1, workers))
+    return max(1, min(4, cores // denom))
 
 
 class SmartTurnONNXPredictor(BasePredictor):
@@ -646,14 +662,142 @@ def build_backchannel_classifier() -> BaseBackchannelClassifier:
     return HeuristicBackchannelClassifier()
 
 
+PROM_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+DEFAULT_LATENCY_BUCKETS_MS: Tuple[float, ...] = (
+    1.0,
+    2.0,
+    5.0,
+    10.0,
+    20.0,
+    50.0,
+    100.0,
+    200.0,
+    500.0,
+    1000.0,
+    2000.0,
+    5000.0,
+)
+
+
+def _escape_prom_label(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+def _format_prom_float(value: float) -> str:
+    if value == int(value):
+        return str(int(value))
+    return f"{value:g}"
+
+
+class _LabeledHistogram:
+    """Thread-safe Prometheus histogram keyed by a single label value (endpoint)."""
+
+    def __init__(self, buckets: Tuple[float, ...] = DEFAULT_LATENCY_BUCKETS_MS) -> None:
+        self._bounds = tuple(sorted(set(float(b) for b in buckets)))
+        self._counts: Dict[str, List[int]] = {}
+        self._totals: Dict[str, int] = {}
+        self._sums: Dict[str, float] = {}
+
+    def observe(self, label: str, value: float) -> None:
+        if not math.isfinite(value) or value < 0:
+            value = 0.0
+        buckets = self._counts.get(label)
+        if buckets is None:
+            buckets = [0] * len(self._bounds)
+            self._counts[label] = buckets
+            self._totals[label] = 0
+            self._sums[label] = 0.0
+        for i, bound in enumerate(self._bounds):
+            if value <= bound:
+                buckets[i] += 1
+        self._totals[label] += 1
+        self._sums[label] += value
+
+    def render(self, name: str, help_text: str, label_name: str = "endpoint") -> List[str]:
+        lines = [
+            f"# HELP {name} {help_text}",
+            f"# TYPE {name} histogram",
+        ]
+        for label in sorted(self._totals.keys()):
+            esc = _escape_prom_label(label)
+            buckets = self._counts[label]
+            for bound, count in zip(self._bounds, buckets):
+                lines.append(
+                    f'{name}_bucket{{{label_name}="{esc}",le="{_format_prom_float(bound)}"}} {count}'
+                )
+            lines.append(f'{name}_bucket{{{label_name}="{esc}",le="+Inf"}} {self._totals[label]}')
+            lines.append(f'{name}_sum{{{label_name}="{esc}"}} {_format_prom_float(self._sums[label])}')
+            lines.append(f'{name}_count{{{label_name}="{esc}"}} {self._totals[label]}')
+        return lines
+
+
+class MetricsCollector:
+    """Thread-safe Prometheus text-format metrics collector for inference-worker."""
+
+    def __init__(self, buckets_ms: Tuple[float, ...] = DEFAULT_LATENCY_BUCKETS_MS) -> None:
+        self._lock = threading.Lock()
+        self._requests_total: Dict[Tuple[str, str], int] = {}
+        self._infer_duration_ms = _LabeledHistogram(buckets_ms)
+        self._queue_wait_ms = _LabeledHistogram(buckets_ms)
+        self._inflight: int = 0
+
+    def inc_inflight(self) -> None:
+        with self._lock:
+            self._inflight += 1
+
+    def dec_inflight(self) -> None:
+        with self._lock:
+            self._inflight = max(0, self._inflight - 1)
+
+    def record_request(self, endpoint: str, status: int) -> None:
+        key = (endpoint, str(status))
+        with self._lock:
+            self._requests_total[key] = self._requests_total.get(key, 0) + 1
+
+    def observe_inference(self, endpoint: str, duration_ms: float, queue_wait_ms: float = 0.0) -> None:
+        with self._lock:
+            self._infer_duration_ms.observe(endpoint, duration_ms)
+            self._queue_wait_ms.observe(endpoint, queue_wait_ms)
+
+    def render_prometheus(self) -> str:
+        with self._lock:
+            lines: List[str] = [
+                "# HELP voxflow_infer_inflight_requests Current number of active in-flight inference requests.",
+                "# TYPE voxflow_infer_inflight_requests gauge",
+                f"voxflow_infer_inflight_requests {self._inflight}",
+                "# HELP voxflow_infer_requests_total Total HTTP requests handled by endpoint and status code.",
+                "# TYPE voxflow_infer_requests_total counter",
+            ]
+            for (endpoint, status), count in sorted(self._requests_total.items()):
+                ep = _escape_prom_label(endpoint)
+                st = _escape_prom_label(status)
+                lines.append(f'voxflow_infer_requests_total{{endpoint="{ep}",status="{st}"}} {count}')
+
+            lines.extend(
+                self._infer_duration_ms.render(
+                    "voxflow_infer_duration_ms",
+                    "Inference execution duration in milliseconds.",
+                )
+            )
+            lines.extend(
+                self._queue_wait_ms.render(
+                    "voxflow_infer_queue_wait_ms",
+                    "Request queue wait time before inference execution in milliseconds.",
+                )
+            )
+            return "\n".join(lines) + "\n"
+
+
 class WorkerState:
     def __init__(
         self,
         predictor: BasePredictor,
         bc_classifier: Optional[BaseBackchannelClassifier] = None,
+        metrics: Optional[MetricsCollector] = None,
     ) -> None:
         self.predictor = predictor
         self.bc_classifier = bc_classifier or HeuristicBackchannelClassifier()
+        self.metrics = metrics or MetricsCollector()
         self.lock = threading.Lock()
         self.cpu_cores = _detect_cpu_cores()
         self.warmup_ms = 0
@@ -672,7 +816,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if os.environ.get("INFER_LOG_REQUESTS", "0") == "1":
             sys.stderr.write(f"[infer-worker] {fmt % args}\n")
 
-    def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
+    def _send_json(self, status: int, payload: Dict[str, Any], endpoint: Optional[str] = None) -> None:
+        self.state.metrics.record_request(endpoint or self.path, status)
         body = json.dumps(payload).encode("utf-8")
         try:
             self.send_response(status)
@@ -684,7 +829,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # Client timed out and closed the socket before the response finished.
             return
 
+    def _send_text(self, status: int, text: str, content_type: str = PROM_CONTENT_TYPE, endpoint: Optional[str] = None) -> None:
+        self.state.metrics.record_request(endpoint or self.path, status)
+        body = text.encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
     def do_GET(self) -> None:
+        if self.path == "/metrics":
+            self._send_text(200, self.state.metrics.render_prometheus(), PROM_CONTENT_TYPE, endpoint="/metrics")
+            return
         if self.path == "/healthz":
             self._send_json(
                 200,
@@ -727,37 +887,48 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path not in ("/v1/predict_turn", "/v1/classify_backchannel"):
             self._send_json(404, {"error": "not found"})
             return
+        endpoint = self.path
+        self.state.metrics.inc_inflight()
+        try:
+            self._handle_inference_post(endpoint)
+        finally:
+            self.state.metrics.dec_inflight()
+
+    def _handle_inference_post(self, endpoint: str) -> None:
         t_recv = time.monotonic()
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as exc:
-            self._send_json(400, {"error": f"invalid content-length: {exc}"})
+            self._send_json(400, {"error": f"invalid content-length: {exc}"}, endpoint=endpoint)
             return
         if length < 0:
-            self._send_json(400, {"error": "negative content-length"})
+            self._send_json(400, {"error": "negative content-length"}, endpoint=endpoint)
             return
         if length > MAX_BODY_BYTES:
-            self._send_json(413, {"error": f"request body exceeds {MAX_BODY_BYTES} bytes"})
+            self._send_json(413, {"error": f"request body exceeds {MAX_BODY_BYTES} bytes"}, endpoint=endpoint)
             return
         try:
             raw = self.rfile.read(length)
             req = json.loads(raw.decode("utf-8"))
         except Exception as exc:
-            self._send_json(400, {"error": f"bad request: {exc}"})
+            self._send_json(400, {"error": f"bad request: {exc}"}, endpoint=endpoint)
             return
 
-        if self.path == "/v1/classify_backchannel":
+        if endpoint == "/v1/classify_backchannel":
             text = req.get("text") or ""
             speech_ms = int(req.get("speech_ms") or 0)
             features = req.get("acoustic_features") or []
             language = req.get("language") or ""
             t_start = time.monotonic()
+            queue_wait_ms = (t_start - t_recv) * 1000.0
             try:
                 is_bc, conf, label = self.state.bc_classifier.classify(text, speech_ms, features, language)
             except Exception as exc:
-                self._send_json(500, {"error": f"backchannel classification failed: {exc}"})
+                self._send_json(500, {"error": f"backchannel classification failed: {exc}"}, endpoint=endpoint)
                 return
-            infer_ms = int((time.monotonic() - t_start) * 1000)
+            duration_ms = (time.monotonic() - t_start) * 1000.0
+            infer_ms = int(duration_ms)
+            self.state.metrics.observe_inference(endpoint, duration_ms, queue_wait_ms)
             self._send_json(
                 200,
                 {
@@ -767,6 +938,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "model_version": self.state.bc_classifier.version,
                     "infer_ms": infer_ms,
                 },
+                endpoint=endpoint,
             )
             return
 
@@ -774,7 +946,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             pcm = base64.b64decode(pcm_b64) if pcm_b64 else b""
         except Exception as exc:
-            self._send_json(400, {"error": f"bad pcm16_16k base64: {exc}"})
+            self._send_json(400, {"error": f"bad pcm16_16k base64: {exc}"}, endpoint=endpoint)
             return
 
         agent_text = req.get("agent_text") or ""
@@ -787,7 +959,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         with self.state.lock:
             t_start = time.monotonic()
-            queue_ms = int((t_start - t_recv) * 1000)
+            queue_wait_ms = (t_start - t_recv) * 1000.0
+            queue_ms = int(queue_wait_ms)
             try:
                 if cached_audio_prob is not None and hasattr(self.state.predictor, "predict_with_cached_audio"):
                     eou_prob, audio_prob, text_prob = self.state.predictor.predict_with_cached_audio(
@@ -798,12 +971,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         pcm, agent_text, user_text, language
                     )
             except Exception as exc:
-                self._send_json(500, {"error": f"inference failed: {exc}"})
+                self._send_json(500, {"error": f"inference failed: {exc}"}, endpoint=endpoint)
                 return
-            infer_ms = int((time.monotonic() - t_start) * 1000)
+            duration_ms = (time.monotonic() - t_start) * 1000.0
+            infer_ms = int(duration_ms)
             audio_infer_ms = int(getattr(self.state.predictor, "last_audio_infer_ms", 0))
             text_infer_ms = int(getattr(self.state.predictor, "last_text_infer_ms", 0))
 
+        self.state.metrics.observe_inference(endpoint, duration_ms, queue_wait_ms)
         resp: Dict[str, Any] = {
             "eou_prob": round(eou_prob, 4),
             "audio_prob": round(audio_prob, 4),
@@ -817,7 +992,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             resp["audio_infer_ms"] = audio_infer_ms
         if text_infer_ms > 0:
             resp["text_infer_ms"] = text_infer_ms
-        self._send_json(200, resp)
+        self._send_json(200, resp, endpoint=endpoint)
 
 
 class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -830,6 +1005,16 @@ class ThreadingTCPHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer
     allow_reuse_address = True
 
 
+class ReusePortTCPHTTPServer(ThreadingTCPHTTPServer):
+    """TCP HTTP server with SO_REUSEPORT enabled for multi-process worker scaling."""
+
+    def server_bind(self) -> None:
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        super().server_bind()
+
+
 def make_handler(state: WorkerState):
     class BoundHandler(Handler):
         pass
@@ -838,20 +1023,25 @@ def make_handler(state: WorkerState):
     return BoundHandler
 
 
-def main() -> int:
+def _serve_single_process(
+    tcp_addr: str,
+    sock_path: str,
+    reuse_port: bool = False,
+    worker_id: int = 0,
+    total_workers: int = 1,
+) -> int:
     predictor = build_predictor()
     bc_classifier = build_backchannel_classifier()
     state = WorkerState(predictor, bc_classifier)
     handler_cls = make_handler(state)
-
-    tcp_addr = os.environ.get("INFER_TCP_ADDR", "").strip()
-    sock_path = os.environ.get("INFER_SOCKET", "/run/voice/infer.sock").strip()
+    tag = f"[infer-worker:{worker_id}]" if total_workers > 1 else "[infer-worker]"
 
     if tcp_addr:
         host, port_s = tcp_addr.rsplit(":", 1)
-        srv = ThreadingTCPHTTPServer((host, int(port_s)), handler_cls)
+        server_cls = ReusePortTCPHTTPServer if reuse_port else ThreadingTCPHTTPServer
+        srv = server_cls((host, int(port_s)), handler_cls)
         sys.stderr.write(
-            f"[infer-worker] listening on tcp://{tcp_addr} backend={predictor.name} "
+            f"{tag} listening on tcp://{tcp_addr} backend={predictor.name} "
             f"version={predictor.version} cpu_cores={state.cpu_cores} warmup_ms={state.warmup_ms}\n"
         )
     else:
@@ -863,7 +1053,7 @@ def main() -> int:
         srv = ThreadingUnixHTTPServer(sock_path, handler_cls)
         os.chmod(sock_path, 0o666)
         sys.stderr.write(
-            f"[infer-worker] listening on unix://{sock_path} backend={predictor.name} "
+            f"{tag} listening on unix://{sock_path} backend={predictor.name} "
             f"version={predictor.version} cpu_cores={state.cpu_cores} warmup_ms={state.warmup_ms}\n"
         )
 
@@ -882,6 +1072,214 @@ def main() -> int:
             except OSError:
                 pass
     return 0
+
+
+def _worker_entrypoint(
+    tcp_addr: str,
+    sock_path: str,
+    reuse_port: bool,
+    worker_id: int,
+    total_workers: int,
+) -> None:
+    raise SystemExit(
+        _serve_single_process(
+            tcp_addr=tcp_addr,
+            sock_path=sock_path,
+            reuse_port=reuse_port,
+            worker_id=worker_id,
+            total_workers=total_workers,
+        )
+    )
+
+
+def _splice_sockets(client_sock: socket.socket, backend_sock: socket.socket) -> None:
+    """Bidirectionally proxy bytes between two connected sockets until EOF."""
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(client_sock, selectors.EVENT_READ, backend_sock)
+        sel.register(backend_sock, selectors.EVENT_READ, client_sock)
+        active = {client_sock, backend_sock}
+        while len(active) == 2:
+            events = sel.select(timeout=5.0)
+            for key, _ in events:
+                src: socket.socket = key.fileobj  # type: ignore[assignment]
+                dst: socket.socket = key.data
+                try:
+                    data = src.recv(65536)
+                except OSError:
+                    data = b""
+                if not data:
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    sel.unregister(src)
+                    active.discard(src)
+                    if src is backend_sock:
+                        return
+                    continue
+                try:
+                    dst.sendall(data)
+                except OSError:
+                    return
+    finally:
+        sel.close()
+
+
+class UDSPoolProxyServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """Parent-managed UDS load balancer forwarding connections round-robin to worker sockets."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address: str, worker_sockets: List[str]) -> None:
+        self.worker_sockets = list(worker_sockets)
+        self._rr_lock = threading.Lock()
+        self._rr_idx = 0
+        super().__init__(server_address, _UDSProxyRequestHandler)
+
+    def next_worker_socket(self) -> str:
+        with self._rr_lock:
+            target = self.worker_sockets[self._rr_idx % len(self.worker_sockets)]
+            self._rr_idx += 1
+            return target
+
+
+class _UDSProxyRequestHandler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        srv: UDSPoolProxyServer = self.server  # type: ignore[assignment]
+        client_sock: socket.socket = self.request
+        backend_sock: Optional[socket.socket] = None
+        for _ in range(len(srv.worker_sockets)):
+            target = srv.next_worker_socket()
+            cand = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                cand.connect(target)
+                backend_sock = cand
+                break
+            except OSError:
+                cand.close()
+        if backend_sock is None:
+            return
+        try:
+            _splice_sockets(client_sock, backend_sock)
+        finally:
+            backend_sock.close()
+
+
+def _wait_for_uds_sockets(paths: List[str], timeout_s: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        ready = 0
+        for p in paths:
+            if not os.path.exists(p):
+                continue
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.connect(p)
+                ready += 1
+            except OSError:
+                pass
+            finally:
+                s.close()
+        if ready == len(paths):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _stop_processes(procs: List[multiprocessing.Process], timeout_s: float = 5.0) -> None:
+    for p in procs:
+        if p.is_alive():
+            p.terminate()
+    deadline = time.monotonic() + timeout_s
+    for p in procs:
+        remaining = max(0.05, deadline - time.monotonic())
+        p.join(timeout=remaining)
+        if p.is_alive():
+            p.kill()
+            p.join(timeout=1.0)
+
+
+def _serve_multi_process(tcp_addr: str, sock_path: str, workers: int) -> int:
+    ctx = multiprocessing.get_context("spawn")
+    procs: List[multiprocessing.Process] = []
+    worker_sockets: List[str] = []
+    proxy: Optional[UDSPoolProxyServer] = None
+
+    if tcp_addr:
+        for wid in range(workers):
+            p = ctx.Process(
+                target=_worker_entrypoint,
+                args=(tcp_addr, "", True, wid, workers),
+                daemon=False,
+            )
+            p.start()
+            procs.append(p)
+        sys.stderr.write(f"[infer-worker] spawned {workers} SO_REUSEPORT TCP workers on tcp://{tcp_addr}\n")
+    else:
+        parent = os.path.dirname(sock_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        for wid in range(workers):
+            wsock = f"{sock_path}.w{wid}"
+            if os.path.exists(wsock):
+                os.unlink(wsock)
+            worker_sockets.append(wsock)
+            p = ctx.Process(
+                target=_worker_entrypoint,
+                args=("", wsock, False, wid, workers),
+                daemon=False,
+            )
+            p.start()
+            procs.append(p)
+        if not _wait_for_uds_sockets(worker_sockets, timeout_s=15.0):
+            _stop_processes(procs)
+            raise RuntimeError("timed out waiting for UDS worker pool to start")
+        if os.path.exists(sock_path):
+            os.unlink(sock_path)
+        proxy = UDSPoolProxyServer(sock_path, worker_sockets)
+        os.chmod(sock_path, 0o666)
+        sys.stderr.write(
+            f"[infer-worker] UDS pool listening on unix://{sock_path} across {workers} workers\n"
+        )
+
+    stop_event = threading.Event()
+
+    def shutdown_handler(_signum, _frame):
+        stop_event.set()
+        if proxy is not None:
+            threading.Thread(target=proxy.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, shutdown_handler)
+    signal.signal(signal.SIGTERM, shutdown_handler)
+    try:
+        if proxy is not None:
+            proxy.serve_forever()
+        else:
+            while not stop_event.is_set() and any(p.is_alive() for p in procs):
+                stop_event.wait(timeout=0.25)
+    finally:
+        if proxy is not None:
+            proxy.server_close()
+        _stop_processes(procs)
+        if not tcp_addr:
+            for p in [sock_path] + worker_sockets:
+                if os.path.exists(p):
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+    return 0
+
+
+def main() -> int:
+    tcp_addr = os.environ.get("INFER_TCP_ADDR", "").strip()
+    sock_path = os.environ.get("INFER_SOCKET", "/run/voice/infer.sock").strip()
+    workers = _parse_worker_count()
+    if workers <= 1:
+        return _serve_single_process(tcp_addr=tcp_addr, sock_path=sock_path, reuse_port=False, worker_id=0, total_workers=1)
+    return _serve_multi_process(tcp_addr=tcp_addr, sock_path=sock_path, workers=workers)
 
 
 if __name__ == "__main__":
