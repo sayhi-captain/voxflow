@@ -335,7 +335,9 @@ func (s *Session) interruptLocked(now int64, d arbiter.BargeDecision) {
 	s.logTurnSummaryLocked(truncated, true)
 
 	s.cancelledCount++
+	s.cancelPrefetchLocked()
 	s.cancelBackchannelLocked()
+	s.stopFillerTimerLocked()
 	if s.route != nil {
 		s.route.Stop()
 	}
@@ -362,10 +364,10 @@ func (s *Session) interruptLocked(now int64, d arbiter.BargeDecision) {
 	})
 
 	intPayload := map[string]any{
-		"reason":         d.Reason,
+		"reason":          d.Reason,
 		"barge_detect_ms": round1(detectMs),
-		"played_samples": playedSamples,
-		"played_ms":      round1(clock.SamplesToMs(playedSamples)),
+		"played_samples":  playedSamples,
+		"played_ms":       round1(clock.SamplesToMs(playedSamples)),
 	}
 	if truncated != "" {
 		intPayload["truncated_text"] = truncated

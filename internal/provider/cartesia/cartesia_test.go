@@ -375,3 +375,66 @@ func TestChunkBoundaryInsideASampleDoesNotShiftAudio(t *testing.T) {
 		}
 	}
 }
+
+func TestMaxBufferDelayMsWireEncoding(t *testing.T) {
+	// Zero value must omit max_buffer_delay_ms from wire JSON.
+	f1 := &fakeSrv{}
+	tts1, done1 := newTTS(t, f1)
+	defer done1()
+	fin1 := make(chan struct{})
+	in1, err := tts1.Open(context.Background(), provider.TTSRequest{}, func(a provider.TTSAudio) {
+		if a.Final {
+			close(fin1)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = in1.Push("hi", true)
+	select {
+	case <-fin1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for default config")
+	}
+	f1.mu.Lock()
+	if _, exists := f1.reqs[0]["max_buffer_delay_ms"]; exists {
+		f1.mu.Unlock()
+		t.Fatalf("max_buffer_delay_ms should be omitted when 0, got %v", f1.reqs[0])
+	}
+	f1.mu.Unlock()
+
+	// Positive value must be encoded as max_buffer_delay_ms.
+	f2 := &fakeSrv{}
+	srv := httptest.NewServer(http.HandlerFunc(f2.handler))
+	defer srv.Close()
+	tts2, err := New(Config{
+		APIKey:           "ck",
+		VoiceID:          "voice-1",
+		URL:              "ws" + strings.TrimPrefix(srv.URL, "http"),
+		MaxBufferDelayMs: 150,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tts2.Close()
+	fin2 := make(chan struct{})
+	in2, err := tts2.Open(context.Background(), provider.TTSRequest{}, func(a provider.TTSAudio) {
+		if a.Final {
+			close(fin2)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = in2.Push("hello", true)
+	select {
+	case <-fin2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for max_buffer_delay_ms config")
+	}
+	f2.mu.Lock()
+	defer f2.mu.Unlock()
+	if got := f2.reqs[0]["max_buffer_delay_ms"]; got != float64(150) {
+		t.Fatalf("max_buffer_delay_ms = %v, want 150", got)
+	}
+}

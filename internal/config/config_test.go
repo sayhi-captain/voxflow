@@ -214,3 +214,58 @@ func TestProfilePresetsAndExplicitOverride(t *testing.T) {
 		t.Fatal("expected error for unknown VOXFLOW_PROFILE")
 	}
 }
+
+func TestPhase3LowLatencyEnvOverridesAndValidation(t *testing.T) {
+	// Defaults remain backwards-compatible.
+	cfg, err := Load("", mapGetter(baseEnv()))
+	if err != nil {
+		t.Fatalf("default Load failed: %v", err)
+	}
+	if cfg.Endpoint.EnablePrefetch {
+		t.Fatal("EnablePrefetch should default to false")
+	}
+	if cfg.Endpoint.PPrefetch != 0.6 {
+		t.Fatalf("PPrefetch = %v, want 0.6", cfg.Endpoint.PPrefetch)
+	}
+	if cfg.Session.FillerDelayMs != 0 {
+		t.Fatalf("FillerDelayMs = %d, want 0", cfg.Session.FillerDelayMs)
+	}
+	if cfg.TTS.MaxBufferDelayMs != 0 {
+		t.Fatalf("MaxBufferDelayMs = %d, want 0", cfg.TTS.MaxBufferDelayMs)
+	}
+
+	// Env overrides apply cleanly and propagate PPrefetch to ExperimentConfig.
+	env := baseEnv()
+	env["VOXFLOW_ENABLE_PREFETCH"] = "true"
+	env["VOXFLOW_P_PREFETCH"] = "0.65"
+	env["VOXFLOW_FILLER_DELAY_MS"] = "800"
+	env["CARTESIA_MAX_BUFFER_DELAY_MS"] = "150"
+	cfg, err = Load("", mapGetter(env))
+	if err != nil {
+		t.Fatalf("Load with Phase 3 overrides failed: %v", err)
+	}
+	if !cfg.Endpoint.EnablePrefetch || cfg.Endpoint.PPrefetch != 0.65 ||
+		cfg.Session.FillerDelayMs != 800 || cfg.TTS.MaxBufferDelayMs != 150 {
+		t.Fatalf("unexpected overrides: endpoint=%+v session=%+v tts=%+v", cfg.Endpoint, cfg.Session, cfg.TTS)
+	}
+	if got := cfg.ExperimentConfig().Endpoint.PPrefetch; got != 0.65 {
+		t.Fatalf("ExperimentConfig().Endpoint.PPrefetch = %v, want 0.65", got)
+	}
+
+	// Invalid bounds must fail fast.
+	bad := baseEnv()
+	bad["VOXFLOW_P_PREFETCH"] = "1.5"
+	if _, err := Load("", mapGetter(bad)); err == nil {
+		t.Fatal("expected error for VOXFLOW_P_PREFETCH > 1")
+	}
+	bad = baseEnv()
+	bad["VOXFLOW_FILLER_DELAY_MS"] = "-10"
+	if _, err := Load("", mapGetter(bad)); err == nil {
+		t.Fatal("expected error for negative VOXFLOW_FILLER_DELAY_MS")
+	}
+	bad = baseEnv()
+	bad["CARTESIA_MAX_BUFFER_DELAY_MS"] = "-1"
+	if _, err := Load("", mapGetter(bad)); err == nil {
+		t.Fatal("expected error for negative CARTESIA_MAX_BUFFER_DELAY_MS")
+	}
+}

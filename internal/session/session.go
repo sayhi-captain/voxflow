@@ -156,6 +156,17 @@ type Deps struct {
 	// OnPlayoutControl emits duck/resume/flush directives to the transport layer.
 	// Called with the session lock held; must not block.
 	OnPlayoutControl func(ctrl PlayoutControl)
+
+	// Phase 3 P0 low-latency additions.
+	// EnablePrefetch starts a side-effect-free speculative LLM stream when
+	// eou_prob >= Cfg.Endpoint.PPrefetch during EvaluatingEOU.
+	EnablePrefetch bool
+	// Fillers supplies optional pre-synthesized 16 kHz mono PCM16 filler clips
+	// spliced into playback when FillerDelayMs elapses before first TTS audio.
+	Fillers *FillerManager
+	// FillerDelayMs is the wait threshold (in ms) after TurnCommitted before
+	// splicing a pre-cached filler clip into playback (0 disables).
+	FillerDelayMs int
 }
 
 // Stats is a snapshot of session counters.
@@ -215,8 +226,8 @@ type Session struct {
 	predCancel            context.CancelFunc
 	predSeq               uint64
 	predInFlight          bool
-	predPendingTextReeval bool    // new ASR final arrived while a prediction was in flight
-	hasPauseAudioProb     bool    // acoustic EOU probability cached for the active pause
+	predPendingTextReeval bool // new ASR final arrived while a prediction was in flight
+	hasPauseAudioProb     bool // acoustic EOU probability cached for the active pause
 	pauseAudioProb        float64
 	lastPredText          string // user transcript sent in the last PredictTurn for this pause
 	partialGraceUntil     int64  // non-zero while holding CommitReady for pending ASRFinal
@@ -268,6 +279,15 @@ type Session struct {
 	ttsDone        bool
 	firstFrame     bool
 	frame          [audio.Frame20ms]int16
+
+	// Phase 3 speculative prefetch & pre-cached PCM filler state
+	prefetch           *prefetchState
+	prefetchSeq        uint64
+	speculativeHit     bool
+	speculativeSavedMs float64
+	fillerTimer        clock.Timer
+	fillerPlayed       bool
+	ttsAudioSeen       bool
 }
 
 // New builds a session. Call Start before feeding it.
@@ -481,6 +501,7 @@ func (s *Session) OnVAD(r vad.Result) {
 		switch s.m.State() {
 		case state.EvaluatingEOU:
 			s.cancelPredictionLocked()
+			s.cancelPrefetchLocked()
 			s.partialGraceUntil = 0
 			s.partialGraceSpeechEnd = 0
 			if s.adaptive != nil && s.endTs > 0 && r.EventTs > s.endTs {
@@ -527,6 +548,7 @@ func (s *Session) OnASR(r provider.ASRResult) {
 		bcDisp   *bcDispatch
 		predDisp turnPredDispatch
 		hasPred  bool
+		adoptPF  *prefetchState
 	)
 	s.mu.Lock()
 	if s.closed || !s.started || s.hangupRequested || r.Text == "" {
@@ -596,25 +618,34 @@ func (s *Session) OnASR(r provider.ASRResult) {
 			s.partialGraceUntil = 0
 			s.partialGraceSpeechEnd = 0
 			s.pendingEnd = false
-			s.commitLocked(now, speechEnd, "silence", state.CommitReady, sig, ok)
-		} else if s.d.Predictor != nil {
-			// Streaming ASR finals frequently arrive 100-300 ms after acoustic
-			// speech end (after the initial PredictTurn ran on stale/partial
-			// text). If a prediction is still in flight, let it finish so we
-			// reuse its audio_prob without queueing behind it; otherwise run a
-			// fast text-only re-evaluation reusing the cached audio_prob.
-			if curText := s.peekUserTextLocked(); curText != "" && curText != s.lastPredText {
-				if s.predInFlight {
-					s.predPendingTextReeval = true
-				} else if s.hasPauseAudioProb {
-					predDisp, hasPred = s.prepareTextReevalLocked(s.pauseAudioProb)
-				} else {
-					predDisp, hasPred = s.preparePredictionLocked()
+			adoptPF = s.commitLocked(now, speechEnd, "silence", state.CommitReady, sig, ok)
+		} else {
+			curText := s.peekUserTextLocked()
+			if s.prefetch != nil && normalizePrefetchText(curText) != s.prefetch.normText {
+				s.cancelPrefetchLocked()
+			}
+			if s.d.Predictor != nil {
+				// Streaming ASR finals frequently arrive 100-300 ms after acoustic
+				// speech end (after the initial PredictTurn ran on stale/partial
+				// text). If a prediction is still in flight, let it finish so we
+				// reuse its audio_prob without queueing behind it; otherwise run a
+				// fast text-only re-evaluation reusing the cached audio_prob.
+				if curText != "" && curText != s.lastPredText {
+					if s.predInFlight {
+						s.predPendingTextReeval = true
+					} else if s.hasPauseAudioProb {
+						predDisp, hasPred = s.prepareTextReevalLocked(s.pauseAudioProb)
+					} else {
+						predDisp, hasPred = s.preparePredictionLocked()
+					}
 				}
 			}
 		}
 	}
 	s.mu.Unlock()
+	if adoptPF != nil {
+		s.drainPrefetch(adoptPF)
+	}
 	if hasPred {
 		s.dispatchPrediction(predDisp)
 	}
@@ -799,6 +830,7 @@ func (s *Session) Tick() {
 		predDisp turnPredDispatch
 		hasPred  bool
 		bcDisp   *bcDispatch
+		adoptPF  *prefetchState
 	)
 	s.mu.Lock()
 	if s.closed || !s.started || s.hangupRequested {
@@ -820,7 +852,7 @@ func (s *Session) Tick() {
 				s.partialGraceUntil = 0
 				s.partialGraceSpeechEnd = 0
 				s.pendingEnd = false
-				s.commitLocked(now, speechEnd, "silence", state.CommitReady, sig, hasSig)
+				adoptPF = s.commitLocked(now, speechEnd, "silence", state.CommitReady, sig, hasSig)
 			}
 		} else if d := s.d.Policy.Tick(now); d.Commit {
 			if s.d.RequireText && s.interim != "" {
@@ -830,7 +862,7 @@ func (s *Session) Tick() {
 				s.partialGraceSpeechEnd = d.SpeechEndTs
 			} else {
 				s.pendingEnd = false
-				s.commitLocked(now, d.SpeechEndTs, "silence", state.CommitReady, sig, hasSig)
+				adoptPF = s.commitLocked(now, d.SpeechEndTs, "silence", state.CommitReady, sig, hasSig)
 			}
 		}
 	case state.Speaking, state.InterruptPending:
@@ -843,7 +875,10 @@ func (s *Session) Tick() {
 	asr := s.d.ASR
 	s.mu.Unlock()
 
-	// ASR.Finalize, async TurnPredictor, and BackchannelClassifier run outside the lock.
+	// ASR.Finalize, async TurnPredictor, BackchannelClassifier, and prefetch flush run outside the lock.
+	if adoptPF != nil {
+		s.drainPrefetch(adoptPF)
+	}
 	if finalize {
 		if asr != nil {
 			_ = asr.Finalize(context.Background())
@@ -859,6 +894,8 @@ func (s *Session) onTurnPrediction(turnID, seq uint64, res provider.TurnResult) 
 	var (
 		predDisp turnPredDispatch
 		hasPred  bool
+		pfDisp   prefetchDispatch
+		hasPF    bool
 	)
 	s.mu.Lock()
 	if s.closed {
@@ -949,9 +986,15 @@ func (s *Session) onTurnPrediction(turnID, seq uint64, res provider.TurnResult) 
 			predDisp, hasPred = s.prepareTextReevalLocked(s.pauseAudioProb)
 		}
 	}
+	if !hasPred {
+		pfDisp, hasPF = s.maybePreparePrefetchLocked(res.EOUProb)
+	}
 	s.mu.Unlock()
 	if hasPred {
 		s.dispatchPrediction(predDisp)
+	}
+	if hasPF {
+		s.dispatchPrefetch(pfDisp)
 	}
 }
 
@@ -1006,6 +1049,11 @@ func (s *Session) resetGenLocked() {
 	s.sentSamples = 0
 	s.ackedGen = 0
 	s.ackedSamples = 0
+	s.speculativeHit = false
+	s.speculativeSavedMs = 0
+	s.fillerPlayed = false
+	s.ttsAudioSeen = false
+	s.stopFillerTimerLocked()
 }
 
 // stripEndCallMarkerLocked removes EndCallMarker and any hallucinated
@@ -1053,7 +1101,9 @@ func (s *Session) stripEndCallMarkerLocked(delta string, final bool) (string, bo
 }
 
 // commitLocked closes the user turn and starts a committed generation.
-func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.Trigger, sig arbiter.SignalSnapshot, hasSig bool) {
+// If a speculative LLM prefetch matched the committed text, it returns the
+// adopted prefetchState so the caller can drain buffered chunks outside s.mu.
+func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.Trigger, sig arbiter.SignalSnapshot, hasSig bool) *prefetchState {
 	s.cancelPredictionLocked()
 	s.partialGraceUntil = 0
 	s.partialGraceSpeechEnd = 0
@@ -1061,10 +1111,11 @@ func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.T
 	text := s.peekUserTextLocked()
 	if s.d.RequireText && text == "" && trig == state.CommitReady {
 		s.discardEmptyTurnLocked(now)
-		return
+		return nil
 	}
 	if _, err := s.m.Apply(trig); err != nil {
-		return
+		s.cancelPrefetchLocked()
+		return nil
 	}
 	s.clearUserTextLocked()
 	s.userText = text
@@ -1077,7 +1128,20 @@ func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.T
 	s.commitTs = now
 	s.gen = s.id.StartGen(false)
 	gen := s.gen
-	s.genCtx, s.genCancel = context.WithCancel(context.Background())
+	genCtx, genCancel := context.WithCancel(context.Background())
+	s.genCtx = genCtx
+	adoptPF, savedMs := s.tryAdoptPrefetchLocked(text, gen, now)
+	if adoptPF != nil {
+		s.genCancel = func() {
+			genCancel()
+			adoptPF.cancel()
+		}
+		s.speculativeHit = true
+		s.speculativeSavedMs = savedMs
+		s.routeTs = now
+	} else {
+		s.genCancel = genCancel
+	}
 	s.genStage = "llm_headers"
 	if s.d.Log != nil {
 		s.genLog = s.d.Log.With(slog.Uint64("turn", s.id.Turn()), slog.Uint64("gen", gen))
@@ -1086,15 +1150,24 @@ func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.T
 	commitPayload := map[string]any{
 		"arm": s.d.Cfg.Endpoint.Arm, "reason": reason, "speech_end_ts": speechEnd,
 	}
+	if adoptPF != nil {
+		commitPayload["speculative_hit"] = true
+		commitPayload["speculative_saved_ms"] = round1(savedMs)
+	}
 	attachPolicySignals(commitPayload, sig, hasSig)
 	s.emit(telemetry.TurnCommitted, now, gen, s1, commitPayload)
 	s.logTurnCommittedLocked(now, reason, text, s1, hasPartial)
-	s.route = s.d.Clock.AfterFunc(s.routeDur, func() { s.onRoute(gen) })
+	s.armFillerTimerLocked(gen)
+	if adoptPF == nil {
+		s.route = s.d.Clock.AfterFunc(s.routeDur, func() { s.onRoute(gen) })
+	}
+	return adoptPF
 }
 
 func (s *Session) discardEmptyTurnLocked(now int64) {
 	// Noise, or a transcript that never arrived: nothing to answer. Go back
 	// to listening on the same user turn.
+	s.cancelPrefetchLocked()
 	s.discardedEmpty++
 	s.emit(telemetry.TurnEvaluated, now, 0, 0, map[string]any{"discarded": "empty_transcript"})
 	if s.d.Log != nil {
@@ -1127,6 +1200,12 @@ func (s *Session) logTurnCommittedLocked(now int64, reason, text string, endpoin
 		slog.Int64("audio_sample", now),
 		slog.Float64("audio_ms", round1(clock.SamplesToMs(now))),
 	)
+	if s.speculativeHit {
+		attrs = append(attrs,
+			slog.Bool("speculative_hit", true),
+			slog.Float64("speculative_saved_ms", round1(s.speculativeSavedMs)),
+		)
+	}
 	s.genLog.LogAttrs(s.genCtx, slog.LevelInfo, "turn_committed", attrs...)
 }
 
@@ -1138,23 +1217,7 @@ func (s *Session) onRoute(gen uint64) {
 	}
 	s.routeTs = s.now()
 	ctx := s.genCtx
-	h := s.hist
-	if len(h) > s.maxHistory {
-		h = h[len(h)-s.maxHistory:]
-	}
-	sys := s.d.System
-	if s.lang != "" && s.lang != "multi" {
-		if sys != "" {
-			sys += " "
-		}
-		sys += "Preferred language: " + s.lang + ". Reply in this language unless the user explicitly asks to speak another language."
-	}
-	req := provider.LLMRequest{
-		Tags:     state.Tags{Session: s.d.ID, TurnID: s.id.Turn(), GenID: gen},
-		UserText: s.userText,
-		System:   sys,
-		History:  append([]provider.Message(nil), h...),
-	}
+	req := s.buildLLMRequestLocked(s.id.Turn(), gen, s.userText, false)
 	s.mu.Unlock()
 	sink := func(c provider.LLMChunk) { s.onLLM(gen, c) }
 	if err := s.d.LLM.Generate(ctx, req, sink); err != nil {
@@ -1357,6 +1420,8 @@ func (s *Session) onTTSStream(gen uint64, a provider.TTSAudio) {
 		return
 	}
 	if len(a.PCM) > 0 {
+		s.ttsAudioSeen = true
+		s.stopFillerTimerLocked()
 		s.pcm = append(s.pcm, a.PCM...)
 	}
 	if a.Final {
@@ -1457,14 +1522,19 @@ func (s *Session) onFirstAudioFrameLocked(gen uint64) bool {
 	}
 	e2eMs := clock.SamplesToMs(now - s.speechEndTs)
 	firstSentenceMs, ttsTTFBMs := s.ttsLatencyMsLocked(now)
+	var s4GenMs, s5SynthMs float64
+	if s.llmTs > 0 {
+		s4GenMs = clock.SamplesToMs(s.llmTs - s.routeTs)
+		s5SynthMs = clock.SamplesToMs(now - s.llmTs)
+	}
 	s.emit(telemetry.TTSFirstAudio, now, gen, e2eMs, map[string]any{
 		"s1_endpoint_ms":       clock.SamplesToMs(s.commitTs - s.speechEndTs),
 		"s2_text_ms":           0.0,
 		"s3_route_ms":          clock.SamplesToMs(s.routeTs - s.commitTs),
-		"s4_generate_ms":       clock.SamplesToMs(s.llmTs - s.routeTs),
+		"s4_generate_ms":       s4GenMs,
 		"s4_first_sentence_ms": firstSentenceMs,
 		"s5_tts_ttfb_ms":       ttsTTFBMs,
-		"s5_synth_ms":          clock.SamplesToMs(now - s.llmTs),
+		"s5_synth_ms":          s5SynthMs,
 	})
 	if s.genLog != nil {
 		s.genLog.LogAttrs(s.genCtx, slog.LevelInfo, "tts_first_audio",
@@ -1476,6 +1546,9 @@ func (s *Session) onFirstAudioFrameLocked(gen uint64) bool {
 }
 
 func (s *Session) ttsLatencyMsLocked(audioTs int64) (firstSentenceMs, ttsTTFBMs float64) {
+	if s.llmTs <= 0 {
+		return 0.0, 0.0
+	}
 	if s.firstChunkSentTs > 0 {
 		return clock.SamplesToMs(s.firstChunkSentTs - s.llmTs), clock.SamplesToMs(audioTs - s.firstChunkSentTs)
 	}
@@ -1582,17 +1655,30 @@ func (s *Session) logTurnSummaryLocked(reply string, interrupted bool) {
 		return
 	}
 	firstSentenceMs, ttsTTFBMs := s.ttsLatencyMsLocked(s.firstAudioTs)
+	var s4LLMTtftMs float64
+	if s.llmTs > 0 {
+		s4LLMTtftMs = clock.SamplesToMs(s.llmTs - s.routeTs)
+	}
 	sumAttrs := append(s.d.Caps.LogAttrs(),
 		slog.Bool("interrupted", interrupted),
 		slog.Float64("e2e_ms", round1(clock.SamplesToMs(s.firstAudioTs-s.speechEndTs))),
 		slog.Float64("s1_endpoint_ms", round1(clock.SamplesToMs(s.commitTs-s.speechEndTs))),
 		slog.Float64("s3_route_ms", round1(clock.SamplesToMs(s.routeTs-s.commitTs))),
-		slog.Float64("s4_llm_ttft_ms", round1(clock.SamplesToMs(s.llmTs-s.routeTs))),
+		slog.Float64("s4_llm_ttft_ms", round1(s4LLMTtftMs)),
 		slog.Float64("s4_first_sentence_ms", round1(firstSentenceMs)),
 		slog.Float64("s5_tts_ttfb_ms", round1(ttsTTFBMs)),
 		slog.Float64("llm_reasoning_ms", round1(s.llmReasoningMs)),
 		slog.String("agent_text", reply),
 	)
+	if s.speculativeHit {
+		sumAttrs = append(sumAttrs,
+			slog.Bool("speculative_hit", true),
+			slog.Float64("speculative_saved_ms", round1(s.speculativeSavedMs)),
+		)
+	}
+	if s.fillerPlayed {
+		sumAttrs = append(sumAttrs, slog.Bool("filler_played", true))
+	}
 	s.genLog.LogAttrs(s.genCtx, slog.LevelInfo, "turn_summary", sumAttrs...)
 }
 
@@ -1615,6 +1701,8 @@ func (s *Session) lateContinuationLocked() {
 	glog := s.genLog
 	gctx := s.genCtx
 	s.cancelledCount++
+	s.cancelPrefetchLocked()
+	s.stopFillerTimerLocked()
 	if s.route != nil {
 		s.route.Stop()
 	}
@@ -1667,7 +1755,9 @@ func (s *Session) Close() {
 	}
 	s.closed = true
 	s.cancelPredictionLocked()
+	s.cancelPrefetchLocked()
 	s.cancelBackchannelLocked()
+	s.stopFillerTimerLocked()
 	_, _ = s.m.Apply(state.Hangup)
 	if s.genCancel != nil {
 		s.genCancel()

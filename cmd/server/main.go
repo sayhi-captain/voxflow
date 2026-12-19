@@ -135,6 +135,8 @@ func run() error {
 		BargeCfg:                cfg.BargeConfig(),
 		Capabilities:            caps,
 		ChunkerCfg:              cfg.ChunkerCfg(),
+		EnablePrefetch:          cfg.Endpoint.EnablePrefetch,
+		FillerDelayMs:           cfg.Session.FillerDelayMs,
 		MaxHistory:              cfg.Session.MaxHistory,
 		PostPlaybackEchoGuardMs: cfg.Session.PostPlaybackEchoGuardMs,
 		AgentHangupDrain:        time.Duration(cfg.Session.AgentHangupDrainMs) * time.Millisecond,
@@ -182,11 +184,12 @@ func initProviders(ctx context.Context, cfg config.Config, log *slog.Logger) (*o
 		return nil, nil, err
 	}
 	tts, err := cartesia.New(cartesia.Config{
-		APIKey:  string(cfg.TTS.APIKey),
-		VoiceID: cfg.TTS.VoiceID,
-		Model:   cfg.TTS.Model,
-		Version: cfg.TTS.Version,
-		URL:     cfg.TTS.URL,
+		APIKey:           string(cfg.TTS.APIKey),
+		VoiceID:          cfg.TTS.VoiceID,
+		Model:            cfg.TTS.Model,
+		Version:          cfg.TTS.Version,
+		URL:              cfg.TTS.URL,
+		MaxBufferDelayMs: cfg.TTS.MaxBufferDelayMs,
 	})
 	if err != nil {
 		return nil, nil, err

@@ -1,0 +1,204 @@
+package session
+
+import (
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sayhi-captain/voxflow/internal/clock"
+	"github.com/sayhi-captain/voxflow/internal/state"
+)
+
+// FillerClip is one pre-synthesized 16 kHz mono PCM16 audio clip that can be
+// spliced directly into playback when LLM/TTS latency exceeds FillerDelayMs.
+type FillerClip struct {
+	Name string  // optional human-readable identifier for structured logs
+	PCM  []int16 // 16 kHz mono PCM16 samples
+}
+
+// FillerManager holds pre-cached PCM filler clips indexed by language tag
+// (e.g. "en-US", "zh-CN") and selects clips round-robin. Safe for concurrent
+// use across multiple sessions.
+type FillerManager struct {
+	mu      sync.Mutex
+	byLang  map[string][]FillerClip
+	nextIdx map[string]int
+}
+
+// NewFillerManager builds a FillerManager from language-keyed clips, copying
+// PCM buffers defensively and ignoring empty clips.
+func NewFillerManager(clipsByLang map[string][]FillerClip) *FillerManager {
+	m := &FillerManager{
+		byLang:  make(map[string][]FillerClip, len(clipsByLang)),
+		nextIdx: make(map[string]int, len(clipsByLang)),
+	}
+	for lang, clips := range clipsByLang {
+		for _, c := range clips {
+			m.Add(lang, c)
+		}
+	}
+	return m
+}
+
+// Add registers a pre-synthesized PCM16 filler clip for lang (e.g. "en-US",
+// "zh-CN"). Empty PCM clips are ignored.
+func (m *FillerManager) Add(lang string, clip FillerClip) {
+	if m == nil || len(clip.PCM) == 0 {
+		return
+	}
+	key := normalizeFillerLang(lang)
+	cp := FillerClip{
+		Name: clip.Name,
+		PCM:  append([]int16(nil), clip.PCM...),
+	}
+	m.mu.Lock()
+	if m.byLang == nil {
+		m.byLang = make(map[string][]FillerClip)
+		m.nextIdx = make(map[string]int)
+	}
+	m.byLang[key] = append(m.byLang[key], cp)
+	m.mu.Unlock()
+}
+
+// Pick returns the next pre-cached filler clip for lang (cycling round-robin).
+// Lookup order: exact normalized tag (e.g. "en-us") -> primary subtag match
+// (e.g. "en" or any "en-*" bucket) -> "default" -> "en-us" (when lang is empty
+// or "multi").
+func (m *FillerManager) Pick(lang string) (FillerClip, bool) {
+	if m == nil {
+		return FillerClip{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key, ok := m.resolveKeyLocked(lang)
+	if !ok {
+		return FillerClip{}, false
+	}
+	clips := m.byLang[key]
+	idx := m.nextIdx[key] % len(clips)
+	m.nextIdx[key] = idx + 1
+	return clips[idx], true
+}
+
+// HasClips reports whether at least one clip can be resolved for lang.
+func (m *FillerManager) HasClips(lang string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.resolveKeyLocked(lang)
+	return ok
+}
+
+// Len returns the total number of registered filler clips across all languages.
+func (m *FillerManager) Len() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	total := 0
+	for _, clips := range m.byLang {
+		total += len(clips)
+	}
+	return total
+}
+
+func (m *FillerManager) resolveKeyLocked(lang string) (string, bool) {
+	if len(m.byLang) == 0 {
+		return "", false
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(lang))
+	norm := strings.ReplaceAll(trimmed, "_", "-")
+	if norm != "" && norm != "multi" {
+		if len(m.byLang[norm]) > 0 {
+			return norm, true
+		}
+		base := primaryLangSubtag(norm)
+		if len(m.byLang[base]) > 0 {
+			return base, true
+		}
+		// Match e.g. "en" against "en-us" or "zh" against "zh-cn".
+		prefix := base + "-"
+		for k, clips := range m.byLang {
+			if len(clips) > 0 && strings.HasPrefix(k, prefix) {
+				return k, true
+			}
+		}
+	}
+	if len(m.byLang["default"]) > 0 {
+		return "default", true
+	}
+	if norm == "" || norm == "multi" {
+		if len(m.byLang["en-us"]) > 0 {
+			return "en-us", true
+		}
+		if len(m.byLang["en"]) > 0 {
+			return "en", true
+		}
+	}
+	return "", false
+}
+
+func normalizeFillerLang(lang string) string {
+	s := strings.ToLower(strings.TrimSpace(lang))
+	s = strings.ReplaceAll(s, "_", "-")
+	if s == "" {
+		return "default"
+	}
+	return s
+}
+
+func primaryLangSubtag(norm string) string {
+	if idx := strings.IndexByte(norm, '-'); idx > 0 {
+		return norm[:idx]
+	}
+	return norm
+}
+
+func (s *Session) stopFillerTimerLocked() {
+	if s.fillerTimer != nil {
+		s.fillerTimer.Stop()
+		s.fillerTimer = nil
+	}
+}
+
+func (s *Session) armFillerTimerLocked(gen uint64) {
+	s.stopFillerTimerLocked()
+	if s.d.Fillers == nil || s.d.FillerDelayMs <= 0 || s.d.STTS == nil || s.d.Out == nil {
+		return
+	}
+	delay := time.Duration(s.d.FillerDelayMs) * time.Millisecond
+	s.fillerTimer = s.d.Clock.AfterFunc(delay, func() { s.onFillerTimer(gen) })
+}
+
+func (s *Session) onFillerTimer(gen uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.id.AcceptAgent(gen) {
+		return
+	}
+	s.fillerTimer = nil
+	// Only splice a filler if no TTS audio has arrived and playback has not started.
+	if s.firstFrame || s.ttsAudioSeen || len(s.pcm) > 0 || s.m.State() != state.Thinking {
+		return
+	}
+	clip, ok := s.d.Fillers.Pick(s.lang)
+	if !ok || len(clip.PCM) == 0 {
+		return
+	}
+	s.pcm = append(s.pcm, clip.PCM...)
+	s.fillerPlayed = true
+	if s.genLog != nil {
+		s.genLog.LogAttrs(s.genCtx, slog.LevelInfo, "filler_played",
+			slog.String("clip", clip.Name),
+			slog.String("language", s.lang),
+			slog.Int("delay_ms", s.d.FillerDelayMs),
+			slog.Int("samples", len(clip.PCM)),
+			slog.Float64("duration_ms", round1(clock.SamplesToMs(int64(len(clip.PCM))))),
+			slog.Float64("ttfa_ms", 0.0),
+		)
+	}
+}

@@ -84,6 +84,13 @@ type Config struct {
 	Capabilities session.Capabilities
 	// ChunkerCfg configures streaming TTS sentence chunking (zero = defaults).
 	ChunkerCfg chunker.Config
+	// EnablePrefetch starts a side-effect-free speculative LLM stream when
+	// eou_prob >= Experiment.Endpoint.PPrefetch during EvaluatingEOU.
+	EnablePrefetch bool
+	// Fillers supplies pre-synthesized 16 kHz mono PCM16 filler clips.
+	Fillers *session.FillerManager
+	// FillerDelayMs waits this long after TurnCommitted before playing a filler (0 disables).
+	FillerDelayMs int
 	// MaxHistory bounds conversation messages sent to the LLM (zero = default).
 	MaxHistory int
 	// PostPlaybackEchoGuardMs ignores trailing ASR echo after TTS playback (zero = default).
@@ -565,6 +572,9 @@ func (r *callRunner) newSession(clk *clock.Anchored, policy arbiter.Endpoint, as
 		MaxHistory:              s.cfg.MaxHistory,
 		PostPlaybackEchoGuardMs: s.cfg.PostPlaybackEchoGuardMs,
 		ChunkerCfg:              s.cfg.ChunkerCfg,
+		EnablePrefetch:          s.cfg.EnablePrefetch,
+		Fillers:                 s.cfg.Fillers,
+		FillerDelayMs:           s.cfg.FillerDelayMs,
 		OnHangup: func(reason string) {
 			select {
 			case r.hangupCh <- reason:

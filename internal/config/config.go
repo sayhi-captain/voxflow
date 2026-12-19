@@ -107,6 +107,7 @@ type SessionConfig struct {
 	PostPlaybackEchoGuardMs int    `json:"post_playback_echo_guard_ms"`
 	AgentHangupDrainMs      int    `json:"agent_hangup_drain_ms"`
 	OtherHangupDrainMs      int    `json:"other_hangup_drain_ms"`
+	FillerDelayMs           int    `json:"filler_delay_ms,omitempty"`
 }
 
 type VADConfig struct {
@@ -136,6 +137,8 @@ type EndpointConfig struct {
 	WMaxDigitMs         int      `json:"w_max_digit_ms,omitempty"`
 	PHi                 float64  `json:"p_hi,omitempty"`
 	PLo                 float64  `json:"p_lo,omitempty"`
+	EnablePrefetch      bool     `json:"enable_prefetch,omitempty"`
+	PPrefetch           float64  `json:"p_prefetch,omitempty"`
 }
 
 type ChunkerConfig struct {
@@ -166,11 +169,12 @@ type LLMConfig struct {
 }
 
 type TTSConfig struct {
-	APIKey  Secret `json:"-"`
-	VoiceID string `json:"voice_id"`
-	Model   string `json:"model"`
-	Version string `json:"version"`
-	URL     string `json:"url"`
+	APIKey           Secret `json:"-"`
+	VoiceID          string `json:"voice_id"`
+	Model            string `json:"model"`
+	Version          string `json:"version"`
+	URL              string `json:"url"`
+	MaxBufferDelayMs int    `json:"max_buffer_delay_ms,omitempty"`
 }
 
 type InferenceConfig struct {
@@ -232,6 +236,7 @@ func Default() Config {
 			WMaxDigitMs:         exp.Endpoint.WMaxDigitMs,
 			PHi:                 0.85,
 			PLo:                 0.45,
+			PPrefetch:           exp.Endpoint.PPrefetch,
 		},
 		BargeIn: BargeInConfig{
 			Strategy:               arbiter.BargeTwoStage,
@@ -384,6 +389,7 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 	str("CARTESIA_MODEL", &cfg.TTS.Model)
 	str("CARTESIA_VERSION", &cfg.TTS.Version)
 	str("CARTESIA_URL", &cfg.TTS.URL)
+	flag("VOXFLOW_ENABLE_PREFETCH", &cfg.Endpoint.EnablePrefetch)
 
 	// Server & session
 	str("VOXFLOW_ADDR", &cfg.Server.Addr)
@@ -451,6 +457,9 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 		func() error { return num("VOXFLOW_W_MAX_DIGIT_MS", &cfg.Endpoint.WMaxDigitMs) },
 		func() error { return flt("VOXFLOW_P_HI", &cfg.Endpoint.PHi) },
 		func() error { return flt("VOXFLOW_P_LO", &cfg.Endpoint.PLo) },
+		func() error { return flt("VOXFLOW_P_PREFETCH", &cfg.Endpoint.PPrefetch) },
+		func() error { return num("VOXFLOW_FILLER_DELAY_MS", &cfg.Session.FillerDelayMs) },
+		func() error { return num("CARTESIA_MAX_BUFFER_DELAY_MS", &cfg.TTS.MaxBufferDelayMs) },
 		func() error { return num("VOXFLOW_BARGE_ONSET_GATE_MS", &cfg.BargeIn.OnsetGateMs) },
 		func() error { return num("VOXFLOW_BARGE_D_VERIFY_MS", &cfg.BargeIn.DVerifyMs) },
 		func() error { return num("VOXFLOW_BARGE_D_LONG_MS", &cfg.BargeIn.DLongMs) },
@@ -554,6 +563,15 @@ func (c Config) Validate() error {
 	if c.Session.PostPlaybackEchoGuardMs < 0 {
 		errs = append(errs, errors.New("session.post_playback_echo_guard_ms must be >= 0"))
 	}
+	if c.Session.FillerDelayMs < 0 {
+		errs = append(errs, errors.New("session.filler_delay_ms must be >= 0"))
+	}
+	if c.Endpoint.PPrefetch < 0 || c.Endpoint.PPrefetch > 1 {
+		errs = append(errs, errors.New("endpoint.p_prefetch must be in [0, 1]"))
+	}
+	if c.TTS.MaxBufferDelayMs < 0 {
+		errs = append(errs, errors.New("tts.max_buffer_delay_ms must be >= 0"))
+	}
 	if _, err := c.NewVADModel(); err != nil {
 		errs = append(errs, err)
 	}
@@ -606,6 +624,9 @@ func (c Config) ExperimentConfig() experiment.Config {
 	}
 	if c.Endpoint.PLo > 0 {
 		exp.Endpoint.PLo = c.Endpoint.PLo
+	}
+	if c.Endpoint.PPrefetch > 0 {
+		exp.Endpoint.PPrefetch = c.Endpoint.PPrefetch
 	}
 	if c.BargeIn.Strategy != "" {
 		exp.Barge.Strategy = c.BargeIn.Strategy

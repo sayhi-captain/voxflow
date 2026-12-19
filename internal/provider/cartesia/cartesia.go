@@ -39,11 +39,12 @@ const (
 
 // Config selects model, voice and endpoint. APIKey and VoiceID are required.
 type Config struct {
-	APIKey  string
-	VoiceID string
-	Model   string // default "sonic-3"
-	Version string // default DefaultVersion
-	URL     string // default DefaultURL (override in tests)
+	APIKey           string
+	VoiceID          string
+	Model            string // default "sonic-3"
+	Version          string // default DefaultVersion
+	URL              string // default DefaultURL (override in tests)
+	MaxBufferDelayMs int    // optional low-latency buffering cap in ms (0 omits)
 }
 
 // TTS is a Cartesia streaming synthesizer. Safe for concurrent use.
@@ -95,12 +96,13 @@ type outputFormat struct {
 }
 
 type genRequest struct {
-	ModelID      string       `json:"model_id"`
-	Transcript   string       `json:"transcript"`
-	Voice        string       `json:"voice"`
-	OutputFormat outputFormat `json:"output_format"`
-	ContextID    string       `json:"context_id"`
-	Continue     bool         `json:"continue"`
+	ModelID          string       `json:"model_id"`
+	Transcript       string       `json:"transcript"`
+	Voice            string       `json:"voice"`
+	OutputFormat     outputFormat `json:"output_format"`
+	ContextID        string       `json:"context_id"`
+	Continue         bool         `json:"continue"`
+	MaxBufferDelayMs int          `json:"max_buffer_delay_ms,omitempty"`
 }
 
 type cancelRequest struct {
@@ -213,6 +215,7 @@ func (in *input) Push(text string, last bool) error {
 		ModelID: in.g.t.cfg.Model, Transcript: text, Voice: in.g.t.cfg.VoiceID,
 		OutputFormat: outputFormat{Container: "raw", Encoding: "pcm_s16le", SampleRate: clock.SampleRate},
 		ContextID:    in.g.id, Continue: !last,
+		MaxBufferDelayMs: in.g.t.cfg.MaxBufferDelayMs,
 	})
 	if err != nil {
 		return err
