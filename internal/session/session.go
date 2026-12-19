@@ -156,7 +156,6 @@ type Deps struct {
 	// OnPlayoutControl emits duck/resume/flush directives to the transport layer.
 	// Called with the session lock held; must not block.
 	OnPlayoutControl func(ctrl PlayoutControl)
-
 	// Phase 3 P0 low-latency additions.
 	// EnablePrefetch starts a side-effect-free speculative LLM stream when
 	// eou_prob >= Cfg.Endpoint.PPrefetch during EvaluatingEOU.
@@ -167,6 +166,15 @@ type Deps struct {
 	// FillerDelayMs is the wait threshold (in ms) after TurnCommitted before
 	// splicing a pre-cached filler clip into playback (0 disables).
 	FillerDelayMs int
+
+	// Interruptible tool calling (function calling) additions.
+	// Tools advertises callable functions to the LLM on committed turns
+	// (always omitted during speculative prefetch so prefetch stays side-effect-free).
+	Tools []provider.ToolDef
+	// ToolExecutor executes tool calls using the generation's cancellable context.
+	ToolExecutor provider.ToolExecutor
+	// MaxToolRounds caps consecutive tool-calling rounds per turn (0 = default 4).
+	MaxToolRounds int
 }
 
 // Stats is a snapshot of session counters.
@@ -190,6 +198,7 @@ type Session struct {
 	noSpeech         int64 // samples
 	routeDur         time.Duration
 	maxHistory       int
+	maxToolRounds    int
 	echoGuardSamples int64
 	chunkCfg         chunker.Config
 	lang             string
@@ -254,7 +263,8 @@ type Session struct {
 	genCtx    context.Context
 	genCancel context.CancelFunc
 	genLog    *slog.Logger
-	genStage  string // "llm_headers", "llm_stream", or "tts"
+	genStage  string // "llm_headers", "llm_stream", "tool_call", or "tts"
+	toolRound int
 	route     clock.Timer
 	done      clock.Timer
 
@@ -320,6 +330,7 @@ func New(d Deps) *Session {
 		noSpeech:         clock.MsToSamples(int64(c.Endpoint.NoSpeechTimeoutMs)),
 		routeDur:         time.Duration(c.Providers.MockRouteMs) * time.Millisecond,
 		maxHistory:       mh,
+		maxToolRounds:    resolveMaxToolRounds(d.MaxToolRounds),
 		echoGuardSamples: clock.MsToSamples(int64(egMs)),
 		chunkCfg:         d.ChunkerCfg,
 		lang:             d.Language,
@@ -1045,6 +1056,7 @@ func (s *Session) resetGenLocked() {
 	s.llmReasoningMs = 0
 	s.chunkIdx = 0
 	s.genStage = ""
+	s.toolRound = 0
 	s.genLog = nil
 	s.sentSamples = 0
 	s.ackedGen = 0
@@ -1209,6 +1221,58 @@ func (s *Session) logTurnCommittedLocked(now int64, reason, text string, endpoin
 	s.genLog.LogAttrs(s.genCtx, slog.LevelInfo, "turn_committed", attrs...)
 }
 
+// buildLLMRequestLocked constructs an LLMRequest from current session state
+// without mutating s.hist.
+//
+// When appendUserToHist is true (speculative prefetch), userText is appended to
+// a private copy of the history slice and Tools are ALWAYS omitted so prefetch
+// remains strictly side-effect-free.
+// When appendUserToHist is false (committed turns and post-tool follow-ups),
+// Tools are included when includeTools is true and Deps.Tools is non-empty.
+func (s *Session) buildLLMRequestLocked(turn, gen uint64, userText string, appendUserToHist, includeTools bool) provider.LLMRequest {
+	histLen := len(s.hist)
+	var h []provider.Message
+	if appendUserToHist && userText != "" {
+		total := histLen + 1
+		start := 0
+		if total > s.maxHistory {
+			start = total - s.maxHistory
+		}
+		h = make([]provider.Message, 0, total-start)
+		if start < histLen {
+			h = append(h, s.hist[start:]...)
+		}
+		h = append(h, provider.Message{Role: "user", Content: userText})
+	} else {
+		src := s.hist
+		if len(src) > s.maxHistory {
+			src = src[len(src)-s.maxHistory:]
+		}
+		h = append([]provider.Message(nil), src...)
+	}
+	// Never start a truncated history window with an orphaned tool result.
+	for len(h) > 0 && h[0].Role == "tool" {
+		h = h[1:]
+	}
+	sys := s.d.System
+	if s.lang != "" && s.lang != "multi" {
+		if sys != "" {
+			sys += " "
+		}
+		sys += "Preferred language: " + s.lang + ". Reply in this language unless the user explicitly asks to speak another language."
+	}
+	req := provider.LLMRequest{
+		Tags:     state.Tags{Session: s.d.ID, TurnID: turn, GenID: gen},
+		UserText: userText,
+		System:   sys,
+		History:  h,
+	}
+	if !appendUserToHist && includeTools && len(s.d.Tools) > 0 {
+		req.Tools = append([]provider.ToolDef(nil), s.d.Tools...)
+	}
+	return req
+}
+
 func (s *Session) onRoute(gen uint64) {
 	s.mu.Lock()
 	if s.closed || !s.id.AcceptAgent(gen) {
@@ -1217,7 +1281,7 @@ func (s *Session) onRoute(gen uint64) {
 	}
 	s.routeTs = s.now()
 	ctx := s.genCtx
-	req := s.buildLLMRequestLocked(s.id.Turn(), gen, s.userText, false)
+	req := s.buildLLMRequestLocked(s.id.Turn(), gen, s.userText, false, true)
 	s.mu.Unlock()
 	sink := func(c provider.LLMChunk) { s.onLLM(gen, c) }
 	if err := s.d.LLM.Generate(ctx, req, sink); err != nil {
@@ -1228,6 +1292,10 @@ func (s *Session) onRoute(gen uint64) {
 func (s *Session) onLLM(gen uint64, c provider.LLMChunk) {
 	if s.d.STTS != nil {
 		s.onLLMStream(gen, c)
+		return
+	}
+	if len(c.ToolCalls) > 0 {
+		s.handleToolCalls(gen, c)
 		return
 	}
 	s.mu.Lock()
@@ -1257,6 +1325,10 @@ type llmStreamPlan struct {
 }
 
 func (s *Session) onLLMStream(gen uint64, c provider.LLMChunk) {
+	if len(c.ToolCalls) > 0 {
+		s.handleToolCalls(gen, c)
+		return
+	}
 	s.mu.Lock()
 	plan, ok := s.consumeLLMChunkLocked(gen, c)
 	s.mu.Unlock()

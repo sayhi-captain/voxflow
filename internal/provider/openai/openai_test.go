@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -50,6 +51,7 @@ func sse(w http.ResponseWriter, lines ...string) {
 type decodedReq struct {
 	Model              string         `json:"model"`
 	Messages           []chatMessage  `json:"messages"`
+	Tools              []chatTool     `json:"tools"`
 	Stream             bool           `json:"stream"`
 	ReasoningEffort    string         `json:"reasoning_effort"`
 	Thinking           map[string]any `json:"thinking"`
@@ -90,7 +92,9 @@ func TestStreamsDeltasAndSendsExpectedRequest(t *testing.T) {
 		t.Fatalf("auth=%q path=%q", gotAuth, gotPath)
 	}
 	if !gotBody.Stream || gotBody.Model != "m-1" || len(gotBody.Messages) != 4 ||
-		gotBody.Messages[0] != (chatMessage{"system", "be brief"}) || gotBody.Messages[3] != (chatMessage{"user", "weather?"}) {
+		!reflect.DeepEqual(gotBody.Messages[0], chatMessage{Role: "system", Content: "be brief"}) ||
+		!reflect.DeepEqual(gotBody.Messages[3], chatMessage{Role: "user", Content: "weather?"}) ||
+		len(gotBody.Tools) != 0 {
 		t.Fatalf("body = %+v", gotBody)
 	}
 }
@@ -420,5 +424,181 @@ func TestConfigLogValueRedactsAPIKey(t *testing.T) {
 	}
 	if !strings.Contains(out, "[redacted]") {
 		t.Fatalf("expected [redacted] in log output: %s", out)
+	}
+}
+
+func collectAll(t *testing.T, l *LLM, req provider.LLMRequest) (text string, toolCalls []provider.ToolCall, finals int, err error) {
+	t.Helper()
+	ch := make(chan provider.LLMChunk, 64)
+	if e := l.Generate(context.Background(), req, func(c provider.LLMChunk) { ch <- c }); e != nil {
+		t.Fatal(e)
+	}
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case c := <-ch:
+			text += c.Text
+			if len(c.ToolCalls) > 0 {
+				toolCalls = append(toolCalls, c.ToolCalls...)
+			}
+			if c.Err != nil {
+				return text, toolCalls, finals, c.Err
+			}
+			if c.Final {
+				finals++
+				// Wait briefly to confirm no duplicate Final chunk arrives.
+				select {
+				case extra := <-ch:
+					if extra.Final {
+						finals++
+					}
+					if len(extra.ToolCalls) > 0 {
+						toolCalls = append(toolCalls, extra.ToolCalls...)
+					}
+				case <-time.After(30 * time.Millisecond):
+				}
+				return text, toolCalls, finals, nil
+			}
+		case <-deadline:
+			t.Fatal("timed out")
+		}
+	}
+}
+
+func TestSerializesToolsAndToolHistoryMessages(t *testing.T) {
+	var rawBody map[string]any
+	var gotBody decodedReq
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		_ = json.Unmarshal(buf.Bytes(), &rawBody)
+		_ = json.Unmarshal(buf.Bytes(), &gotBody)
+		sse(w,
+			`data: {"choices":[{"delta":{"content":"It is 22C in Tokyo."}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+			`data: [DONE]`)
+	}))
+	defer srv.Close()
+
+	l, err := New(Config{APIKey: "k", Model: "m", BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := json.RawMessage(`{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}`)
+	text, calls, finals, err := collectAll(t, l, provider.LLMRequest{
+		System: "be concise",
+		Tools: []provider.ToolDef{
+			{
+				Name:        "get_weather",
+				Description: "Get current weather for a city",
+				Parameters:  params,
+			},
+		},
+		History: []provider.Message{
+			{Role: "user", Content: "weather in Tokyo?"},
+			{
+				Role: "assistant",
+				ToolCalls: []provider.ToolCall{
+					{ID: "call_1", Name: "get_weather", Arguments: `{"city":"Tokyo"}`},
+				},
+			},
+			{
+				Role:       "tool",
+				ToolCallID: "call_1",
+				Content:    `{"temp_c":22}`,
+			},
+		},
+	})
+	if err != nil || finals != 1 || text != "It is 22C in Tokyo." || len(calls) != 0 {
+		t.Fatalf("text=%q calls=%+v finals=%d err=%v", text, calls, finals, err)
+	}
+	if len(gotBody.Tools) != 1 || gotBody.Tools[0].Type != "function" ||
+		gotBody.Tools[0].Function.Name != "get_weather" ||
+		gotBody.Tools[0].Function.Description != "Get current weather for a city" {
+		t.Fatalf("tools = %+v", gotBody.Tools)
+	}
+	if len(gotBody.Messages) != 4 {
+		t.Fatalf("messages len = %d, want 4: %+v", len(gotBody.Messages), gotBody.Messages)
+	}
+	asst := gotBody.Messages[2]
+	if asst.Role != "assistant" || len(asst.ToolCalls) != 1 ||
+		asst.ToolCalls[0].ID != "call_1" || asst.ToolCalls[0].Type != "function" ||
+		asst.ToolCalls[0].Function.Name != "get_weather" ||
+		asst.ToolCalls[0].Function.Arguments != `{"city":"Tokyo"}` {
+		t.Fatalf("assistant message = %+v", asst)
+	}
+	toolMsg := gotBody.Messages[3]
+	if toolMsg.Role != "tool" || toolMsg.ToolCallID != "call_1" || toolMsg.Content != `{"temp_c":22}` {
+		t.Fatalf("tool message = %+v", toolMsg)
+	}
+	if _, ok := rawBody["tools"]; !ok {
+		t.Fatal("expected tools key in JSON payload")
+	}
+}
+
+func TestStreamsSingleAndParallelToolCallsAcrossFragments(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sse(w,
+			`data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"get_","arguments":""}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"{\"city\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"get_time","arguments":"{\"tz\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"SF\"}"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"UTC\"}"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`)
+	}))
+	defer srv.Close()
+
+	l, err := New(Config{APIKey: "k", Model: "m", BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, calls, finals, err := collectAll(t, l, provider.LLMRequest{UserText: "weather and time"})
+	if err != nil || finals != 1 || text != "" {
+		t.Fatalf("text=%q finals=%d err=%v", text, finals, err)
+	}
+	want := []provider.ToolCall{
+		{ID: "call_a", Name: "get_weather", Arguments: `{"city":"SF"}`},
+		{ID: "call_b", Name: "get_time", Arguments: `{"tz":"UTC"}`},
+	}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("tool calls = %+v, want %+v", calls, want)
+	}
+}
+
+func TestStreamsTextAndToolCallsAndFallbackFinishReason(t *testing.T) {
+	cases := map[string][]string{
+		"text_then_tool_calls_no_done": {
+			`data: {"choices":[{"delta":{"content":"Let me check."}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"id\":42}"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		},
+		"stop_finish_reason_with_tool_calls": {
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"ping","arguments":"{}"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+			`data: [DONE]`,
+		},
+	}
+	for name, lines := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sse(w, lines...)
+			}))
+			defer srv.Close()
+			l, _ := New(Config{APIKey: "k", Model: "m", BaseURL: srv.URL})
+			text, calls, finals, err := collectAll(t, l, provider.LLMRequest{UserText: "hi"})
+			if err != nil || finals != 1 || len(calls) != 1 {
+				t.Fatalf("text=%q calls=%+v finals=%d err=%v", text, calls, finals, err)
+			}
+			if name == "text_then_tool_calls_no_done" {
+				if text != "Let me check." || calls[0].ID != "call_1" || calls[0].Name != "lookup" || calls[0].Arguments != `{"id":42}` {
+					t.Fatalf("unexpected: text=%q call=%+v", text, calls[0])
+				}
+			} else {
+				if calls[0].ID != "call_2" || calls[0].Name != "ping" || calls[0].Arguments != `{}` {
+					t.Fatalf("unexpected: call=%+v", calls[0])
+				}
+			}
+		})
 	}
 }

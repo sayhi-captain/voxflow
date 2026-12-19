@@ -9,6 +9,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/state"
@@ -32,10 +33,32 @@ type StreamingASR interface {
 	Results() <-chan ASRResult
 }
 
+// ToolDef describes a callable function advertised to the LLM.
+type ToolDef struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+}
+
+// ToolCall is a single function invocation requested by the LLM.
+type ToolCall struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// ToolExecutor runs tool calls requested by the LLM. Implementations must
+// honour ctx cancellation so barge-in aborts in-flight calls promptly.
+type ToolExecutor interface {
+	Execute(ctx context.Context, call ToolCall) (string, error)
+}
+
 // Message is one turn of conversation history.
 type Message struct {
-	Role    string // "user" | "assistant"
-	Content string
+	Role       string // "user" | "assistant" | "tool"
+	Content    string
+	ToolCallID string     // set when Role == "tool"
+	ToolCalls  []ToolCall // set when Role == "assistant" requested tool calls
 }
 
 type LLMRequest struct {
@@ -44,17 +67,20 @@ type LLMRequest struct {
 	// System and History are used by real providers; mocks ignore them.
 	System  string
 	History []Message // includes the current user message as the last entry
+	Tools   []ToolDef // optional callable tools advertised to the LLM
 }
 
 // LLMChunk is a text delta. Final marks the end of the reply (it may carry
 // text too). EndCall requests closing the call after this reply finishes
-// playing. A non-nil Err ends the stream unsuccessfully.
+// playing. ToolCalls carries completed tool invocations when the model
+// requests function execution. A non-nil Err ends the stream unsuccessfully.
 type LLMChunk struct {
 	Text         string
 	Final        bool
 	EndCall      bool
 	Reasoning    bool          // true when hidden reasoning tokens are streaming before content
 	ReasoningDur time.Duration // optional reasoning duration observed before content
+	ToolCalls    []ToolCall
 	Err          error
 }
 
@@ -100,8 +126,8 @@ type StreamingTTS interface {
 // TurnRequest carries inputs for an asynchronous EOU probability prediction
 // (design 6.2 PredictTurn) dispatched at t_trigger.
 type TurnRequest struct {
-	Tags       state.Tags
-	PCM16      []int16 // optional: last <= 8 s of raw 16 kHz mono user audio
+	Tags               state.Tags
+	PCM16              []int16 // optional: last <= 8 s of raw 16 kHz mono user audio
 	AgentText          string  // previous agent utterance (text arm)
 	UserText           string  // current partial/final user transcript (text arm)
 	Language           string

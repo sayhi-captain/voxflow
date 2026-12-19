@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -124,16 +125,51 @@ func New(cfg Config) (*LLM, error) {
 // Dialect returns the resolved upstream protocol dialect.
 func (l *LLM) Dialect() Dialect { return l.thinking.Dialect() }
 
+type chatTool struct {
+	Type     string           `json:"type"`
+	Function chatToolFunction `json:"function"`
+}
+
+type chatToolFunction struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+}
+
+type chatToolCall struct {
+	ID       string           `json:"id"`
+	Type     string           `json:"type"`
+	Function chatFunctionCall `json:"function"`
+}
+
+type chatFunctionCall struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
 type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string         `json:"role"`
+	Content    string         `json:"content"`
+	ToolCallID string         `json:"tool_call_id,omitempty"`
+	ToolCalls  []chatToolCall `json:"tool_calls,omitempty"`
+}
+
+type chatToolCallDelta struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
 }
 
 type chatChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content          string `json:"content"`
-			ReasoningContent string `json:"reasoning_content"`
+			Content          string              `json:"content"`
+			ReasoningContent string              `json:"reasoning_content"`
+			ToolCalls        []chatToolCallDelta `json:"tool_calls"`
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
@@ -151,26 +187,62 @@ func (l *LLM) Generate(ctx context.Context, req provider.LLMRequest, sink func(p
 		msgs = append(msgs, chatMessage{Role: "system", Content: req.System})
 	}
 	for _, m := range req.History {
-		msgs = append(msgs, chatMessage{Role: m.Role, Content: m.Content})
+		cm := chatMessage{
+			Role:       m.Role,
+			Content:    m.Content,
+			ToolCallID: m.ToolCallID,
+		}
+		if len(m.ToolCalls) > 0 {
+			cm.ToolCalls = make([]chatToolCall, len(m.ToolCalls))
+			for i, tc := range m.ToolCalls {
+				cm.ToolCalls[i] = chatToolCall{
+					ID:   tc.ID,
+					Type: "function",
+					Function: chatFunctionCall{
+						Name:      tc.Name,
+						Arguments: tc.Arguments,
+					},
+				}
+			}
+		}
+		msgs = append(msgs, cm)
 	}
 	if len(req.History) == 0 && req.UserText != "" {
 		msgs = append(msgs, chatMessage{Role: "user", Content: req.UserText})
+	}
+
+	var tools []chatTool
+	if len(req.Tools) > 0 {
+		tools = make([]chatTool, len(req.Tools))
+		for i, td := range req.Tools {
+			tools[i] = chatTool{
+				Type: "function",
+				Function: chatToolFunction{
+					Name:        td.Name,
+					Description: td.Description,
+					Parameters:  td.Parameters,
+				},
+			}
+		}
 	}
 
 	endpoint := strings.TrimRight(l.cfg.BaseURL, "/") + "/chat/completions"
 	cacheKey := l.cfg.BaseURL + "|" + l.cfg.Model
 
 	go func() {
-		l.stream(ctx, req.Tags, endpoint, cacheKey, msgs, sink)
+		l.stream(ctx, req.Tags, endpoint, cacheKey, msgs, tools, sink)
 	}()
 	return nil
 }
 
-func (l *LLM) buildRequest(ctx context.Context, endpoint, cacheKey string, msgs []chatMessage) (*http.Request, string, error) {
+func (l *LLM) buildRequest(ctx context.Context, endpoint, cacheKey string, msgs []chatMessage, tools []chatTool) (*http.Request, string, error) {
 	payload := map[string]any{
 		"model":    l.cfg.Model,
 		"messages": msgs,
 		"stream":   true,
+	}
+	if len(tools) > 0 {
+		payload["tools"] = tools
 	}
 	thinkingParam := "enabled"
 	if !l.cfg.EnableThinking {
@@ -310,7 +382,7 @@ func (st *streamTiming) report(ctx context.Context, onTiming func(Timing)) {
 	onTiming(out)
 }
 
-func (l *LLM) stream(ctx context.Context, tags state.Tags, endpoint, cacheKey string, msgs []chatMessage, sink func(provider.LLMChunk)) {
+func (l *LLM) stream(ctx context.Context, tags state.Tags, endpoint, cacheKey string, msgs []chatMessage, tools []chatTool, sink func(provider.LLMChunk)) {
 	emit := func(c provider.LLMChunk) {
 		if ctx.Err() == nil {
 			sink(c)
@@ -320,7 +392,7 @@ func (l *LLM) stream(ctx context.Context, tags state.Tags, endpoint, cacheKey st
 	st := newStreamTiming(tags, l.thinking.Dialect(), l.cfg.Model)
 	defer st.report(ctx, l.cfg.OnTiming)
 
-	resp, err := l.doWithRetry(ctx, endpoint, cacheKey, msgs, st)
+	resp, err := l.doWithRetry(ctx, endpoint, cacheKey, msgs, tools, st)
 	if err != nil {
 		emit(provider.LLMChunk{Err: err})
 		return
@@ -343,10 +415,10 @@ func (l *LLM) stream(ctx context.Context, tags state.Tags, endpoint, cacheKey st
 	readSSEStream(ctx, body, st, emit)
 }
 
-func (l *LLM) doWithRetry(ctx context.Context, endpoint, cacheKey string, msgs []chatMessage, st *streamTiming) (*http.Response, error) {
+func (l *LLM) doWithRetry(ctx context.Context, endpoint, cacheKey string, msgs []chatMessage, tools []chatTool, st *streamTiming) (*http.Response, error) {
 	const maxAttempts = 3
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		hr, thinkingParam, err := l.buildRequest(ctx, endpoint, cacheKey, msgs)
+		hr, thinkingParam, err := l.buildRequest(ctx, endpoint, cacheKey, msgs, tools)
 		st.setThinkingParam(thinkingParam)
 		if err != nil {
 			st.setErr(err)
@@ -396,10 +468,70 @@ func openResponseBody(resp *http.Response) (io.Reader, func(), error) {
 	return resp.Body, func() {}, nil
 }
 
+type toolCallAccum struct {
+	id   string
+	name string
+	args strings.Builder
+}
+
+type toolCallAccumulator struct {
+	byIndex map[int]*toolCallAccum
+}
+
+func (a *toolCallAccumulator) add(deltas []chatToolCallDelta) {
+	if a.byIndex == nil {
+		a.byIndex = make(map[int]*toolCallAccum, len(deltas))
+	}
+	for _, d := range deltas {
+		acc, ok := a.byIndex[d.Index]
+		if !ok {
+			acc = &toolCallAccum{}
+			a.byIndex[d.Index] = acc
+		}
+		if d.ID != "" {
+			acc.id = d.ID
+		}
+		if d.Function.Name != "" {
+			acc.name += d.Function.Name
+		}
+		if d.Function.Arguments != "" {
+			acc.args.WriteString(d.Function.Arguments)
+		}
+	}
+}
+
+func (a *toolCallAccumulator) hasAny() bool {
+	return len(a.byIndex) > 0
+}
+
+func (a *toolCallAccumulator) flush() []provider.ToolCall {
+	if len(a.byIndex) == 0 {
+		return nil
+	}
+	indices := make([]int, 0, len(a.byIndex))
+	for idx := range a.byIndex {
+		indices = append(indices, idx)
+	}
+	slices.Sort(indices)
+	out := make([]provider.ToolCall, 0, len(indices))
+	for _, idx := range indices {
+		acc := a.byIndex[idx]
+		out = append(out, provider.ToolCall{
+			ID:        acc.id,
+			Name:      acc.name,
+			Arguments: acc.args.String(),
+		})
+	}
+	clear(a.byIndex)
+	return out
+}
+
 func readSSEStream(ctx context.Context, body io.Reader, st *streamTiming, emit func(provider.LLMChunk)) {
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
 	finished := false
+	emittedFinal := false
+	var acc toolCallAccumulator
 	for sc.Scan() {
 		line := sc.Text()
 		if !strings.HasPrefix(line, "data:") {
@@ -407,7 +539,9 @@ func readSSEStream(ctx context.Context, body io.Reader, st *streamTiming, emit f
 		}
 		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if payload == "[DONE]" {
-			emit(provider.LLMChunk{Final: true, ReasoningDur: st.markCompleted()})
+			if !emittedFinal {
+				emit(provider.LLMChunk{Final: true, ToolCalls: acc.flush(), ReasoningDur: st.markCompleted()})
+			}
 			return
 		}
 		var ck chatChunk
@@ -420,16 +554,23 @@ func readSSEStream(ctx context.Context, body io.Reader, st *streamTiming, emit f
 			emit(provider.LLMChunk{Err: streamErr})
 			return
 		}
-		if emitChoices(&ck, st, emit) {
+		fin, tcDone := emitChoices(&ck, st, &acc, emit)
+		if fin {
 			finished = true
+		}
+		if tcDone && acc.hasAny() && !emittedFinal {
+			emittedFinal = true
+			emit(provider.LLMChunk{Final: true, ToolCalls: acc.flush(), ReasoningDur: st.markCompleted()})
 		}
 	}
 
-	finishSSEStream(ctx, finished, sc.Err(), st, emit)
+	if emittedFinal {
+		return
+	}
+	finishSSEStream(ctx, finished, sc.Err(), st, &acc, emit)
 }
 
-func emitChoices(ck *chatChunk, st *streamTiming, emit func(provider.LLMChunk)) bool {
-	finished := false
+func emitChoices(ck *chatChunk, st *streamTiming, acc *toolCallAccumulator, emit func(provider.LLMChunk)) (finished, toolCallsDone bool) {
 	for _, ch := range ck.Choices {
 		if ch.Delta.ReasoningContent != "" && st.recordReasoning() {
 			emit(provider.LLMChunk{Reasoning: true})
@@ -437,19 +578,26 @@ func emitChoices(ck *chatChunk, st *streamTiming, emit func(provider.LLMChunk)) 
 		if ch.Delta.Content != "" {
 			emit(provider.LLMChunk{Text: ch.Delta.Content, ReasoningDur: st.recordContent()})
 		}
+		if len(ch.Delta.ToolCalls) > 0 {
+			st.recordContent()
+			acc.add(ch.Delta.ToolCalls)
+		}
 		if ch.FinishReason != nil {
 			finished = true
+			if *ch.FinishReason == "tool_calls" {
+				toolCallsDone = true
+			}
 		}
 	}
-	return finished
+	return finished, toolCallsDone
 }
 
-func finishSSEStream(ctx context.Context, finished bool, scanErr error, st *streamTiming, emit func(provider.LLMChunk)) {
+func finishSSEStream(ctx context.Context, finished bool, scanErr error, st *streamTiming, acc *toolCallAccumulator, emit func(provider.LLMChunk)) {
 	switch {
 	case ctx.Err() != nil:
 		st.setErr(ctx.Err())
 	case finished:
-		emit(provider.LLMChunk{Final: true, ReasoningDur: st.markCompleted()})
+		emit(provider.LLMChunk{Final: true, ToolCalls: acc.flush(), ReasoningDur: st.markCompleted()})
 	default:
 		if scanErr == nil {
 			scanErr = io.ErrUnexpectedEOF

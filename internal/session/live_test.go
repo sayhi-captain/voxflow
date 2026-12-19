@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -153,7 +154,7 @@ func TestLiveTurnEndToEnd(t *testing.T) {
 	}
 	req := lr.llm.last()
 	if req.System != "be brief" || len(req.History) != 1 ||
-		req.History[0] != (provider.Message{Role: "user", Content: "hello there"}) || req.UserText != "hello there" {
+		!reflect.DeepEqual(req.History[0], provider.Message{Role: "user", Content: "hello there"}) || req.UserText != "hello there" {
 		t.Fatalf("LLM request = %+v", req)
 	}
 	if len(lr.texts) != 1 || lr.texts[0] != [2]string{"user", "hello there"} {
@@ -241,7 +242,7 @@ func TestSecondTurnCarriesHistory(t *testing.T) {
 		{Role: "assistant", Content: "First answer here."},
 		{Role: "user", Content: "and another one"},
 	}
-	if len(h) != 3 || h[0] != want[0] || h[1] != want[1] || h[2] != want[2] {
+	if !reflect.DeepEqual(h, want) {
 		t.Fatalf("history = %+v", h)
 	}
 }

@@ -7,7 +7,6 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/experiment"
 	"github.com/sayhi-captain/voxflow/internal/provider"
-	"github.com/sayhi-captain/voxflow/internal/state"
 )
 
 // prefetchState tracks one in-flight or completed speculative LLM stream.
@@ -49,45 +48,6 @@ func (s *Session) pPrefetch() float64 {
 		return s.d.Cfg.Endpoint.PPrefetch
 	}
 	return experiment.Default().Endpoint.PPrefetch
-}
-
-// buildLLMRequestLocked constructs an LLMRequest from current session state
-// without mutating s.hist. When appendUserToHist is true (speculative prefetch),
-// userText is appended to a private copy of the history slice.
-func (s *Session) buildLLMRequestLocked(turn, gen uint64, userText string, appendUserToHist bool) provider.LLMRequest {
-	histLen := len(s.hist)
-	var h []provider.Message
-	if appendUserToHist && userText != "" {
-		total := histLen + 1
-		start := 0
-		if total > s.maxHistory {
-			start = total - s.maxHistory
-		}
-		h = make([]provider.Message, 0, total-start)
-		if start < histLen {
-			h = append(h, s.hist[start:]...)
-		}
-		h = append(h, provider.Message{Role: "user", Content: userText})
-	} else {
-		src := s.hist
-		if len(src) > s.maxHistory {
-			src = src[len(src)-s.maxHistory:]
-		}
-		h = append([]provider.Message(nil), src...)
-	}
-	sys := s.d.System
-	if s.lang != "" && s.lang != "multi" {
-		if sys != "" {
-			sys += " "
-		}
-		sys += "Preferred language: " + s.lang + ". Reply in this language unless the user explicitly asks to speak another language."
-	}
-	return provider.LLMRequest{
-		Tags:     state.Tags{Session: s.d.ID, TurnID: turn, GenID: gen},
-		UserText: userText,
-		System:   sys,
-		History:  h,
-	}
 }
 
 func (s *Session) cancelPrefetchLocked() {
@@ -136,7 +96,7 @@ func (s *Session) maybePreparePrefetchLocked(eouProb float64) (prefetchDispatch,
 		cancel:    cancel,
 	}
 	s.prefetch = pf
-	req := s.buildLLMRequestLocked(turn, 0, userText, true)
+	req := s.buildLLMRequestLocked(turn, 0, userText, true, false)
 	return prefetchDispatch{
 		llm: s.d.LLM,
 		pf:  pf,
