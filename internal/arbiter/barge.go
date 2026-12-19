@@ -179,10 +179,10 @@ type BargeArbiter struct {
 	noiseFrames  int
 
 	// Active overlap tracking
-	onsetActive       bool
-	onsetStartTs      int64
-	speechEnded       bool
-	speechEndTs       int64
+	onsetActive        bool
+	onsetStartTs       int64
+	speechEnded        bool
+	speechEndTs        int64
 	pendingStartTs     int64
 	pendingText        string
 	classifyDispatched bool
@@ -205,9 +205,9 @@ func NewBargeArbiter(cfg BargeConfig) (*BargeArbiter, error) {
 		noTextTimeoutSamples: clock.MsToSamples(int64(norm.NoTextTimeoutMs)),
 		boundaryStartSamp:    clock.MsToSamples(int64(norm.BoundaryStartMs)),
 		aecWarmupSamples:     clock.MsToSamples(int64(norm.AECWarmupMs)),
-		interruptible:      true,
-		lastMicDB:          -120,
-		lastRefDB:          -120,
+		interruptible:        true,
+		lastMicDB:            -120,
+		lastRefDB:            -120,
 	}, nil
 }
 
@@ -694,17 +694,56 @@ func normalizeBargeText(s string) (spaced, compact string) {
 	var b strings.Builder
 	var c strings.Builder
 	lastSpace := true
+	lastCJK := false
 	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
 		if unicode.IsLetter(r) || unicode.IsNumber(r) || r == '-' || r == '\'' {
+			cjk := isCJK(r)
+			// Separate adjacent CJK and Latin/ASCII tokens in spaced output so
+			// code-switched utterances without whitespace (e.g. "嗯ok", "wait一下")
+			// tokenize cleanly while compact keeps them contiguous for CJK matching.
+			if !lastSpace && cjk != lastCJK {
+				b.WriteByte(' ')
+			}
 			b.WriteRune(r)
 			c.WriteRune(r)
 			lastSpace = false
+			lastCJK = cjk
 		} else if !lastSpace {
 			b.WriteByte(' ')
 			lastSpace = true
 		}
 	}
 	return strings.TrimSpace(b.String()), c.String()
+}
+
+// isBackchannelSequence reports whether words is a short (1-3 unit) sequence of
+// ZH and/or EN backchannel tokens (including 2-word EN phrases like "got it").
+func isBackchannelSequence(words []string) bool {
+	if len(words) == 0 || len(words) > 4 {
+		return false
+	}
+	units := 0
+	for i := 0; i < len(words); {
+		if i+1 < len(words) {
+			if _, ok := backchannelEN[words[i]+" "+words[i+1]]; ok {
+				units++
+				i += 2
+				continue
+			}
+		}
+		if _, ok := backchannelEN[words[i]]; ok {
+			units++
+			i++
+			continue
+		}
+		if _, ok := backchannelZH[words[i]]; ok {
+			units++
+			i++
+			continue
+		}
+		return false
+	}
+	return units >= 1 && units <= 3
 }
 
 // IsEscapeKeyword reports whether text contains a high-priority bilingual
@@ -774,21 +813,12 @@ func ClassifyLocal(text string, speechMs uint32) provider.BackchannelResult {
 			}
 		}
 		words := strings.Fields(spaced)
-		if len(words) >= 1 && len(words) <= 3 && speechMs <= 900 {
-			allBC := true
-			for _, w := range words {
-				if _, ok := backchannelEN[w]; !ok {
-					allBC = false
-					break
-				}
-			}
-			if allBC {
-				return provider.BackchannelResult{
-					IsBackchannel: true,
-					Confidence:    0.88,
-					IntentLabel:   "backchannel",
-					ModelVersion:  "local-bc-v1",
-				}
+		if speechMs <= 900 && isBackchannelSequence(words) {
+			return provider.BackchannelResult{
+				IsBackchannel: true,
+				Confidence:    0.88,
+				IntentLabel:   "backchannel",
+				ModelVersion:  "local-bc-v1",
 			}
 		}
 	}

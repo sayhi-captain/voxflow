@@ -346,3 +346,60 @@ func TestEchoGateAdaptsNoiseFloorOnline(t *testing.T) {
 		t.Fatalf("expected relaxed quiet-mic floor to allow -35 dBFS speech, got %+v", d2)
 	}
 }
+
+func TestBargeClassifyLocalCodeSwitching(t *testing.T) {
+	backchannels := []string{
+		"嗯 ok",
+		"嗯ok",
+		"对 right",
+		"好的 got it",
+		"好的，got it!",
+		"明白 yeah",
+		"ok 没问题",
+		"yeah 知道了",
+		"收到 alright",
+	}
+	for _, txt := range backchannels {
+		res := ClassifyLocal(txt, 320)
+		if !res.IsBackchannel || res.Confidence < 0.85 {
+			t.Fatalf("expected code-switching backchannel %q, got %+v", txt, res)
+		}
+	}
+
+	// Sustained (>900 ms) mixed backchannel must not be filtered as high-confidence backchannel.
+	if res := ClassifyLocal("嗯 ok", 1100); res.IsBackchannel {
+		t.Fatalf("expected long-duration mixed phrase not to be backchannel, got %+v", res)
+	}
+
+	// Embedded escape keywords in mixed ZH/EN utterances must immediately interrupt.
+	escapes := []string{
+		"等一下 check一下 order status",
+		"不对 cancel that",
+		"hold on 我换个地址",
+		"wait一下 我看下订单",
+		"嗯 wait a second",
+		"好的，但是等一下",
+	}
+	for _, txt := range escapes {
+		if !IsEscapeKeyword(txt) {
+			t.Fatalf("expected IsEscapeKeyword(%q) = true", txt)
+		}
+		res := ClassifyLocal(txt, 300)
+		if res.IsBackchannel || res.IntentLabel != "escape_keyword" {
+			t.Fatalf("expected escape_keyword interruption for %q, got %+v", txt, res)
+		}
+	}
+
+	// Substantive mixed ZH/EN interruptions must not be misclassified as backchannels.
+	interruptions := []string{
+		"ok 帮我查一下 order status",
+		"好的 I want to reschedule",
+		"我要改一下 shipping address",
+	}
+	for _, txt := range interruptions {
+		res := ClassifyLocal(txt, 450)
+		if res.IsBackchannel {
+			t.Fatalf("expected interruption for %q, got %+v", txt, res)
+		}
+	}
+}
