@@ -30,17 +30,17 @@ func DefaultG2Thresholds() G2Thresholds {
 
 // G2Report compares a two-stage barge-in arm against a VAD-only baseline.
 type G2Report struct {
-	VADOnly                 scorers.Summary `json:"vad_only"`
-	TwoStage                scorers.Summary `json:"two_stage"`
-	FBRRelativeReduction    *float64        `json:"fbr_relative_reduction,omitempty"`
-	InterruptionRecallOK    bool            `json:"interruption_recall_ok"`
-	FBROK                   bool            `json:"fbr_ok"`
-	FBRRelativeReductionOK  bool            `json:"fbr_relative_reduction_ok"`
-	TimeToStopP50OK         bool            `json:"time_to_stop_p50_ok"`
-	TimeToStopP95OK         bool            `json:"time_to_stop_p95_ok"`
-	FalseInterruptResumeOK  bool            `json:"false_interrupt_resume_ok"`
-	Pass                    bool            `json:"pass"`
-	Failures                []string        `json:"failures,omitempty"`
+	VADOnly                scorers.Summary `json:"vad_only"`
+	TwoStage               scorers.Summary `json:"two_stage"`
+	FBRRelativeReduction   *float64        `json:"fbr_relative_reduction,omitempty"`
+	InterruptionRecallOK   bool            `json:"interruption_recall_ok"`
+	FBROK                  bool            `json:"fbr_ok"`
+	FBRRelativeReductionOK bool            `json:"fbr_relative_reduction_ok"`
+	TimeToStopP50OK        bool            `json:"time_to_stop_p50_ok"`
+	TimeToStopP95OK        bool            `json:"time_to_stop_p95_ok"`
+	FalseInterruptResumeOK bool            `json:"false_interrupt_resume_ok"`
+	Pass                   bool            `json:"pass"`
+	Failures               []string        `json:"failures,omitempty"`
 }
 
 // CompareG2 evaluates twoStage against vadOnly using th (or DefaultG2Thresholds when zero).

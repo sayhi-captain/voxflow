@@ -24,13 +24,13 @@ type AdaptiveAdjustment struct {
 // dynamically adjust endpoint WMaxMs and barge-in sensitivity without global
 // parameter retuning. It is strictly scoped to one Session.
 type SessionAdapter struct {
-	baseWMaxMs    int
-	minWMaxMs     int
-	maxWMaxMs     int
-	curWMaxMs     int
-	cleanStreak   int
-	pauseEMA      float64
-	hasPauseEMA   bool
+	baseWMaxMs  int
+	minWMaxMs   int
+	maxWMaxMs   int
+	curWMaxMs   int
+	cleanStreak int
+	pauseEMA    float64
+	hasPauseEMA bool
 
 	baseDLongMs      int
 	baseBCThreshold  float64

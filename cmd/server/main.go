@@ -32,6 +32,7 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/provider/openai"
 	"github.com/sayhi-captain/voxflow/internal/rtc"
 	"github.com/sayhi-captain/voxflow/internal/session"
+	"github.com/sayhi-captain/voxflow/internal/telemetry"
 	"github.com/sayhi-captain/voxflow/web"
 )
 
@@ -250,10 +251,12 @@ func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, rtcSrv 
 	if err != nil {
 		return err
 	}
+	prom := telemetry.NewPromRegistry()
 	mux := http.NewServeMux()
 	mux.Handle("/", http.FileServer(http.FS(static)))
 	mux.HandleFunc("/ws", srv.ServeWS)
 	mux.HandleFunc("/rtc/offer", rtcSrv.ServeOffer)
+	mux.Handle("/metrics", prom.Handler())
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
 
 	host, _, _ := net.SplitHostPort(cfg.Server.Addr)

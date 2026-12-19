@@ -7,6 +7,7 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/experiment"
 	"github.com/sayhi-captain/voxflow/internal/provider"
+	"github.com/sayhi-captain/voxflow/internal/state"
 )
 
 // prefetchState tracks one in-flight or completed speculative LLM stream.

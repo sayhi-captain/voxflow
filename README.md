@@ -17,8 +17,8 @@ Capability Verification Service* (`in-call-verification-service-design-v2.md`).
 | **0+** | Live conversation path: WebSocket + browser client (FIR anti-aliasing resampler, AudioWorklet player) + Deepgram / OpenAI-compatible (provider thinking dialect + 400 backoff) / Cartesia + dynamic lexical endpointing + structured `log/slog` telemetry + layered config | **completed** (verified end-to-end) |
 | **1** | Pause handling vertical slice: in-process Silero VAD v5 (CGO + ONNX Runtime), Python `inference-worker` with Smart Turn v3.2 int8 ONNX over UDS, `dynamic_prob` endpointing (`W(p)`, `w_max_digit_ms`, pluggable `TurnClassifier` terminal fast path), `eval/calibrate`, full EN+ZH `livekit/eot-bench-data` G1 calibration | **completed (G1 PASS: PIR -67.9%, Gap P50 -64.0 ms)** |
 | **2** | Full-duplex barge-in arbitration (two-stage `duck`/`resume`/`flush`, `EchoGate`, escape keywords, `/v1/classify_backchannel`), spoken-progress context truncation, Pion WebRTC (Opus 20 ms + browser AEC3 + smooth volume ramping), duplex replay & G2 calibration (`voxflow-replay -barge-strategy`, `voxflow-calibrate -gate g2`) | **completed (G2 PASS: Recall 100%, FBR 0.0%, Stop P50 136 ms / P95 200 ms)** |
-| **3** | Intent fast path (`Embed`) and safe speculation | next |
-| **4** | Multilingual text EOU fusion (`text_prob`, LiveKit Turn Detector `v0.4.1-intl` + Smart Turn parallel hybrid), per-session online adaptation (`SessionAdapter`), scale & inference tuning | **partially completed** (hybrid text EOU & per-session adaptation live; scale tuning pending) |
+| **3** | Low-latency P0: side-effect-free speculative LLM prefetch (`EnablePrefetch` / `PPrefetch`), pre-cached PCM filler clips (`FillerManager` / `FillerDelayMs`), Cartesia `max_buffer_delay_ms` tuning, and ZH/EN code-switching duplex barge-in (`g2_codeswitch_test.go`) | **P0 completed (G2-CS PASS); P2 roadmap in [`docs/roadmap-v3.md`](./docs/roadmap-v3.md)** |
+| **4** | Multilingual text EOU fusion (`text_prob`, LiveKit Turn Detector `v0.4.1-intl` + Smart Turn parallel hybrid), per-session online adaptation (`SessionAdapter`), P1 interruptible tool calling (function calling), multi-process `inference-worker` (`INFER_WORKERS`) + Prometheus `/metrics`, 8 kHz G.711 resampling & Twilio Media Streams adapter | **P1 completed** (P2 next steps in [`docs/roadmap-v3.md`](./docs/roadmap-v3.md)) |
 
 ## Overall Architecture
 
@@ -104,18 +104,19 @@ G2 Gate requirement: `Interruption Recall >= 90%`, `FBR <= 10%` (`>= 60%` relati
 ## What is Implemented Today
 
 - `internal/clock`: `Clock` with real and **virtual** implementations (deterministic deadline-ordered virtual timers).
-- `internal/audio`: 512-sample/20 ms **re-framer**, 16 s **raw ring**, pooled buffers, WAV IO. Zero-alloc guarded.
+- `internal/audio`: 512-sample/20 ms **re-framer**, 16 s **raw ring**, 8 kHz ↔ 16 kHz **G.711 μ-law/A-law & polyphase FIR resampler** (`internal/audio/resample.go`), pooled buffers, WAV IO. Zero-alloc guarded.
 - `internal/vad`: tick-batched `Engine`, hysteresis tracker with **acoustic-truth** timestamps and onset tolerance, `energy` RMS+ZCR hiss filter, and in-process **Silero VAD v5** ONNX runner (`internal/vad/silero_onnx.go`, build tag `silero_onnx`).
 - `internal/state`: full design 4.6 **transition table** and **`turn_id` / `gen_id`** ID spaces with ingress validators.
 - `internal/arbiter`: `Endpoint` (`TextAware`, `ProbAware`, `AdaptiveEndpoint`), pluggable `TurnClassifier` strategy factories (`fixed`, `dynamic_lexical`, `dynamic_prob`), two-stage full-duplex `BargeArbiter` (`EchoGate`, escape keywords, `DVerify`/`DLong`, false-interrupt resume), and per-session online `SessionAdapter` (`internal/arbiter/adaptive.go`).
-- `internal/inference` & `inference-worker/`: UDS/TCP client with startup warmup-calibrated deadline budget (auto-detected from `/healthz` `warmup_ms`, fallback `500 ms`, optional override via `VOXFLOW_INFER_TIMEOUT_MS`) and Python sidecar supporting auto CPU thread allocation, `heuristic`, `smart_turn_onnx`, `HybridEOUPredictor` (`Smart Turn v3.2` + `LiveKit Turn Detector v0.4.1-intl` parallel fusion with cached-audio text-only re-evaluation), and `/v1/classify_backchannel`.
+- `internal/inference` & `inference-worker/`: UDS/TCP client with startup warmup-calibrated deadline budget (auto-detected from `/healthz` `warmup_ms`, fallback `500 ms`, optional override via `VOXFLOW_INFER_TIMEOUT_MS`) and Python sidecar supporting **multi-process worker scaling (`INFER_WORKERS`)**, auto CPU thread allocation, `heuristic`, `smart_turn_onnx`, `HybridEOUPredictor` (`Smart Turn v3.2` + `LiveKit Turn Detector v0.4.1-intl` parallel fusion with cached-audio text-only re-evaluation), and `/v1/classify_backchannel`.
 - `internal/chunker`: configurable streaming sentence/clause chunker for low-latency TTS first-chunk emission.
 - `internal/config`: layered configuration (`Default()` -> optional JSON file -> env var overrides -> fail-fast `Validate()`), with `Secret` redaction via `slog.LogValuer`.
-- `internal/session`: per-call orchestration producing the canonical 5-stage timeline (`s1_endpoint_ms`, `s3_route_ms`, `s4_llm_ttft_ms`, `s4_first_sentence_ms`, `s5_tts_ttfb_ms`, `llm_reasoning_ms`), async `PredictTurn` & `ClassifyBackchannel` dispatch, barge-in cancellation + `PlayoutAck` context truncation, `[[END_CALL]]` farewell hangup, and hallucinated `[interrupted]` marker stripping.
+- `internal/session`: per-call orchestration producing the canonical 5-stage timeline (`s1_endpoint_ms`, `s3_route_ms`, `s4_llm_ttft_ms`, `s4_first_sentence_ms`, `s5_tts_ttfb_ms`, `llm_reasoning_ms`), async `PredictTurn` & `ClassifyBackchannel` dispatch, **side-effect-free speculative prefetch (`prefetch.go`)**, **pre-cached PCM filler clips (`filler.go`)**, **interruptible tool calling (`tools.go`)**, barge-in cancellation + `PlayoutAck` context truncation, `[[END_CALL]]` farewell hangup, and hallucinated `[interrupted]` marker stripping.
+- `internal/telephony`: **Twilio Media Streams** WebSocket adapter (8 kHz μ-law codec, automatic 8 kHz ↔ 16 kHz resampling bridge, and barge-in `clear` directives).
 - `internal/rtc`, `internal/live` & `web/`: **Pion WebRTC (Opus 20 ms + browser AEC3 + smooth volume ramping)** and WebSocket dual transport, plus embedded browser client (`web/mic-worklet.js`, `web/player-worklet.js`, live language switching, `client_meta`).
 - `internal/pacer`: shared 5 ms **hashed timer-wheel** pacer with lateness accounting. Zero-alloc guarded.
 - `internal/provider/{deepgram,openai,cartesia}`: real vendor adapters plus clock-driven mocks.
-- `internal/telemetry`, `internal/experiment`: event schema (design 6.3), JSONL timelines, **run manifest**, Appendix B defaults with config hash.
+- `internal/telemetry`, `internal/experiment`: event schema (design 6.3), JSONL timelines, **run manifest**, zero-dependency **Prometheus `/metrics`** exposition (`internal/telemetry/prom.go`, wired on `cmd/server`), Appendix B defaults with config hash.
 - `eval/`: annotation schema + guide, dataset manifests with content hash, scorers (PIR, Response Gap, excess wait, FBR, interruption recall), `eval/calibrate` G1 gate comparator & grid search, `eval/configs` presets, seeded synthetic pause set.
 - `cmd/{server,replay,calibrate,synthpause,llmprobe}`, `bench/`, `scripts/`: live server, replay runner, G1 calibrator, synthetic generator, LLM latency probe, Tier-A smoke test, model & dataset fetch scripts, Docker lifecycle helper.
 
@@ -177,10 +178,10 @@ Configuration follows Go 12-Factor layering (highest precedence wins):
 Key environment overrides:
 
 - **Interaction Profile**: `VOXFLOW_PROFILE` (`balanced` default | `snappy` | `patient`) — configures endpointing and barge-in baselines in one knob; `SessionAdapter` and `EchoGate` online noise-floor estimation further adapt per call automatically.
-- **Providers**: `DEEPGRAM_API_KEY`, `DEEPGRAM_MODEL` (`nova-3`), `DEEPGRAM_LANGUAGE` (`en-US`), `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL`, `OPENAI_PROVIDER`, `OPENAI_ENABLE_THINKING`, `CARTESIA_API_KEY`, `CARTESIA_VOICE_ID`, `CARTESIA_MODEL` (`sonic-3`)
+- **Providers**: `DEEPGRAM_API_KEY`, `DEEPGRAM_MODEL` (`nova-3`), `DEEPGRAM_LANGUAGE` (`en-US`), `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL`, `OPENAI_PROVIDER`, `OPENAI_ENABLE_THINKING`, `CARTESIA_API_KEY`, `CARTESIA_VOICE_ID`, `CARTESIA_MODEL` (`sonic-3`), `CARTESIA_MAX_BUFFER_DELAY_MS` (`0` default; lower values such as `200` reduce TTS first-audio latency)
 - **VAD**: `VOXFLOW_ENABLE_SILERO_ONNX` (`0` | `1`), `VOXFLOW_VAD_STRATEGY` (`energy` | `silero`), `VOXFLOW_SILERO_MODEL_PATH`, `VOXFLOW_VAD_MIN_SILENCE_MS` (`224` default; `128` recommended for Silero)
-- **Endpointing & Barge-in Strategies**: `VOXFLOW_ENDPOINT_STRATEGY` (`dynamic_prob` | `dynamic_lexical` | `fixed`), `VOXFLOW_BARGE_IN_STRATEGY` (`two_stage` | `vad_only` | `disabled`), `VOXFLOW_WEBRTC_PORT`, `VOXFLOW_WEBRTC_NAT_1TO1_IP` *(low-level overrides such as `VOXFLOW_P_HI`/`VOXFLOW_P_LO`/`VOXFLOW_W_MIN_MS`/`VOXFLOW_W_MAX_MS`/`VOXFLOW_BARGE_*` remain supported for advanced tuning)*
-- **Inference Worker**: `VOXFLOW_INSTALL_ONNX` (`0` | `1`), `INFER_BACKEND` (`heuristic` | `smart_turn_onnx` | `auto`), `SMART_TURN_MODEL_PATH`, `TEXT_EOU_MODEL_DIR` (e.g., `/models/turn-detector-v0.4.1-intl`), `VOXFLOW_INFER_SOCKET` *(optional overrides: `SMART_TURN_THREADS`, `TEXT_EOU_THREADS`, `VOXFLOW_INFER_TIMEOUT_MS` — auto-calibrated from container CPU quota and warmup latency when unset)*
+- **Endpointing, Barge-in & Low-Latency**: `VOXFLOW_ENDPOINT_STRATEGY` (`dynamic_prob` | `dynamic_lexical` | `fixed`), `VOXFLOW_BARGE_IN_STRATEGY` (`two_stage` | `vad_only` | `disabled`), `VOXFLOW_ENABLE_PREFETCH` (`0` default | `1` to enable side-effect-free speculative LLM prefetch), `VOXFLOW_P_PREFETCH` (`0.75` default), `VOXFLOW_FILLER_DELAY_MS` (`0` disabled; e.g. `450` to splice pre-cached PCM filler clips before first TTS audio), `VOXFLOW_WEBRTC_PORT`, `VOXFLOW_WEBRTC_NAT_1TO1_IP` *(low-level overrides such as `VOXFLOW_P_HI`/`VOXFLOW_P_LO`/`VOXFLOW_W_MIN_MS`/`VOXFLOW_W_MAX_MS`/`VOXFLOW_BARGE_*` remain supported for advanced tuning)*
+- **Inference Worker**: `VOXFLOW_INSTALL_ONNX` (`0` | `1`), `INFER_BACKEND` (`heuristic` | `smart_turn_onnx` | `auto`), `INFER_WORKERS` (`1` default; set `>1` for multi-process UDS worker pooling), `SMART_TURN_MODEL_PATH`, `TEXT_EOU_MODEL_DIR` (e.g., `/models/turn-detector-v0.4.1-intl`), `VOXFLOW_INFER_SOCKET` *(optional overrides: `SMART_TURN_THREADS`, `TEXT_EOU_THREADS`, `VOXFLOW_INFER_TIMEOUT_MS` — auto-calibrated from container CPU quota and warmup latency when unset)*
 - **Server & Logging**: `TZ`, `VOXFLOW_ADDR`, `VOXFLOW_PORT`, `VOXFLOW_MAX_CALLS`, `VOXFLOW_MAX_CALL_MINUTES`, `VOXFLOW_TOKEN`, `VOXFLOW_LOG_LEVEL`, `VOXFLOW_LOG_FORMAT`
 
 ### Observability (`log/slog`)
@@ -200,21 +201,22 @@ attributes, static `snake_case` event names, and strongly typed `slog.Attr`
 2. **State table**: `Listening + NoSpeechTimeout -> Thinking` added; `Thinking + LateContinuation -> Listening` chosen where the table says "EvaluatingEOU / Listening".
 3. **Providers are callback-style** (`sink func(...)`) rather than channels, keeping virtual-clock runs single-threaded and deterministic.
 4. **Config is JSON + env vars** (`internal/config`, `config.example.json`, `.env.example`, no YAML dependency).
-5. **Server-side ingress resampling is not implemented** (`LoadWAV16k` rejects non-16 kHz WAVs); browser capture resamples client-side via a 15-tap FIR low-pass filter in `web/mic-worklet.js`. Server-side resampling will be needed for 8 kHz telephony.
+5. **Server-side resampling**: offline WAV loading (`LoadWAV16k`) remains 16 kHz; 8 kHz telephony resampling (G.711 μ-law/A-law + polyphase FIR) is implemented in `internal/audio/resample.go` and `internal/telephony/twilio.go`, while browser capture continues to resample client-side via `web/mic-worklet.js`.
 
 ## Layout
 
 ```text
+docs/roadmap-v3.md                                  P0/P1/P2 roadmap & future milestones
 cmd/{server,replay,calibrate,synthpause,llmprobe}   live server, offline runners & calibrator
 config.example.json                                 layered JSON configuration template
 .env.example                                        Docker Compose environment template
 docker-compose.yml / Dockerfile                     two-container stack (Go server + Python worker)
-inference-worker/                                   Python UDS worker (Smart Turn v3.2 ONNX + tests)
+inference-worker/                                   Python UDS worker (multi-process + Smart Turn v3.2 + tests)
 scripts/                                            voxflow.sh, fetch_models.sh, fetch_eot_bench.py
 web/                                                embedded browser test client (AudioWorklet + FIR)
 internal/                                           clock audio vad state arbiter session pacer
-                                                    provider telemetry experiment replay config live
-                                                    ws chunker inference
+                                                    provider telemetry telephony experiment replay
+                                                    config live rtc ws chunker inference
 eval/{schema,dataset,datasets,configs,scorers,calibrate,synth}
 bench/                                              Tier-A smoke
 proto/                                              inference.proto

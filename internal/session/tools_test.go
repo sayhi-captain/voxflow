@@ -404,7 +404,7 @@ func TestBuildLLMRequestNeverStartsWithOrphanedToolMessage(t *testing.T) {
 		{Role: "assistant", Content: "a1"},
 		{Role: "user", Content: "q2"},
 	}
-	req := r.s.buildLLMRequestLocked(1, false)
+	req := r.s.buildLLMRequestLocked(1, 1, "q2", false, false)
 	r.s.mu.Unlock()
 
 	if len(req.History) != 2 || req.History[0].Role != "assistant" || req.History[1].Role != "user" {
