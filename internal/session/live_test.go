@@ -509,6 +509,64 @@ func TestAgentAutoHangupStripsMarkerAcrossDeltas(t *testing.T) {
 	}
 }
 
+func TestStripHallucinatedInterruptedMarker(t *testing.T) {
+	lr := newLiveRig(t)
+	lr.speakAndCommit("hello")
+	lr.llm.sink(provider.LLMChunk{Text: "That sounds lovely! [inter"})
+	lr.llm.sink(provider.LLMChunk{Text: "rupted]"})
+	lr.llm.sink(provider.LLMChunk{Final: true})
+
+	for _, p := range lr.tts.texts() {
+		if strings.Contains(p.text, "[interrupted]") || strings.Contains(p.text, "[inter") {
+			t.Fatalf("interrupted marker leaked to TTS: %q", p.text)
+		}
+	}
+	lr.tts.sink(provider.TTSAudio{First: true, PCM: pcm(320, 4), Final: true})
+	lr.pump(2)
+	if len(lr.texts) != 2 || lr.texts[1][1] != "That sounds lovely!" {
+		t.Fatalf("transcript leaked interrupted marker: %+v", lr.texts)
+	}
+}
+
+func TestPartialASRGraceWaitsForFinalAndCommitsImmediately(t *testing.T) {
+	lr := newLiveRig(t)
+	lr.speechStart(0)
+	lr.s.OnASR(provider.ASRResult{Text: "Yeah. Something about", Final: false})
+	lr.speechEnd(16000)
+
+	// Advance past the 500 ms fixed silence threshold while ASR is still partial.
+	lr.run(16000 + clock.MsToSamples(550))
+	if st := lr.s.Stats().State; st != state.EvaluatingEOU {
+		t.Fatalf("expected session to hold in EvaluatingEOU while partial ASR is pending, got %s", st)
+	}
+
+	// Trailing ASRFinal arrives 96 ms later: should commit immediately with full text.
+	lr.run(lr.now + clock.MsToSamples(96))
+	lr.s.OnASR(provider.ASRResult{Text: "Yeah. Something about free diving.", Final: true})
+	if st := lr.s.Stats().State; st != state.Thinking {
+		t.Fatalf("expected immediate commit to Thinking on ASRFinal, got %s", st)
+	}
+	if len(lr.texts) != 1 || lr.texts[0][1] != "Yeah. Something about free diving." {
+		t.Fatalf("committed user text = %+v, want full final transcript", lr.texts)
+	}
+}
+
+func TestPartialASRGraceTimesOutAndCommits(t *testing.T) {
+	lr := newLiveRig(t)
+	lr.speechStart(0)
+	lr.s.OnASR(provider.ASRResult{Text: "Yeah. Something about", Final: false})
+	lr.speechEnd(16000)
+
+	// Advance past silence threshold + 200 ms grace window without ASRFinal.
+	lr.run(16000 + clock.MsToSamples(850))
+	if st := lr.s.Stats().State; st != state.Thinking {
+		t.Fatalf("expected commit after partial grace timeout, got %s", st)
+	}
+	if len(lr.texts) != 1 || lr.texts[0][1] != "Yeah. Something about" {
+		t.Fatalf("committed user text = %+v, want partial fallback", lr.texts)
+	}
+}
+
 func TestSilenceTimeoutAutoHangup(t *testing.T) {
 	lr := newLiveRig(t)
 	lr.s.d.MaxSilenceTimeouts = 2

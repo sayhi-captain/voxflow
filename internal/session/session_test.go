@@ -346,10 +346,12 @@ func TestAsyncTurnPredictorUpdatesDynamicProb(t *testing.T) {
 }
 
 type manualTurnPredictor struct {
+	reqs  []provider.TurnRequest
 	sinks []func(provider.TurnResult)
 }
 
-func (m *manualTurnPredictor) PredictTurn(_ context.Context, _ provider.TurnRequest, sink func(provider.TurnResult)) error {
+func (m *manualTurnPredictor) PredictTurn(_ context.Context, req provider.TurnRequest, sink func(provider.TurnResult)) error {
+	m.reqs = append(m.reqs, req)
 	m.sinks = append(m.sinks, sink)
 	return nil
 }
@@ -473,5 +475,128 @@ func TestTurnPredictionLogsTurnEvaluatedAndDegraded(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("log missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestTurnPredictorReevaluatesOnASRFinal(t *testing.T) {
+	clk := clock.NewVirtual()
+	tl := telemetry.NewTimeline()
+	cfg := experiment.Default()
+	cfg.Endpoint.Arm = experiment.ArmDynamicProb
+	cfg.Endpoint.TTriggerMs = 128
+	cfg.Endpoint.WMinMs = 200
+	cfg.Endpoint.WMaxMs = 1200
+	cfg.Endpoint.FixedSilenceMs = 750
+
+	pred := &manualTurnPredictor{}
+	policy := arbiter.NewDynamicProb(arbiter.DynamicProbConfig{
+		FallbackSamples: clock.MsToSamples(int64(cfg.Endpoint.FixedSilenceMs)),
+		WMinSamples:     clock.MsToSamples(int64(cfg.Endpoint.WMinMs)),
+		WMaxSamples:     clock.MsToSamples(int64(cfg.Endpoint.WMaxMs)),
+		PHi:             cfg.Endpoint.PHi,
+		PLo:             cfg.Endpoint.PLo,
+	})
+	s := New(Deps{
+		ID: 1, Clock: clk, Cfg: cfg, Policy: policy,
+		ASR:       provider.NewNullASR(),
+		Predictor: pred,
+		LLM:       &provider.MockLLM{Clock: clk, FirstChunkIn: 5 * time.Millisecond, Reply: "ok"},
+		TTS:       &provider.MockTTS{Clock: clk, TTFB: 10 * time.Millisecond, ReplyDurMs: 500},
+		Rec:       tl,
+	})
+	s.Start(nil)
+	r := &rig{clk: clk, tl: tl, s: s, cfg: cfg}
+
+	// User finishes speaking with only partial text available at t_trigger.
+	r.speechStart(0)
+	s.OnASR(provider.ASRResult{Text: "Let's talk some", Final: false})
+	r.speechEnd(8000)
+	r.run(8000 + clock.MsToSamples(160))
+	if len(pred.reqs) != 1 || pred.reqs[0].UserText != "Let's talk some" {
+		t.Fatalf("initial predict reqs = %+v, want 1 req with partial text", pred.reqs)
+	}
+	// Initial prediction on truncated text returns very low EOU prob -> W_max = 1200 ms.
+	pred.sinks[0](provider.TurnResult{EOUProb: 0.11, AudioProb: 0.30, TextProb: 0.005})
+
+	// 160 ms later, streaming ASR Final delivers the completed sentence.
+	r.run(8000 + clock.MsToSamples(320))
+	s.OnASR(provider.ASRResult{Text: "Let's talk something about diving.", Final: true})
+	if len(pred.reqs) != 2 || pred.reqs[1].UserText != "Let's talk something about diving." {
+		t.Fatalf("re-eval predict reqs = %+v, want 2nd req with final text", pred.reqs)
+	}
+	if !pred.reqs[1].HasCachedAudioProb || pred.reqs[1].CachedAudioProb != 0.30 || len(pred.reqs[1].PCM16) != 0 {
+		t.Fatalf("re-eval req = %+v, want HasCachedAudioProb=true CachedAudioProb=0.30 PCM16=nil", pred.reqs[1])
+	}
+	// A non-final partial update during EvaluatingEOU must not re-trigger prediction.
+	s.OnASR(provider.ASRResult{Text: "Let's talk something about diving.", Final: false})
+	if len(pred.reqs) != 2 {
+		t.Fatalf("partial update triggered extra prediction: count=%d", len(pred.reqs))
+	}
+
+	// Re-evaluated EOU returns high probability -> commits well before W_max (1200 ms).
+	pred.sinks[1](provider.TurnResult{EOUProb: 0.92, AudioProb: 0.30, TextProb: 0.98})
+	r.run(8000 + clock.MsToSamples(400))
+	if _, ok := r.first(telemetry.TurnCommitted); !ok {
+		t.Fatal("expected TurnCommitted well before W_max after ASR final re-evaluation")
+	}
+}
+
+func TestTurnPredictorDefersTextReevalWhileInFlight(t *testing.T) {
+	clk := clock.NewVirtual()
+	tl := telemetry.NewTimeline()
+	cfg := experiment.Default()
+	cfg.Endpoint.Arm = experiment.ArmDynamicProb
+	cfg.Endpoint.TTriggerMs = 128
+	cfg.Endpoint.WMinMs = 200
+	cfg.Endpoint.WMaxMs = 1200
+	cfg.Endpoint.FixedSilenceMs = 750
+
+	pred := &manualTurnPredictor{}
+	policy := arbiter.NewDynamicProb(arbiter.DynamicProbConfig{
+		FallbackSamples: clock.MsToSamples(int64(cfg.Endpoint.FixedSilenceMs)),
+		WMinSamples:     clock.MsToSamples(int64(cfg.Endpoint.WMinMs)),
+		WMaxSamples:     clock.MsToSamples(int64(cfg.Endpoint.WMaxMs)),
+		PHi:             cfg.Endpoint.PHi,
+		PLo:             cfg.Endpoint.PLo,
+	})
+	s := New(Deps{
+		ID: 1, Clock: clk, Cfg: cfg, Policy: policy,
+		ASR:       provider.NewNullASR(),
+		Predictor: pred,
+		LLM:       &provider.MockLLM{Clock: clk, FirstChunkIn: 5 * time.Millisecond, Reply: "ok"},
+		TTS:       &provider.MockTTS{Clock: clk, TTFB: 10 * time.Millisecond, ReplyDurMs: 500},
+		Rec:       tl,
+	})
+	s.Start(nil)
+	r := &rig{clk: clk, tl: tl, s: s, cfg: cfg}
+
+	// Initial PredictTurn starts with empty text and stays in flight.
+	r.speechStart(0)
+	r.speechEnd(8000)
+	r.run(8000 + clock.MsToSamples(160))
+	if len(pred.reqs) != 1 {
+		t.Fatalf("dispatched = %d, want 1", len(pred.reqs))
+	}
+
+	// ASR Final arrives while PredictTurn #1 is still running: must defer, not queue a 2nd full RPC.
+	s.OnASR(provider.ASRResult{Text: "Hello. Nice to meet you.", Final: true})
+	if len(pred.reqs) != 1 {
+		t.Fatalf("expected deferred text re-eval while in flight, got %d reqs", len(pred.reqs))
+	}
+
+	// PredictTurn #1 completes with audio_prob=0.95 -> immediately triggers text-only #2 reusing 0.95.
+	pred.sinks[0](provider.TurnResult{EOUProb: 0.45, AudioProb: 0.95, TextProb: 0})
+	if len(pred.reqs) != 2 {
+		t.Fatalf("expected text-only re-eval after #1 finished, got %d reqs", len(pred.reqs))
+	}
+	if !pred.reqs[1].HasCachedAudioProb || pred.reqs[1].CachedAudioProb != 0.95 || pred.reqs[1].UserText != "Hello. Nice to meet you." {
+		t.Fatalf("deferred re-eval req = %+v", pred.reqs[1])
+	}
+
+	// Text-only re-eval returns high probability -> commits immediately.
+	pred.sinks[1](provider.TurnResult{EOUProb: 0.97, AudioProb: 0.95, TextProb: 0.98})
+	r.run(8000 + clock.MsToSamples(256))
+	if _, ok := r.first(telemetry.TurnCommitted); !ok {
+		t.Fatal("expected TurnCommitted after deferred text-only re-evaluation")
 	}
 }

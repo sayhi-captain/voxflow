@@ -341,6 +341,23 @@ func (d *DynamicProb) OnEOUProb(p float64, turnID uint64, atSamples int64) {
 // Window returns the currently active silence window in samples.
 func (d *DynamicProb) Window() int64 { return d.window }
 
+// WMaxSamples returns the configured maximum silence window in samples.
+func (d *DynamicProb) WMaxSamples() int64 { return d.cfg.WMaxSamples }
+
+// SetWMaxSamples updates the maximum silence window in samples for per-session adaptation.
+func (d *DynamicProb) SetWMaxSamples(samples int64) {
+	if samples < d.cfg.WMinSamples {
+		samples = d.cfg.WMinSamples
+	}
+	d.cfg.WMaxSamples = samples
+	if d.cfg.WMaxDigitSamples < samples {
+		d.cfg.WMaxDigitSamples = samples
+	}
+	if d.armed && !d.speech && d.hasProb {
+		d.window = d.windowForProb(d.lastProb)
+	}
+}
+
 // Signals implements SignalObserver.
 func (d *DynamicProb) Signals() SignalSnapshot {
 	return SignalSnapshot{

@@ -778,8 +778,10 @@
     $("eventCount").textContent = String(state.eventCount);
     const d = document.createElement("div");
     d.className = "ev";
-    if (e.type === "InferenceDegraded") d.classList.add("err");
-    else if (e.type === "TTSCancelled" || e.type === "UserSilenceTimeout") d.classList.add("warn");
+    if (e.type === "InferenceDegraded") {
+      const comp = e.payload && e.payload.component;
+      d.classList.add(comp === "turn_predictor" || comp === "backchannel_classifier" ? "warn" : "err");
+    } else if (e.type === "TTSCancelled" || e.type === "UserSilenceTimeout") d.classList.add("warn");
     const ms = e.ts_samples !== undefined ? (e.ts_samples / 16).toFixed(0) : "?";
     let extra = "";
     if (e.payload) {
@@ -918,8 +920,7 @@
           }
         }
         if (activeTransport === "webrtc") {
-          const audioEl = $("remoteAudio");
-          if (audioEl) audioEl.volume = 1.0;
+          rampRemoteVolume(1.0, 0);
         }
         const bargeOn = state.caps && state.caps.barge_in && state.caps.barge_in !== "disabled";
         setStage("agent", `TTS First Audio · E2E ${Math.round(e.latency_ms || 0)}ms`);
@@ -1004,11 +1005,19 @@
         addTrace("静音超时", "hesitation", "长时间未检测到用户说话", "超时", "#f59e0b");
         break;
 
-      case "InferenceDegraded":
-        addSystemNotice(`[${p.component || "inference"} degraded: ${p.error || "unknown"}]`);
-        setDetector("detControl", "detControlText", "active-rose", `Degraded: ${p.component || "unknown"}`);
-        addTrace("降级告警", "hangup", `${p.component || "inference"}: ${p.error || "unknown"}`, "降级", "#f43f5e");
+      case "InferenceDegraded": {
+        const comp = p.component || "inference";
+        const recoverable = comp === "turn_predictor" || comp === "backchannel_classifier";
+        if (recoverable) {
+          setDetector("detControl", "detControlText", "active-amber", `Fallback: ${comp}`);
+          addTrace("优雅降级", "hesitation", `${comp}: ${p.error || "timeout"} (fallback)`, "降级", "#f59e0b");
+        } else {
+          addSystemNotice(`[${comp} degraded: ${p.error || "unknown"}]`);
+          setDetector("detControl", "detControlText", "active-rose", `Degraded: ${comp}`);
+          addTrace("降级告警", "hangup", `${comp}: ${p.error || "unknown"}`, "降级", "#f43f5e");
+        }
         break;
+      }
     }
   }
 
@@ -1066,16 +1075,46 @@
     return false;
   }
 
+  let remoteVolRaf = 0;
+
+  function rampRemoteVolume(target, durationMs) {
+    if (remoteVolRaf) {
+      cancelAnimationFrame(remoteVolRaf);
+      remoteVolRaf = 0;
+    }
+    const audioEl = $("remoteAudio");
+    if (!audioEl) return;
+    const clamped = Math.max(0, Math.min(1, target));
+    const startVol = audioEl.volume;
+    if (!durationMs || durationMs <= 0 || Math.abs(clamped - startVol) < 0.005) {
+      audioEl.volume = clamped;
+      return;
+    }
+    const startTs = performance.now();
+    const step = (now) => {
+      const t = Math.min(1, (now - startTs) / durationMs);
+      audioEl.volume = startVol + (clamped - startVol) * t;
+      if (t < 1) {
+        remoteVolRaf = requestAnimationFrame(step);
+      } else {
+        remoteVolRaf = 0;
+      }
+    };
+    remoteVolRaf = requestAnimationFrame(step);
+  }
+
   function handlePlayoutControl(m) {
     if (activeTransport === "webrtc") {
-      const audioEl = $("remoteAudio");
       if (m.action === "duck") {
         const g = typeof m.gain === "number" ? Math.max(0, Math.min(1, m.gain)) : 0.02;
-        if (audioEl) audioEl.volume = g;
+        const rampMs = typeof m.ramp_ms === "number" && m.ramp_ms > 0 ? m.ramp_ms : 25;
+        rampRemoteVolume(g, rampMs);
       } else if (m.action === "resume") {
-        if (audioEl) audioEl.volume = 1.0;
+        const rampMs = typeof m.ramp_ms === "number" && m.ramp_ms > 0 ? m.ramp_ms : 25;
+        rampRemoteVolume(1.0, rampMs);
       } else if (m.action === "flush") {
-        if (audioEl) audioEl.volume = 0;
+        const fadeMs = typeof m.fade_out_ms === "number" && m.fade_out_ms > 0 ? m.fade_out_ms : 15;
+        rampRemoteVolume(0, fadeMs);
         state.agentSpeaking = false;
         agentSpeakingSince = 0;
         sendControl({

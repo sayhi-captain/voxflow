@@ -1,4 +1,5 @@
-# Optional ONNX runtime dependencies for Smart Turn model weights.
+# Optional ONNX runtime dependencies for Smart Turn & LiveKit Turn Detector weights.
 # The worker runs out-of-the-box with Python stdlib under INFER_BACKEND=heuristic.
 numpy>=1.26.0
 onnxruntime>=1.19.0
+tokenizers>=0.19.0

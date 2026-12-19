@@ -49,6 +49,66 @@ class TestHeuristicPredictor(unittest.TestCase):
             self.assertGreaterEqual(conf, 0.85)
             self.assertEqual(label, "backchannel")
 
+    def test_hybrid_eou_calibration_and_semantic_veto(self) -> None:
+        from server import _calibrate_eou_prob, _normalize_eou_text, fuse_eou_probs
+
+        self.assertEqual(_normalize_eou_text("Yeah. I feel."), "yeah i feel")
+        self.assertAlmostEqual(_calibrate_eou_prob(0.011, 0.011), 0.5, places=4)
+        self.assertLess(_calibrate_eou_prob(0.001, 0.011), 0.15)
+        self.assertGreater(_calibrate_eou_prob(0.15, 0.011), 0.90)
+
+        # Semantic incomplete veto overrides high acoustic score.
+        self.assertLessEqual(fuse_eou_probs(0.95, 0.10, True), 0.25)
+        # Complete semantics + decent acoustic yields high fused probability.
+        self.assertGreater(fuse_eou_probs(0.80, 0.92, True), 0.85)
+        # No text falls back directly to audio_prob.
+        self.assertAlmostEqual(fuse_eou_probs(0.73, 0.0, False), 0.73, places=4)
+
+    def test_hybrid_cached_audio_skips_audio_model(self) -> None:
+        from server import BasePredictor, HybridEOUPredictor, fuse_eou_probs
+
+        class _NeverCallAudio(BasePredictor):
+            version = "fake-audio"
+            sha256 = ""
+
+            def predict(self, pcm16, agent_text, user_text, language):
+                raise AssertionError("audio model must not be called when cached_audio_prob is supplied")
+
+        class _FakeText:
+            version = "fake-text"
+
+            def predict_text(self, agent_text, user_text, language):
+                return 0.95
+
+        hybrid = HybridEOUPredictor(_NeverCallAudio(), _FakeText())  # type: ignore[arg-type]
+        eou, ap, tp = hybrid.predict_with_cached_audio(0.80, "Hi", "Hello. Nice to meet you.", "en-US")
+        self.assertAlmostEqual(ap, 0.80, places=4)
+        self.assertAlmostEqual(tp, 0.95, places=4)
+        self.assertAlmostEqual(eou, fuse_eou_probs(0.80, 0.95, True), places=4)
+        self.assertEqual(hybrid.last_audio_infer_ms, 0)
+
+    def test_auto_cpu_and_thread_resolution(self) -> None:
+        import os
+        from server import _detect_cpu_cores, _resolve_threads
+
+        cores = _detect_cpu_cores()
+        self.assertGreaterEqual(cores, 1)
+        self.assertLessEqual(cores, 64)
+
+        old = os.environ.get("SMART_TURN_THREADS")
+        try:
+            os.environ["SMART_TURN_THREADS"] = "3"
+            self.assertEqual(_resolve_threads("SMART_TURN_THREADS", parallel_models=2), 3)
+            os.environ["SMART_TURN_THREADS"] = ""
+            auto_t = _resolve_threads("SMART_TURN_THREADS", parallel_models=2)
+            self.assertGreaterEqual(auto_t, 1)
+            self.assertLessEqual(auto_t, 4)
+        finally:
+            if old is None:
+                os.environ.pop("SMART_TURN_THREADS", None)
+            else:
+                os.environ["SMART_TURN_THREADS"] = old
+
 
 if __name__ == "__main__":
     unittest.main()

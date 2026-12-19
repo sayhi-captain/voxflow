@@ -275,6 +275,10 @@ func (s *Session) resumeFromPendingLocked(now int64, d arbiter.BargeDecision) {
 	gen := s.gen
 	s.cancelBackchannelLocked()
 	s.barge.ResetPending()
+	if s.adaptive != nil {
+		adj, ok := s.adaptive.OnBargeResume()
+		s.applyAdaptiveLocked(adj, ok)
+	}
 	s.clearBargeTextLocked()
 	s.bargeStartTs = 0
 	cfg := s.barge.Config()
@@ -343,6 +347,10 @@ func (s *Session) interruptLocked(now int64, d arbiter.BargeDecision) {
 	}
 	s.id.CancelGen(gen)
 	s.barge.OnAgentEnd()
+	if s.adaptive != nil {
+		adj, ok := s.adaptive.OnBargeInterrupt(d.Reason, d.Text)
+		s.applyAdaptiveLocked(adj, ok)
+	}
 	s.resetGenLocked()
 	s.userText = ""
 	s.bargeStartTs = 0

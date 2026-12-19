@@ -102,10 +102,12 @@ type StreamingTTS interface {
 type TurnRequest struct {
 	Tags       state.Tags
 	PCM16      []int16 // optional: last <= 8 s of raw 16 kHz mono user audio
-	AgentText  string  // previous agent utterance (text arm)
-	UserText   string  // current partial/final user transcript (text arm)
-	Language   string
-	DeadlineMs uint32
+	AgentText          string  // previous agent utterance (text arm)
+	UserText           string  // current partial/final user transcript (text arm)
+	Language           string
+	DeadlineMs         uint32
+	HasCachedAudioProb bool    // when true, worker reuses CachedAudioProb and runs text EOU only
+	CachedAudioProb    float64 // acoustic EOU probability cached from earlier evaluation in the same pause
 }
 
 // TurnResult is the outcome of one PredictTurn request.
@@ -115,6 +117,8 @@ type TurnResult struct {
 	TextProb     float64 // optional text-arm probability
 	ModelVersion string
 	InferMs      uint32
+	AudioInferMs uint32
+	TextInferMs  uint32
 	QueueMs      uint32
 	Err          error
 }

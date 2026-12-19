@@ -28,8 +28,9 @@ import (
 const (
 	// DefaultSocketPath is the canonical UDS path from design v2 section 6.2.
 	DefaultSocketPath = "/run/voice/infer.sock"
-	// DefaultTimeout is the per-request PredictTurn deadline budget.
-	DefaultTimeout = 150 * time.Millisecond
+	// DefaultTimeout is the per-request PredictTurn deadline budget when
+	// auto-calibration is unavailable.
+	DefaultTimeout = 500 * time.Millisecond
 	// DefaultBackchannelTimeout is the per-request ClassifyBackchannel deadline budget.
 	DefaultBackchannelTimeout = 80 * time.Millisecond
 )
@@ -148,11 +149,12 @@ type wireCtx struct {
 }
 
 type wireTurnRequest struct {
-	Ctx       wireCtx `json:"ctx"`
-	PCM16B64  string  `json:"pcm16_16k,omitempty"`
-	AgentText string  `json:"agent_text,omitempty"`
-	UserText  string  `json:"user_text,omitempty"`
-	Language  string  `json:"language,omitempty"`
+	Ctx             wireCtx  `json:"ctx"`
+	PCM16B64        string   `json:"pcm16_16k,omitempty"`
+	AgentText       string   `json:"agent_text,omitempty"`
+	UserText        string   `json:"user_text,omitempty"`
+	Language        string   `json:"language,omitempty"`
+	CachedAudioProb *float64 `json:"cached_audio_prob,omitempty"`
 }
 
 type wireTurnResponse struct {
@@ -161,6 +163,8 @@ type wireTurnResponse struct {
 	TextProb     float64 `json:"text_prob"`
 	ModelVersion string  `json:"model_version"`
 	InferMs      uint32  `json:"infer_ms"`
+	AudioInferMs uint32  `json:"audio_infer_ms,omitempty"`
+	TextInferMs  uint32  `json:"text_infer_ms,omitempty"`
 	QueueMs      uint32  `json:"queue_ms"`
 	BatchSize    uint32  `json:"batch_size"`
 	Error        string  `json:"error,omitempty"`
@@ -195,8 +199,45 @@ type ModelInfo struct {
 
 // HealthStatus mirrors voice.infer.v1.HealthResponse.
 type HealthStatus struct {
-	OK     bool   `json:"ok"`
-	Detail string `json:"detail"`
+	OK       bool   `json:"ok"`
+	Detail   string `json:"detail"`
+	WarmupMs uint32 `json:"warmup_ms,omitempty"`
+	CPUCores int    `json:"cpu_cores,omitempty"`
+}
+
+// Timeout returns the active PredictTurn deadline budget.
+func (c *Client) Timeout() time.Duration { return c.timeout }
+
+// CalibrateTimeout queries GET /healthz on the worker and adapts the client's
+// PredictTurn deadline budget from the measured startup warmup latency
+// (clamped to [450ms, 1500ms]). Safe to call at startup before serving calls.
+func (c *Client) CalibrateTimeout(ctx context.Context) (time.Duration, HealthStatus, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, c.endpoint("/healthz"), nil)
+	if err != nil {
+		return c.timeout, HealthStatus{}, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return c.timeout, HealthStatus{}, err
+	}
+	defer resp.Body.Close()
+	var h HealthStatus
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&h); err != nil {
+		return c.timeout, HealthStatus{}, err
+	}
+	if h.OK && h.WarmupMs > 0 {
+		auto := time.Duration(h.WarmupMs) * 3 * time.Millisecond
+		if auto < 450*time.Millisecond {
+			auto = 450 * time.Millisecond
+		}
+		if auto > 1500*time.Millisecond {
+			auto = 1500 * time.Millisecond
+		}
+		c.timeout = auto
+	}
+	return c.timeout, h, nil
 }
 
 // PredictTurn dispatches an asynchronous PredictTurn RPC to the worker and
@@ -242,10 +283,15 @@ func (c *Client) PredictTurnSync(ctx context.Context, req provider.TurnRequest) 
 			ModelVersion: c.modelVersion,
 			ExperimentID: c.experimentID,
 		},
-		PCM16B64:  encodePCM16Base64(req.PCM16),
 		AgentText: req.AgentText,
 		UserText:  req.UserText,
 		Language:  req.Language,
+	}
+	if req.HasCachedAudioProb {
+		p := req.CachedAudioProb
+		wreq.CachedAudioProb = &p
+	} else {
+		wreq.PCM16B64 = encodePCM16Base64(req.PCM16)
 	}
 	body, err := json.Marshal(wreq)
 	if err != nil {
@@ -283,6 +329,8 @@ func (c *Client) PredictTurnSync(ctx context.Context, req provider.TurnRequest) 
 		TextProb:     wres.TextProb,
 		ModelVersion: wres.ModelVersion,
 		InferMs:      wres.InferMs,
+		AudioInferMs: wres.AudioInferMs,
+		TextInferMs:  wres.TextInferMs,
 		QueueMs:      wres.QueueMs,
 	}
 }

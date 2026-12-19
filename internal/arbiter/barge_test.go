@@ -294,3 +294,55 @@ func TestBargeRequireTextPreventsNoiseDLongAndResumesOnNoTextTimeout(t *testing.
 		t.Fatalf("expected BargeResume(no_text_timeout), got %+v", d)
 	}
 }
+
+func TestEchoGateAdaptsNoiseFloorOnline(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Loud user speech during Listening (~ -20 dBFS, amplitude 3277) must NEVER
+	// pollute the noise floor or block subsequent barge-in at -26 dBFS.
+	loudSpeech := make([]int16, 512)
+	for i := range loudSpeech {
+		loudSpeech[i] = 3277
+	}
+	for i := 0; i < 20; i++ {
+		b.OnMicBlock(loudSpeech)
+	}
+	b.OnAgentStart(msSamples(1000), true)
+	normalBarge := make([]int16, 512)
+	for i := range normalBarge {
+		normalBarge[i] = 1640 // ~ -26 dBFS
+	}
+	b.OnMicBlock(normalBarge)
+	d := b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), Speaking: true}, true, false, msSamples(2032))
+	if d.Action == BargeEchoSuspected {
+		t.Fatalf("user speech polluted noise floor and blocked -26 dBFS barge-in: %+v", d)
+	}
+
+	// Quiet headset background (~ -55 dBFS, amplitude 58) relaxes floor so
+	// soft-spoken barge-in (~ -35 dBFS, amplitude 580) is not falsely blocked.
+	b2, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quietBg := make([]int16, 512)
+	for i := range quietBg {
+		quietBg[i] = 58
+	}
+	for i := 0; i < 15; i++ {
+		b2.OnMicBlock(quietBg)
+	}
+	b2.OnAgentStart(msSamples(1000), true)
+	softSpeech := make([]int16, 512)
+	for i := range softSpeech {
+		softSpeech[i] = 580 // ~ -35 dBFS
+	}
+	b2.OnMicBlock(softSpeech)
+	if d2 := b2.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), Speaking: true}, true, false, msSamples(2032)); d2.Action == BargeEchoSuspected {
+		t.Fatalf("expected relaxed quiet-mic floor to allow -35 dBFS speech, got %+v", d2)
+	}
+}

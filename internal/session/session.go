@@ -41,7 +41,10 @@ const maxHistory = 24
 
 // EndCallMarker is a trailing control token the LLM may emit to hang up after
 // its farewell message finishes playing. It is stripped before TTS/transcript.
-const EndCallMarker = "[[END_CALL]]"
+const (
+	EndCallMarker     = "[[END_CALL]]"
+	InterruptedMarker = "[interrupted]"
+)
 
 // postPlaybackEchoGuardMs ignores trailing ASR results from echo buffered
 // while the agent was speaking if the user has not started speaking yet.
@@ -209,11 +212,19 @@ type Session struct {
 	lastAgentText string
 
 	// in-flight async TurnPredictor cancellation and generation for the active pause
-	predCancel context.CancelFunc
-	predSeq    uint64
+	predCancel            context.CancelFunc
+	predSeq               uint64
+	predInFlight          bool
+	predPendingTextReeval bool    // new ASR final arrived while a prediction was in flight
+	hasPauseAudioProb     bool    // acoustic EOU probability cached for the active pause
+	pauseAudioProb        float64
+	lastPredText          string // user transcript sent in the last PredictTurn for this pause
+	partialGraceUntil     int64  // non-zero while holding CommitReady for pending ASRFinal
+	partialGraceSpeechEnd int64  // SpeechEndTs captured when the policy first decided to commit
 
 	// Phase 2 barge-in arbiter and overlap state
 	barge            *arbiter.BargeArbiter
+	adaptive         *arbiter.SessionAdapter
 	fadeOutMs        int
 	clientBufSamples int64
 	bcCancel         context.CancelFunc
@@ -274,6 +285,15 @@ func New(d Deps) *Session {
 	if err != nil {
 		barge, _ = arbiter.NewBargeArbiter(arbiter.DefaultBargeConfig())
 	}
+	var adaptive *arbiter.SessionAdapter
+	if d.RequireText {
+		baseWMaxMs := c.Endpoint.WMaxMs
+		if ae, ok := d.Policy.(arbiter.AdaptiveEndpoint); ok && ae.WMaxSamples() > 0 {
+			baseWMaxMs = int(math.Round(clock.SamplesToMs(ae.WMaxSamples())))
+		}
+		bcfg := barge.Config()
+		adaptive = arbiter.NewSessionAdapter(baseWMaxMs, bcfg.DLongMs, bcfg.BCThreshold)
+	}
 	return &Session{
 		d:                d,
 		tTrigger:         clock.MsToSamples(int64(c.Endpoint.TTriggerMs)),
@@ -284,6 +304,7 @@ func New(d Deps) *Session {
 		chunkCfg:         d.ChunkerCfg,
 		lang:             d.Language,
 		barge:            barge,
+		adaptive:         adaptive,
 		fadeOutMs:        10,
 		clientBufSamples: clock.MsToSamples(50),
 	}
@@ -314,6 +335,37 @@ func (s *Session) notifyText(role, text string) {
 func (s *Session) notifyTextDelta(role, delta string) {
 	if s.d.OnTextDelta != nil {
 		s.d.OnTextDelta(role, delta)
+	}
+}
+
+func (s *Session) applyAdaptiveLocked(adj arbiter.AdaptiveAdjustment, ok bool) {
+	if !ok {
+		return
+	}
+	switch adj.Target {
+	case "endpoint":
+		if ae, has := s.d.Policy.(arbiter.AdaptiveEndpoint); has && adj.WMaxMs > 0 {
+			ae.SetWMaxSamples(clock.MsToSamples(int64(adj.WMaxMs)))
+		}
+		if s.d.Log != nil {
+			s.d.Log.LogAttrs(context.Background(), slog.LevelInfo, "adaptive_tuned",
+				slog.String("target", adj.Target),
+				slog.String("reason", adj.Reason),
+				slog.Int("w_max_ms", adj.WMaxMs),
+			)
+		}
+	case "barge_in":
+		if s.barge != nil {
+			s.barge.SetAdaptiveTuning(adj.DLongMs, adj.BCThreshold)
+		}
+		if s.d.Log != nil {
+			s.d.Log.LogAttrs(context.Background(), slog.LevelInfo, "adaptive_tuned",
+				slog.String("target", adj.Target),
+				slog.String("reason", adj.Reason),
+				slog.Int("d_long_ms", adj.DLongMs),
+				slog.Float64("bc_threshold", adj.BCThreshold),
+			)
+		}
 	}
 }
 
@@ -429,6 +481,12 @@ func (s *Session) OnVAD(r vad.Result) {
 		switch s.m.State() {
 		case state.EvaluatingEOU:
 			s.cancelPredictionLocked()
+			s.partialGraceUntil = 0
+			s.partialGraceSpeechEnd = 0
+			if s.adaptive != nil && s.endTs > 0 && r.EventTs > s.endTs {
+				adj, ok := s.adaptive.OnSpeechResumed(clock.SamplesToMs(r.EventTs - s.endTs))
+				s.applyAdaptiveLocked(adj, ok)
+			}
 			_, _ = s.m.Apply(state.SpeechResumed)
 		case state.Thinking:
 			if s.d.RequireText {
@@ -465,7 +523,11 @@ func (s *Session) OnVAD(r vad.Result) {
 // arbiter (escape keywords + backchannel classification) and are promoted to
 // the next user turn on confirmed interruption.
 func (s *Session) OnASR(r provider.ASRResult) {
-	var bcDisp *bcDispatch
+	var (
+		bcDisp   *bcDispatch
+		predDisp turnPredDispatch
+		hasPred  bool
+	)
 	s.mu.Lock()
 	if s.closed || !s.started || s.hangupRequested || r.Text == "" {
 		s.mu.Unlock()
@@ -528,7 +590,34 @@ func (s *Session) OnASR(r provider.ASRResult) {
 	sig, ok := s.policySignalsLocked()
 	attachPolicySignals(payload, sig, ok)
 	s.emit(typ, now, 0, 0, payload)
+	if r.Final && s.m.State() == state.EvaluatingEOU {
+		if s.partialGraceUntil > 0 && s.interim == "" {
+			speechEnd := s.partialGraceSpeechEnd
+			s.partialGraceUntil = 0
+			s.partialGraceSpeechEnd = 0
+			s.pendingEnd = false
+			s.commitLocked(now, speechEnd, "silence", state.CommitReady, sig, ok)
+		} else if s.d.Predictor != nil {
+			// Streaming ASR finals frequently arrive 100-300 ms after acoustic
+			// speech end (after the initial PredictTurn ran on stale/partial
+			// text). If a prediction is still in flight, let it finish so we
+			// reuse its audio_prob without queueing behind it; otherwise run a
+			// fast text-only re-evaluation reusing the cached audio_prob.
+			if curText := s.peekUserTextLocked(); curText != "" && curText != s.lastPredText {
+				if s.predInFlight {
+					s.predPendingTextReeval = true
+				} else if s.hasPauseAudioProb {
+					predDisp, hasPred = s.prepareTextReevalLocked(s.pauseAudioProb)
+				} else {
+					predDisp, hasPred = s.preparePredictionLocked()
+				}
+			}
+		}
+	}
 	s.mu.Unlock()
+	if hasPred {
+		s.dispatchPrediction(predDisp)
+	}
 }
 
 func (s *Session) shouldIgnoreASRLocked(r provider.ASRResult) bool {
@@ -599,11 +688,106 @@ func (s *Session) clearUserTextLocked() {
 // maxTurnPredictorSamples caps raw audio sent to PredictTurn at 8 s (proto/inference.proto).
 const maxTurnPredictorSamples = 8 * audio.SampleRate
 
+// asrFinalGraceSamples is the maximum extra time (200 ms) we hold a
+// ready-to-commit live turn when ASR still has an unfinalized interim
+// transcript (has_partial=true), letting trailing words arrive before commit.
+const asrFinalGraceSamples = 200 * audio.SampleRate / 1000
+
+type turnPredDispatch struct {
+	predictor provider.TurnPredictor
+	ctx       context.Context
+	req       provider.TurnRequest
+	turn      uint64
+	seq       uint64
+}
+
 func (s *Session) cancelPredictionLocked() {
 	if s.predCancel != nil {
 		s.predCancel()
 		s.predCancel = nil
 		s.predSeq++
+	}
+	s.predInFlight = false
+	s.predPendingTextReeval = false
+	s.hasPauseAudioProb = false
+	s.pauseAudioProb = 0
+	s.lastPredText = ""
+}
+
+func (s *Session) preparePredictionLocked() (turnPredDispatch, bool) {
+	if s.d.Predictor == nil {
+		return turnPredDispatch{}, false
+	}
+	s.cancelPredictionLocked()
+	s.predSeq++
+	seq := s.predSeq
+	ctx, cancel := context.WithCancel(context.Background())
+	s.predCancel = cancel
+	s.predInFlight = true
+	turn := s.id.Turn()
+	userText := s.peekUserTextLocked()
+	s.lastPredText = userText
+	req := provider.TurnRequest{
+		Tags:      state.Tags{Session: s.d.ID, TurnID: turn},
+		AgentText: s.lastAgentText,
+		UserText:  userText,
+		Language:  s.lang,
+	}
+	if s.d.RawAudio != nil {
+		req.PCM16 = s.d.RawAudio(maxTurnPredictorSamples)
+	}
+	return turnPredDispatch{
+		predictor: s.d.Predictor,
+		ctx:       ctx,
+		req:       req,
+		turn:      turn,
+		seq:       seq,
+	}, true
+}
+
+func (s *Session) prepareTextReevalLocked(cachedAudioProb float64) (turnPredDispatch, bool) {
+	if s.d.Predictor == nil {
+		return turnPredDispatch{}, false
+	}
+	if s.predCancel != nil {
+		s.predCancel()
+		s.predCancel = nil
+	}
+	s.predSeq++
+	seq := s.predSeq
+	ctx, cancel := context.WithCancel(context.Background())
+	s.predCancel = cancel
+	s.predInFlight = true
+	s.predPendingTextReeval = false
+	s.hasPauseAudioProb = true
+	s.pauseAudioProb = cachedAudioProb
+	turn := s.id.Turn()
+	userText := s.peekUserTextLocked()
+	s.lastPredText = userText
+	req := provider.TurnRequest{
+		Tags:               state.Tags{Session: s.d.ID, TurnID: turn},
+		AgentText:          s.lastAgentText,
+		UserText:           userText,
+		Language:           s.lang,
+		HasCachedAudioProb: true,
+		CachedAudioProb:    cachedAudioProb,
+	}
+	return turnPredDispatch{
+		predictor: s.d.Predictor,
+		ctx:       ctx,
+		req:       req,
+		turn:      turn,
+		seq:       seq,
+	}, true
+}
+
+func (s *Session) dispatchPrediction(d turnPredDispatch) {
+	if d.predictor == nil {
+		return
+	}
+	sink := func(res provider.TurnResult) { s.onTurnPrediction(d.turn, d.seq, res) }
+	if err := d.predictor.PredictTurn(d.ctx, d.req, sink); err != nil {
+		sink(provider.TurnResult{Err: err})
 	}
 }
 
@@ -611,13 +795,10 @@ func (s *Session) cancelPredictionLocked() {
 // 32 ms VAD tick, after OnVAD for the same tick.
 func (s *Session) Tick() {
 	var (
-		finalize  bool
-		predCtx   context.Context
-		predReq   provider.TurnRequest
-		predTurn  uint64
-		predSeq   uint64
-		predictor provider.TurnPredictor
-		bcDisp    *bcDispatch
+		finalize bool
+		predDisp turnPredDispatch
+		hasPred  bool
+		bcDisp   *bcDispatch
 	)
 	s.mu.Lock()
 	if s.closed || !s.started || s.hangupRequested {
@@ -629,27 +810,28 @@ func (s *Session) Tick() {
 	case state.Listening:
 		finalize = s.tickListeningLocked(now)
 		if finalize && s.d.Predictor != nil {
-			s.cancelPredictionLocked()
-			s.predSeq++
-			predSeq = s.predSeq
-			predCtx, s.predCancel = context.WithCancel(context.Background())
-			predTurn = s.id.Turn()
-			predReq = provider.TurnRequest{
-				Tags:      state.Tags{Session: s.d.ID, TurnID: predTurn},
-				AgentText: s.lastAgentText,
-				UserText:  s.peekUserTextLocked(),
-				Language:  s.lang,
-			}
-			if s.d.RawAudio != nil {
-				predReq.PCM16 = s.d.RawAudio(maxTurnPredictorSamples)
-			}
-			predictor = s.d.Predictor
+			predDisp, hasPred = s.preparePredictionLocked()
 		}
 	case state.EvaluatingEOU:
 		sig, hasSig := s.policySignalsLocked()
-		if d := s.d.Policy.Tick(now); d.Commit {
-			s.pendingEnd = false
-			s.commitLocked(now, d.SpeechEndTs, "silence", state.CommitReady, sig, hasSig)
+		if s.partialGraceUntil > 0 {
+			if s.interim == "" || now >= s.partialGraceUntil {
+				speechEnd := s.partialGraceSpeechEnd
+				s.partialGraceUntil = 0
+				s.partialGraceSpeechEnd = 0
+				s.pendingEnd = false
+				s.commitLocked(now, speechEnd, "silence", state.CommitReady, sig, hasSig)
+			}
+		} else if d := s.d.Policy.Tick(now); d.Commit {
+			if s.d.RequireText && s.interim != "" {
+				// Live ASR still has an unfinalized partial transcript: hold
+				// commit briefly so trailing words in flight can land first.
+				s.partialGraceUntil = now + asrFinalGraceSamples
+				s.partialGraceSpeechEnd = d.SpeechEndTs
+			} else {
+				s.pendingEnd = false
+				s.commitLocked(now, d.SpeechEndTs, "silence", state.CommitReady, sig, hasSig)
+			}
 		}
 	case state.Speaking, state.InterruptPending:
 		if s.barge != nil && s.barge.Enabled() {
@@ -666,26 +848,31 @@ func (s *Session) Tick() {
 		if asr != nil {
 			_ = asr.Finalize(context.Background())
 		}
-		if predictor != nil {
-			sink := func(res provider.TurnResult) { s.onTurnPrediction(predTurn, predSeq, res) }
-			if err := predictor.PredictTurn(predCtx, predReq, sink); err != nil {
-				sink(provider.TurnResult{Err: err})
-			}
+		if hasPred {
+			s.dispatchPrediction(predDisp)
 		}
 	}
 	s.dispatchBackchannel(bcDisp)
 }
 
 func (s *Session) onTurnPrediction(turnID, seq uint64, res provider.TurnResult) {
+	var (
+		predDisp turnPredDispatch
+		hasPred  bool
+	)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return
 	}
 	if !s.id.AcceptUser(turnID) || seq != s.predSeq {
 		s.emit(telemetry.StaleDropped, s.now(), 0, 0, map[string]any{"kind": "turn_prediction", "turn_id": turnID})
+		s.mu.Unlock()
 		return
 	}
+	s.predInFlight = false
+	pendingReeval := s.predPendingTextReeval
+	s.predPendingTextReeval = false
 	now := s.now()
 	if res.Err != nil {
 		s.emit(telemetry.InferenceDegraded, now, 0, 0, map[string]any{
@@ -699,10 +886,24 @@ func (s *Session) onTurnPrediction(turnID, seq uint64, res provider.TurnResult) 
 				slog.String("error", res.Err.Error()),
 			)
 		}
+		if pendingReeval && s.m.State() == state.EvaluatingEOU && s.d.Predictor != nil {
+			if curText := s.peekUserTextLocked(); curText != "" && curText != s.lastPredText {
+				predDisp, hasPred = s.preparePredictionLocked()
+			}
+		}
+		s.mu.Unlock()
+		if hasPred {
+			s.dispatchPrediction(predDisp)
+		}
 		return
 	}
 	if s.m.State() != state.EvaluatingEOU {
+		s.mu.Unlock()
 		return
+	}
+	if !s.hasPauseAudioProb {
+		s.hasPauseAudioProb = true
+		s.pauseAudioProb = res.AudioProb
 	}
 	if pa, ok := s.d.Policy.(arbiter.ProbAware); ok {
 		pa.OnEOUProb(res.EOUProb, turnID, now)
@@ -729,10 +930,28 @@ func (s *Session) onTurnPrediction(turnID, seq uint64, res provider.TurnResult) 
 			slog.Uint64("infer_ms", uint64(res.InferMs)),
 			slog.Uint64("queue_ms", uint64(res.QueueMs)),
 		}
+		if res.AudioInferMs > 0 {
+			attrs = append(attrs, slog.Uint64("audio_infer_ms", uint64(res.AudioInferMs)))
+		}
+		if res.TextInferMs > 0 {
+			attrs = append(attrs, slog.Uint64("text_infer_ms", uint64(res.TextInferMs)))
+		}
+		if s.lastPredText != "" {
+			attrs = append(attrs, slog.String("user_text", s.lastPredText))
+		}
 		if res.ModelVersion != "" {
 			attrs = append(attrs, slog.String("model_version", res.ModelVersion))
 		}
 		s.d.Log.LogAttrs(context.Background(), slog.LevelInfo, "turn_evaluated", attrs...)
+	}
+	if pendingReeval && s.d.Predictor != nil {
+		if curText := s.peekUserTextLocked(); curText != "" && curText != s.lastPredText {
+			predDisp, hasPred = s.prepareTextReevalLocked(s.pauseAudioProb)
+		}
+	}
+	s.mu.Unlock()
+	if hasPred {
+		s.dispatchPrediction(predDisp)
 	}
 }
 
@@ -789,8 +1008,9 @@ func (s *Session) resetGenLocked() {
 	s.ackedSamples = 0
 }
 
-// stripEndCallMarkerLocked removes EndCallMarker from streamed LLM text while
-// holding back only a trailing prefix that could still complete the marker.
+// stripEndCallMarkerLocked removes EndCallMarker and any hallucinated
+// InterruptedMarker from streamed LLM text while holding back only a trailing
+// prefix that could still complete either marker.
 func (s *Session) stripEndCallMarkerLocked(delta string, final bool) (string, bool) {
 	buf := s.markerBuf + delta
 	s.markerBuf = ""
@@ -803,17 +1023,30 @@ func (s *Session) stripEndCallMarkerLocked(delta string, final bool) (string, bo
 		found = true
 		buf = buf[:idx] + buf[idx+len(EndCallMarker):]
 	}
-	if !final {
-		maxCheck := len(EndCallMarker) - 1
-		if len(buf) < maxCheck {
-			maxCheck = len(buf)
+	for {
+		idx := strings.Index(buf, InterruptedMarker)
+		if idx < 0 {
+			break
 		}
-		for n := maxCheck; n > 0; n-- {
-			if strings.HasPrefix(EndCallMarker, buf[len(buf)-n:]) {
-				s.markerBuf = buf[len(buf)-n:]
-				buf = buf[:len(buf)-n]
-				break
+		buf = buf[:idx] + buf[idx+len(InterruptedMarker):]
+	}
+	if !final {
+		hold := 0
+		for _, marker := range []string{EndCallMarker, InterruptedMarker} {
+			maxCheck := len(marker) - 1
+			if len(buf) < maxCheck {
+				maxCheck = len(buf)
 			}
+			for n := maxCheck; n > hold; n-- {
+				if strings.HasPrefix(marker, buf[len(buf)-n:]) {
+					hold = n
+					break
+				}
+			}
+		}
+		if hold > 0 {
+			s.markerBuf = buf[len(buf)-hold:]
+			buf = buf[:len(buf)-hold]
 		}
 	}
 	return buf, found
@@ -822,6 +1055,8 @@ func (s *Session) stripEndCallMarkerLocked(delta string, final bool) (string, bo
 // commitLocked closes the user turn and starts a committed generation.
 func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.Trigger, sig arbiter.SignalSnapshot, hasSig bool) {
 	s.cancelPredictionLocked()
+	s.partialGraceUntil = 0
+	s.partialGraceSpeechEnd = 0
 	hasPartial := s.interim != ""
 	text := s.peekUserTextLocked()
 	if s.d.RequireText && text == "" && trig == state.CommitReady {
@@ -1307,6 +1542,10 @@ func (s *Session) completeLocked(gen uint64) {
 		s.notifyText("agent", reply)
 	}
 	s.logTurnSummaryLocked(reply, false)
+	if s.adaptive != nil {
+		adj, ok := s.adaptive.OnCleanCommit()
+		s.applyAdaptiveLocked(adj, ok)
+	}
 	s.cancelBackchannelLocked()
 	if s.barge != nil {
 		s.barge.OnAgentEnd()
@@ -1363,6 +1602,10 @@ func (s *Session) logTurnSummaryLocked(reply string, interrupted bool) {
 func (s *Session) lateContinuationLocked() {
 	if _, err := s.m.Apply(state.LateContinuation); err != nil {
 		return
+	}
+	if s.adaptive != nil {
+		adj, ok := s.adaptive.OnLateContinuation()
+		s.applyAdaptiveLocked(adj, ok)
 	}
 	gen := s.gen
 	stage := s.genStage

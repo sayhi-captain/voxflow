@@ -33,6 +33,7 @@ import (
 const DefaultSystemPrompt = "You are Vox, a friendly voice assistant on a phone call. If asked your name, say you are Vox. " +
 	"Reply in one to three short spoken sentences. Plain text only: no lists, markdown, emoji or URLs. " +
 	"If you did not understand, ask a brief clarifying question. " +
+	"If an earlier assistant message ends with \"... [interrupted]\", that only indicates the user spoke over you; never output \"[interrupted]\" yourself. " +
 	"When the user clearly wants to end the call (for example saying goodbye, hang up, or that is all), give a brief polite farewell and append [[END_CALL]] at the very end."
 
 // Secret is a credential value that is never serialized to JSON and always
@@ -91,7 +92,15 @@ type ServerConfig struct {
 	LogFormat           string `json:"log_format"`
 }
 
+// Interaction profile names for SessionConfig.Profile.
+const (
+	ProfileBalanced = "balanced"
+	ProfileSnappy   = "snappy"
+	ProfilePatient  = "patient"
+)
+
 type SessionConfig struct {
+	Profile                 string `json:"profile,omitempty"`
 	SystemPrompt            string `json:"system_prompt"`
 	DefaultLanguage         string `json:"default_language"`
 	MaxHistory              int    `json:"max_history"`
@@ -190,6 +199,7 @@ func Default() Config {
 			Port: 8081,
 		},
 		Session: SessionConfig{
+			Profile:                 ProfileBalanced,
 			SystemPrompt:            DefaultSystemPrompt,
 			DefaultLanguage:         "en-US",
 			MaxHistory:              24,
@@ -217,18 +227,18 @@ func Default() Config {
 			HesitationMaxWords:  2,
 			HesitationWords:     arbiter.DefaultHesitationWords(),
 			TerminalPhrases:     arbiter.DefaultTerminalPhrases(),
-			WMinMs:              exp.Endpoint.WMinMs,
-			WMaxMs:              exp.Endpoint.WMaxMs,
+			WMinMs:              200,
+			WMaxMs:              1200,
 			WMaxDigitMs:         exp.Endpoint.WMaxDigitMs,
-			PHi:                 exp.Endpoint.PHi,
-			PLo:                 exp.Endpoint.PLo,
+			PHi:                 0.85,
+			PLo:                 0.45,
 		},
 		BargeIn: BargeInConfig{
 			Strategy:               arbiter.BargeTwoStage,
-			OnsetGateMs:            exp.Barge.OnsetGateMs,
-			DVerifyMs:              exp.Barge.DVerifyMs,
-			DLongMs:                exp.Barge.DLongMs,
-			FalseInterruptResumeMs: 600,
+			OnsetGateMs:            80,
+			DVerifyMs:              250,
+			DLongMs:                500,
+			FalseInterruptResumeMs: 500,
 			BoundaryStartMs:        500,
 			BoundaryEndMs:          800,
 			AECWarmupMs:            0,
@@ -261,7 +271,7 @@ func Default() Config {
 			URL:     cartesia.DefaultURL,
 		},
 		Inference: InferenceConfig{
-			TimeoutMs: int(inference.DefaultTimeout.Milliseconds()),
+			TimeoutMs: 0, // 0 = auto-calibrate from worker /healthz warmup (fallback 500 ms)
 		},
 	}
 }
@@ -379,6 +389,12 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 	str("VOXFLOW_ADDR", &cfg.Server.Addr)
 	str("VOXFLOW_LOG_LEVEL", &cfg.Server.LogLevel)
 	str("VOXFLOW_LOG_FORMAT", &cfg.Server.LogFormat)
+	if p := strings.ToLower(strings.TrimSpace(getenv("VOXFLOW_PROFILE"))); p != "" {
+		cfg.Session.Profile = p
+		if err := applyProfile(cfg, p); err != nil {
+			return err
+		}
+	}
 	str("VOXFLOW_SYSTEM_PROMPT", &cfg.Session.SystemPrompt)
 	str("VOXFLOW_VAD_STRATEGY", &cfg.VAD.Strategy)
 	str("VOXFLOW_ENDPOINT_STRATEGY", &cfg.Endpoint.Strategy)
@@ -446,6 +462,52 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 		if err := fn(); err != nil {
 			return err
 		}
+	}
+	if cfg.Session.Profile != "" && cfg.Session.Profile != ProfileBalanced {
+		// Validate JSON-provided profile if not overridden by env.
+		switch strings.ToLower(strings.TrimSpace(cfg.Session.Profile)) {
+		case ProfileBalanced, ProfileSnappy, ProfilePatient:
+		default:
+			return fmt.Errorf("session.profile: unknown profile %q (want balanced|snappy|patient)", cfg.Session.Profile)
+		}
+	}
+	return nil
+}
+
+func applyProfile(cfg *Config, profile string) error {
+	switch strings.ToLower(strings.TrimSpace(profile)) {
+	case "", ProfileBalanced:
+		cfg.Endpoint.PHi = 0.85
+		cfg.Endpoint.PLo = 0.45
+		cfg.Endpoint.WMinMs = 200
+		cfg.Endpoint.WMaxMs = 1200
+		cfg.BargeIn.OnsetGateMs = 80
+		cfg.BargeIn.DVerifyMs = 250
+		cfg.BargeIn.DLongMs = 500
+		cfg.BargeIn.FalseInterruptResumeMs = 500
+		cfg.BargeIn.BCThreshold = 0.75
+	case ProfileSnappy:
+		cfg.Endpoint.PHi = 0.78
+		cfg.Endpoint.PLo = 0.35
+		cfg.Endpoint.WMinMs = 160
+		cfg.Endpoint.WMaxMs = 950
+		cfg.BargeIn.OnsetGateMs = 64
+		cfg.BargeIn.DVerifyMs = 200
+		cfg.BargeIn.DLongMs = 380
+		cfg.BargeIn.FalseInterruptResumeMs = 450
+		cfg.BargeIn.BCThreshold = 0.82
+	case ProfilePatient:
+		cfg.Endpoint.PHi = 0.90
+		cfg.Endpoint.PLo = 0.55
+		cfg.Endpoint.WMinMs = 280
+		cfg.Endpoint.WMaxMs = 1600
+		cfg.BargeIn.OnsetGateMs = 128
+		cfg.BargeIn.DVerifyMs = 350
+		cfg.BargeIn.DLongMs = 750
+		cfg.BargeIn.FalseInterruptResumeMs = 700
+		cfg.BargeIn.BCThreshold = 0.72
+	default:
+		return fmt.Errorf("VOXFLOW_PROFILE: unknown profile %q (want balanced|snappy|patient)", profile)
 	}
 	return nil
 }

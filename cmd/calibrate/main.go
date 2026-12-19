@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/sayhi-captain/voxflow/eval/calibrate"
 	"github.com/sayhi-captain/voxflow/eval/scorers"
@@ -30,9 +31,10 @@ func main() {
 
 func run() error {
 	var (
-		basePath = flag.String("baseline", "", "path to fixed-500 baseline scores.json (required)")
+		gate     = flag.String("gate", "g1", "gate to evaluate (g1|g2)")
+		basePath = flag.String("baseline", "", "path to baseline scores.json (required)")
 		candPath = flag.String("candidate", "", "path to candidate arm scores.json (required)")
-		outPath  = flag.String("out", "", "optional path to write JSON G1 verdict")
+		outPath  = flag.String("out", "", "optional path to write JSON gate verdict")
 	)
 	flag.Parse()
 	if *basePath == "" || *candPath == "" {
@@ -49,6 +51,17 @@ func run() error {
 		return fmt.Errorf("load candidate: %w", err)
 	}
 
+	switch strings.ToLower(strings.TrimSpace(*gate)) {
+	case "g1":
+		return runG1(baseRep, candRep, *outPath)
+	case "g2":
+		return runG2(baseRep, candRep, *outPath)
+	default:
+		return fmt.Errorf("unknown -gate %q (want g1 or g2)", *gate)
+	}
+}
+
+func runG1(baseRep, candRep scoreReport, outPath string) error {
 	rep := calibrate.CompareG1(baseRep.Summary, candRep.Summary)
 
 	fmt.Printf("G1 Gate Comparison\n")
@@ -71,16 +84,60 @@ func run() error {
 		}
 	}
 
-	if *outPath != "" {
+	if outPath != "" {
 		b, err := json.MarshalIndent(rep, "", "  ")
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(*outPath, append(b, '\n'), 0o644); err != nil {
+		if err := os.WriteFile(outPath, append(b, '\n'), 0o644); err != nil {
 			return err
 		}
 	}
 	if !rep.Passed {
+		os.Exit(2)
+	}
+	return nil
+}
+
+func runG2(baseRep, candRep scoreReport, outPath string) error {
+	rep := calibrate.CompareG2(baseRep.Summary, candRep.Summary, calibrate.DefaultG2Thresholds())
+
+	fmt.Printf("G2 Gate Comparison\n")
+	fmt.Printf("  baseline  : %s (%s, quality=%s)\n", baseRep.Experiment, baseRep.Dataset, baseRep.Quality)
+	fmt.Printf("  candidate : %s (%s, quality=%s)\n", candRep.Experiment, candRep.Dataset, candRep.Quality)
+	fmt.Printf("  Recall    : baseline=%s  candidate=%s\n",
+		fmtPct(baseRep.Summary.InterruptionRecall),
+		fmtPct(candRep.Summary.InterruptionRecall))
+	fmt.Printf("  FBR       : baseline=%s  candidate=%s  rel_reduction=%s\n",
+		fmtPct(baseRep.Summary.FBR),
+		fmtPct(candRep.Summary.FBR),
+		fmtPct(rep.FBRRelativeReduction))
+	fmt.Printf("  Stop P50  : baseline=%s ms  candidate=%s ms\n",
+		fmtPtr(baseRep.Summary.TimeToStopP50, "%.1f"),
+		fmtPtr(candRep.Summary.TimeToStopP50, "%.1f"))
+	fmt.Printf("  Stop P95  : baseline=%s ms  candidate=%s ms\n",
+		fmtPtr(baseRep.Summary.TimeToStopP95, "%.1f"),
+		fmtPtr(candRep.Summary.TimeToStopP95, "%.1f"))
+	fmt.Printf("  Resume    : candidate=%s\n", fmtPct(candRep.Summary.FalseInterruptResumeRate))
+	if rep.Pass {
+		fmt.Printf("  verdict   : PASS\n")
+	} else {
+		fmt.Printf("  verdict   : FAIL\n")
+		for _, r := range rep.Failures {
+			fmt.Printf("    - %s\n", r)
+		}
+	}
+
+	if outPath != "" {
+		b, err := json.MarshalIndent(rep, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(outPath, append(b, '\n'), 0o644); err != nil {
+			return err
+		}
+	}
+	if !rep.Pass {
 		os.Exit(2)
 	}
 	return nil

@@ -186,3 +186,31 @@ func TestInferenceConfigAndPredictor(t *testing.T) {
 		t.Fatalf("configured socket should construct predictor, got (%v, %v)", pred, err)
 	}
 }
+
+func TestProfilePresetsAndExplicitOverride(t *testing.T) {
+	env := baseEnv()
+	env["VOXFLOW_PROFILE"] = "patient"
+	cfg, err := Load("", mapGetter(env))
+	if err != nil {
+		t.Fatalf("Load patient profile failed: %v", err)
+	}
+	if cfg.Endpoint.WMaxMs != 1600 || cfg.BargeIn.DLongMs != 750 {
+		t.Fatalf("patient profile mismatch: endpoint=%+v barge=%+v", cfg.Endpoint, cfg.BargeIn)
+	}
+
+	// Explicit env override still takes precedence over profile.
+	env["VOXFLOW_W_MAX_MS"] = "1400"
+	cfg, err = Load("", mapGetter(env))
+	if err != nil {
+		t.Fatalf("Load patient + override failed: %v", err)
+	}
+	if cfg.Endpoint.WMaxMs != 1400 {
+		t.Fatalf("explicit override lost: WMaxMs=%d, want 1400", cfg.Endpoint.WMaxMs)
+	}
+
+	// Unknown profile must fail fast.
+	env["VOXFLOW_PROFILE"] = "turbo_unknown"
+	if _, err := Load("", mapGetter(env)); err == nil {
+		t.Fatal("expected error for unknown VOXFLOW_PROFILE")
+	}
+}

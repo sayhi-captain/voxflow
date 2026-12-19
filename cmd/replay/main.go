@@ -15,6 +15,7 @@ import (
 
 	"github.com/sayhi-captain/voxflow/eval/dataset"
 	"github.com/sayhi-captain/voxflow/eval/scorers"
+	"github.com/sayhi-captain/voxflow/internal/arbiter"
 	"github.com/sayhi-captain/voxflow/internal/audio"
 	"github.com/sayhi-captain/voxflow/internal/experiment"
 	"github.com/sayhi-captain/voxflow/internal/inference"
@@ -49,7 +50,8 @@ func run() error {
 		fixedMs        = flag.Int("fixed-ms", 0, "override endpoint.fixed_silence_ms")
 		vadStrategy    = flag.String("vad-strategy", vad.StrategyEnergy, "VAD strategy (energy|silero)")
 		sileroModel    = flag.String("silero-model", "", "path to Silero v5 ONNX model when -vad-strategy=silero")
-		inferSock      = flag.String("infer-sock", "", "inference worker UDS path or host:port for dynamic_prob")
+		bargeStrategy  = flag.String("barge-strategy", "", "override barge-in strategy (disabled|vad_only|two_stage)")
+		inferSock      = flag.String("infer-sock", "", "inference worker UDS path or host:port for dynamic_prob / backchannel")
 		inferTimeoutMs = flag.Int("infer-timeout-ms", 150, "per-request inference deadline in ms")
 		asrDir         = flag.String("asr-dir", "", "optional directory of <id>.asr.json deterministic ASR transcripts")
 		useAnnASR      = flag.Bool("ann-asr", false, "derive deterministic ReplayASR events from annotation span transcripts when no <id>.asr.json exists")
@@ -88,7 +90,10 @@ func run() error {
 		return err
 	}
 
-	var predictor provider.TurnPredictor
+	var (
+		predictor   provider.TurnPredictor
+		backchannel provider.BackchannelClassifier
+	)
 	if *inferSock != "" {
 		cli, err := inference.NewClient(inference.Config{
 			Address:      *inferSock,
@@ -99,6 +104,12 @@ func run() error {
 			return err
 		}
 		predictor = cli
+		backchannel = cli
+	}
+	var bargeCfg arbiter.BargeConfig
+	if *bargeStrategy != "" {
+		bargeCfg = arbiter.DefaultBargeConfig()
+		bargeCfg.Strategy = *bargeStrategy
 	}
 
 	ds, err := dataset.LoadManifest(*dsPath)
@@ -154,6 +165,8 @@ func run() error {
 			VADStrategy:     *vadStrategy,
 			SileroModelPath: *sileroModel,
 			Predictor:       predictor,
+			Backchannel:     backchannel,
+			BargeCfg:        bargeCfg,
 		})
 		if err != nil {
 			return fmt.Errorf("%s: %w", it.ID, err)
@@ -258,4 +271,9 @@ func printSummary(cfg experiment.Config, ds *dataset.Manifest, s scorers.Summary
 	fmt.Printf("Response gap       P50 %s ms   P95 %s ms  (%d eot, %d unanswered)\n",
 		f(s.ResponseGapP50, "%.1f"), f(s.ResponseGapP95, "%.1f"), s.EOTSpans, s.NoResponse)
 	fmt.Printf("Excess wait        P50 %s ms   P95 %s ms\n", f(s.ExcessWaitP50, "%.1f"), f(s.ExcessWaitP95, "%.1f"))
+	if s.InterruptSpans > 0 || s.QuietSpans > 0 {
+		fmt.Printf("Interruption recall %s  (%d interrupt spans)\n", f(s.InterruptionRecall, "%.3f"), s.InterruptSpans)
+		fmt.Printf("False barge-in FBR %s  (%d quiet/backchannel spans)\n", f(s.FBR, "%.3f"), s.QuietSpans)
+		fmt.Printf("Time-to-stop       P50 %s ms   P95 %s ms\n", f(s.TimeToStopP50, "%.1f"), f(s.TimeToStopP95, "%.1f"))
+	}
 }

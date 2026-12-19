@@ -148,3 +148,25 @@ func TestClientPredictTurnDropsResultWhenContextCancelled(t *testing.T) {
 	case <-time.After(30 * time.Millisecond):
 	}
 }
+
+func TestClientCalibrateTimeout(t *testing.T) {
+	hc := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return jsonResp(http.StatusOK, `{"ok":true,"detail":"ready","warmup_ms":250,"cpu_cores":4}`), nil
+		}),
+	}
+	c, err := NewClient(Config{Address: "/run/voice/infer.sock", HTTPClient: hc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, h, err := c.CalibrateTimeout(context.Background())
+	if err != nil {
+		t.Fatalf("CalibrateTimeout err = %v", err)
+	}
+	if h.WarmupMs != 250 || h.CPUCores != 4 {
+		t.Fatalf("health = %+v", h)
+	}
+	if got != 750*time.Millisecond || c.Timeout() != 750*time.Millisecond {
+		t.Fatalf("calibrated timeout = %v, want 750ms", got)
+	}
+}

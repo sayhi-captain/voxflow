@@ -48,8 +48,7 @@ node_modules/
 Thumbs.db
 
 # Downloaded ONNX weights & external benchmark datasets
-/models/*.onnx
-/models/*.part
+/models/
 /eval/datasets/eot-bench/
 
 # Python bytecode

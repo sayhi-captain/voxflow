@@ -171,10 +171,12 @@ type BargeArbiter struct {
 	interruptible  bool
 
 	// Echo gate energy tracking (dBFS)
-	lastMicDB   float64
+	lastMicDB    float64
 	hasMicEnergy bool
-	lastRefDB   float64
+	lastRefDB    float64
 	hasRefEnergy bool
+	noiseFloorDB float64
+	noiseFrames  int
 
 	// Active overlap tracking
 	onsetActive       bool
@@ -212,6 +214,23 @@ func NewBargeArbiter(cfg BargeConfig) (*BargeArbiter, error) {
 func (b *BargeArbiter) Config() BargeConfig { return b.cfg }
 func (b *BargeArbiter) Strategy() string    { return b.cfg.Strategy }
 func (b *BargeArbiter) Enabled() bool       { return b != nil && b.cfg.Strategy != BargeDisabled }
+
+// SetAdaptiveTuning updates DLongMs and BCThreshold dynamically for the active session.
+func (b *BargeArbiter) SetAdaptiveTuning(dLongMs int, bcThreshold float64) {
+	if b == nil {
+		return
+	}
+	if dLongMs > 0 {
+		if dLongMs < b.cfg.OnsetGateMs {
+			dLongMs = b.cfg.OnsetGateMs
+		}
+		b.cfg.DLongMs = dLongMs
+		b.dLongSamples = clock.MsToSamples(int64(dLongMs))
+	}
+	if bcThreshold > 0 && bcThreshold <= 1 {
+		b.cfg.BCThreshold = bcThreshold
+	}
+}
 
 // AcceptingASR reports whether an echo-clean user speech onset is currently
 // active during agent playback, gating out stale trailing ASR from prior turns.
@@ -251,13 +270,29 @@ func (b *BargeArbiter) ResetPending() {
 	b.echoBlockedActive = false
 }
 
-// OnMicBlock updates recent microphone block energy (dBFS) for the EchoGate.
+// OnMicBlock updates recent microphone block energy (dBFS) and the online
+// ambient noise-floor estimate for the EchoGate.
 func (b *BargeArbiter) OnMicBlock(pcm []int16) {
 	if len(pcm) == 0 {
 		return
 	}
-	b.lastMicDB = blockRMSdBFS(pcm)
+	db := blockRMSdBFS(pcm)
+	b.lastMicDB = db
 	b.hasMicEnergy = true
+
+	// Track ambient background noise floor strictly from quiet silence frames
+	// (below -36 dBFS when neither user nor agent is active) so normal user
+	// speech can never pollute the floor and block barge-in.
+	if !b.onsetActive && (!b.hasRefEnergy || b.lastRefDB < -35.0) && db < -36.0 {
+		clamped := math.Max(-65.0, math.Min(-36.0, db))
+		if b.noiseFrames == 0 {
+			b.noiseFloorDB = clamped
+			b.noiseFrames = 1
+		} else {
+			b.noiseFloorDB = 0.95*b.noiseFloorDB + 0.05*clamped
+			b.noiseFrames++
+		}
+	}
 }
 
 // OnAgentAudio updates recent outbound agent PCM energy (dBFS) for the EchoGate.
@@ -285,11 +320,26 @@ func blockRMSdBFS(pcm []int16) float64 {
 	return 20.0 * math.Log10(rms)
 }
 
+func (b *BargeArbiter) effectiveEchoFloorDB() float64 {
+	floor := b.cfg.EchoEnergyFloorDB
+	if b.noiseFrames < 10 {
+		return floor
+	}
+	// Quiet headset/room: allow softer speech while keeping a safe -38 dBFS floor.
+	// Never raise above cfg.EchoEnergyFloorDB so normal speech is never blocked.
+	if b.noiseFloorDB < -48.0 {
+		if quietFloor := math.Max(-38.0, b.noiseFloorDB+14.0); quietFloor < floor {
+			return quietFloor
+		}
+	}
+	return floor
+}
+
 func (b *BargeArbiter) isEchoSuspected(now int64) (bool, string) {
 	if b.aecWarmupSamples > 0 && now-b.sessionStartTs < b.aecWarmupSamples {
 		return true, "aec_warmup"
 	}
-	if b.hasMicEnergy && b.lastMicDB < b.cfg.EchoEnergyFloorDB {
+	if b.hasMicEnergy && b.lastMicDB < b.effectiveEchoFloorDB() {
 		return true, "below_energy_floor"
 	}
 	// If agent is playing loudly and mic level is much weaker (> 14 dB below ref),

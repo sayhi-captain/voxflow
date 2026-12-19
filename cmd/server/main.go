@@ -23,6 +23,7 @@ import (
 
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/config"
+	"github.com/sayhi-captain/voxflow/internal/inference"
 	"github.com/sayhi-captain/voxflow/internal/live"
 	"github.com/sayhi-captain/voxflow/internal/pacer"
 	"github.com/sayhi-captain/voxflow/internal/provider"
@@ -87,6 +88,15 @@ func run() error {
 	predictor, err := cfg.NewTurnPredictor()
 	if err != nil {
 		return err
+	}
+	if cli, ok := predictor.(*inference.Client); ok && cfg.Inference.TimeoutMs <= 0 {
+		if timeout, h, hErr := cli.CalibrateTimeout(ctx); hErr == nil {
+			log.LogAttrs(ctx, slog.LevelInfo, "infer_timeout_calibrated",
+				slog.Int("cpu_cores", h.CPUCores),
+				slog.Uint64("warmup_ms", uint64(h.WarmupMs)),
+				slog.Int64("timeout_ms", timeout.Milliseconds()),
+			)
+		}
 	}
 	var backchannel provider.BackchannelClassifier
 	if bc, ok := predictor.(provider.BackchannelClassifier); ok {

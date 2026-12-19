@@ -10,6 +10,7 @@
     "log_format": "text"
   },
   "session": {
+    "profile": "balanced",
     "default_language": "en-US",
     "max_history": 24,
     "post_playback_echo_guard_ms": 700,
@@ -49,15 +50,15 @@
   },
   "barge_in": {
     "strategy": "two_stage",
-    "onset_gate_ms": 150,
-    "d_verify_ms": 300,
-    "d_long_ms": 1200,
-    "false_interrupt_resume_ms": 600,
+    "onset_gate_ms": 80,
+    "d_verify_ms": 250,
+    "d_long_ms": 500,
+    "false_interrupt_resume_ms": 500,
     "boundary_start_ms": 500,
     "boundary_end_ms": 800,
     "aec_warmup_ms": 0,
     "bc_threshold": 0.75,
-    "duck_gain": 0.15,
+    "duck_gain": 0.02,
     "duck_ramp_ms": 20,
     "fade_out_ms": 10
   },
@@ -85,7 +86,7 @@
   },
   "inference": {
     "socket_path": "/run/voice/infer.sock",
-    "timeout_ms": 150,
+    "timeout_ms": 0,
     "model": "",
     "model_version": ""
   }

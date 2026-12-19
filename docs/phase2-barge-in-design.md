@@ -190,9 +190,9 @@ flowchart LR
 
 ## 5. 分阶段实施路线（Vertical Slices）
 
-| Slice | 核心范围 | 主要改动文件 | 阶段验收标准 |
-| :--- | :--- | :--- | :--- |
-| **Slice 2.1** | 内核硬打断 + 淡出 Flush + 协议打通（纯 VAD 基线） | `internal/session/session.go`, `internal/live/live.go`, `web/player-worklet.js`, `web/app.js` | 实时通话随时开口即停，无爆音、首字不丢；建立纯 VAD 打断基线 |
-| **Slice 2.2** | 两阶段软暂停 + `ClassifyBackchannel` + 误打断恢复 | `internal/arbiter/barge.go`, `internal/inference/client.go`, `inference-worker/server.py`, `internal/session/session.go`, `internal/config/config.go` | `"嗯嗯/好的"` 与咳嗽触发 Duck 后自动恢复；`"等一下"` 与持续抢话即时硬打断 |
-| **Slice 2.3** | 上下文精确截断 + 双工仿真回放 + G2 校准 | `internal/session/session.go`, `internal/replay/`, `eval/scorers/scorers.go`, `eval/calibrate/`, `scripts/` | 离线双工集跑出 `VAD-only` vs `Two-Stage + Backchannel` 对比并满足 G2 门禁 |
-| **Slice 2.4** | 传输层抽象与 Pion WebRTC 接入 | `internal/transport/`, `internal/live/`, `web/` | 浏览器通过 WebRTC（Opus 20ms + 原生 AEC3）完成全双工通话与延迟回归 |
+| Slice | 核心范围 | 主要改动文件 | 阶段验收标准 | 当前状态 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Slice 2.1** | 内核硬打断 + 淡出 Flush + 协议打通（纯 VAD 基线） | `internal/session/barge.go`, `internal/live/live.go`, `web/player-worklet.js`, `web/app.js` | 实时通话随时开口即停，无爆音、首字不丢；建立纯 VAD 打断基线 | **已完成** |
+| **Slice 2.2** | 两阶段软暂停 + `ClassifyBackchannel` + 误打断恢复 | `internal/arbiter/barge.go`, `internal/inference/client.go`, `inference-worker/server.py`, `internal/session/barge.go`, `internal/config/config.go` | `"嗯嗯/好的"` 与咳嗽触发 Duck 后自动恢复；`"等一下"` 与持续抢话即时硬打断 | **已完成**（端到端实测通过） |
+| **Slice 2.3** | 上下文精确截断 + 双工仿真回放 + G2 校准 | `internal/session/barge.go`, `eval/scorers/scorers.go`, `eval/calibrate/g2.go`, `cmd/replay/main.go`, `cmd/calibrate/main.go` | 离线双工集跑出 `VAD-only` vs `Two-Stage + Backchannel` 对比并满足 G2 门禁 | **已完成（G2 PASS：Recall 100%，FBR 0.0%，Stop P50 136 ms / P95 200 ms）** |
+| **Slice 2.4** | 传输层抽象与 Pion WebRTC 接入 | `internal/rtc/`, `internal/live/transport.go`, `web/app.js` | 浏览器通过 WebRTC（Opus 20ms + 原生 AEC3）完成全双工通话与延迟回归 | **已完成**（端到端实测通过） |
