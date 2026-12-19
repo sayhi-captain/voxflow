@@ -52,3 +52,35 @@ func NewNullASR() *NullASR { return &NullASR{ch: make(chan ASRResult)} }
 func (*NullASR) Push([]byte, int64) error       { return nil }
 func (*NullASR) Finalize(context.Context) error { return nil }
 func (n *NullASR) Results() <-chan ASRResult    { return n.ch }
+
+// MockTurnPredictor returns a deterministic EOU probability after Latency on
+// the injected Clock (used by virtual-clock tests and offline replay).
+type MockTurnPredictor struct {
+	Clock   clock.Clock
+	Latency time.Duration
+	// Fn, if non-nil, computes the TurnResult for each request; otherwise Prob
+	// is returned with ModelVersion "mock".
+	Fn   func(TurnRequest) TurnResult
+	Prob float64
+}
+
+func (m *MockTurnPredictor) PredictTurn(ctx context.Context, req TurnRequest, sink func(TurnResult)) error {
+	t := m.Clock.AfterFunc(m.Latency, func() {
+		if ctx.Err() != nil {
+			return
+		}
+		var res TurnResult
+		if m.Fn != nil {
+			res = m.Fn(req)
+		} else {
+			res = TurnResult{
+				EOUProb:      m.Prob,
+				ModelVersion: "mock",
+				InferMs:      uint32(m.Latency.Milliseconds()),
+			}
+		}
+		sink(res)
+	})
+	context.AfterFunc(ctx, func() { t.Stop() })
+	return nil
+}

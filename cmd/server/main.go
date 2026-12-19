@@ -25,9 +25,11 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/config"
 	"github.com/sayhi-captain/voxflow/internal/live"
 	"github.com/sayhi-captain/voxflow/internal/pacer"
+	"github.com/sayhi-captain/voxflow/internal/provider"
 	"github.com/sayhi-captain/voxflow/internal/provider/cartesia"
 	"github.com/sayhi-captain/voxflow/internal/provider/deepgram"
 	"github.com/sayhi-captain/voxflow/internal/provider/openai"
+	"github.com/sayhi-captain/voxflow/internal/rtc"
 	"github.com/sayhi-captain/voxflow/internal/session"
 	"github.com/sayhi-captain/voxflow/web"
 )
@@ -82,6 +84,19 @@ func run() error {
 	}
 	defer tts.Close()
 
+	predictor, err := cfg.NewTurnPredictor()
+	if err != nil {
+		return err
+	}
+	var backchannel provider.BackchannelClassifier
+	if bc, ok := predictor.(provider.BackchannelClassifier); ok {
+		backchannel = bc
+	} else if strings.TrimSpace(cfg.Inference.SocketPath) != "" {
+		if ic, icErr := cfg.NewInferenceClient(); icErr == nil {
+			backchannel = ic
+		}
+	}
+
 	pc := clock.NewReal()
 	pw := pacer.New()
 	go pw.Run(ctx, pc)
@@ -89,7 +104,7 @@ func run() error {
 	caps := session.Capabilities{
 		VAD:      cfg.VAD.Strategy,
 		Endpoint: cfg.Endpoint.Strategy,
-		BargeIn:  "disabled",
+		BargeIn:  cfg.BargeIn.Strategy,
 		Intent:   "direct_llm",
 		ASR:      "deepgram/" + cfg.ASR.Model,
 		LLM:      string(llm.Dialect()) + "/" + cfg.LLM.Model,
@@ -105,6 +120,9 @@ func run() error {
 		TTS:                     tts,
 		NewVADModel:             cfg.NewVADModel,
 		NewEndpoint:             cfg.NewEndpoint,
+		Predictor:               predictor,
+		Backchannel:             backchannel,
+		BargeCfg:                cfg.BargeConfig(),
 		Capabilities:            caps,
 		ChunkerCfg:              cfg.ChunkerCfg(),
 		MaxHistory:              cfg.Session.MaxHistory,
@@ -123,7 +141,18 @@ func run() error {
 		return err
 	}
 
-	return serveHTTP(ctx, cfg, srv, log, caps, llm.Dialect())
+	rtcSrv, err := rtc.NewServer(srv, rtc.Config{
+		Port:       cfg.WebRTC.Port,
+		NAT1To1IP:  cfg.WebRTC.NAT1To1IP,
+		ICEServers: cfg.WebRTC.ICEServers,
+		Log:        log,
+	})
+	if err != nil {
+		return err
+	}
+	defer rtcSrv.Close()
+
+	return serveHTTP(ctx, cfg, srv, rtcSrv, log, caps, llm.Dialect())
 }
 
 func initProviders(ctx context.Context, cfg config.Config, log *slog.Logger) (*openai.LLM, *cartesia.TTS, error) {
@@ -203,7 +232,7 @@ func logLLMTiming(ctx context.Context, log *slog.Logger, t openai.Timing) {
 	log.LogAttrs(ctx, lvl, "llm_timing", attrs...)
 }
 
-func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, log *slog.Logger, caps session.Capabilities, dialect openai.Dialect) error {
+func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, rtcSrv *rtc.Server, log *slog.Logger, caps session.Capabilities, dialect openai.Dialect) error {
 	static, err := fs.Sub(web.FS, ".")
 	if err != nil {
 		return err
@@ -211,6 +240,7 @@ func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, log *sl
 	mux := http.NewServeMux()
 	mux.Handle("/", http.FileServer(http.FS(static)))
 	mux.HandleFunc("/ws", srv.ServeWS)
+	mux.HandleFunc("/rtc/offer", rtcSrv.ServeOffer)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
 
 	host, _, _ := net.SplitHostPort(cfg.Server.Addr)
@@ -228,7 +258,7 @@ func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, log *sl
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServe() }()
-	logListening(ctx, log, cfg, caps, dialect)
+	logListening(ctx, log, cfg, rtcSrv, caps, dialect)
 
 	select {
 	case err := <-errc:
@@ -243,9 +273,11 @@ func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, log *sl
 	return nil
 }
 
-func logListening(ctx context.Context, log *slog.Logger, cfg config.Config, caps session.Capabilities, dialect openai.Dialect) {
+func logListening(ctx context.Context, log *slog.Logger, cfg config.Config, rtcSrv *rtc.Server, caps session.Capabilities, dialect openai.Dialect) {
 	log.LogAttrs(ctx, slog.LevelInfo, "voxflow_listening",
 		slog.String("addr", cfg.Server.Addr),
+		slog.Int("webrtc_port", cfg.WebRTC.Port),
+		slog.String("webrtc_codec", rtcSrv.CodecMimeType()),
 		slog.String("vad_strategy", caps.VAD),
 		slog.String("endpoint_strategy", caps.Endpoint),
 		slog.String("barge_in_strategy", caps.BargeIn),
@@ -261,6 +293,7 @@ func logListening(ctx context.Context, log *slog.Logger, cfg config.Config, caps
 		slog.String("llm_model", cfg.LLM.Model),
 		slog.String("asr_model", cfg.ASR.Model),
 		slog.String("tts_model", cfg.TTS.Model),
+		slog.String("infer_socket", cfg.Inference.SocketPath),
 		slog.String("config_hash", cfg.ExperimentConfig().Hash()),
 		slog.Int("max_calls", cfg.Server.MaxCalls),
 	)

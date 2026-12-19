@@ -46,3 +46,12 @@ node_modules/
 .DS_Store
 ._*
 Thumbs.db
+
+# Downloaded ONNX weights & external benchmark datasets
+/models/*.onnx
+/models/*.part
+/eval/datasets/eot-bench/
+
+# Python bytecode
+__pycache__/
+*.py[cod]

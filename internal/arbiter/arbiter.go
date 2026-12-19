@@ -1,10 +1,11 @@
 // Package arbiter holds the endpointing (Layer 1) policies. Phase 0 provides
 // the fixed-silence baseline (design 4.4 arm `fixed`); live calls can layer
-// strategy-driven dynamic silence adjustments (local lexical rules today,
-// Smart Turn model worker in Phase 1) behind the same Endpoint seam.
+// strategy-driven dynamic silence adjustments (local lexical rules in Phase 0+,
+// probability-driven W(p) via dynamic_prob in Phase 1) behind the same Endpoint seam.
 package arbiter
 
 import (
+	"math"
 	"strings"
 	"unicode"
 )
@@ -32,6 +33,27 @@ type Endpoint interface {
 // adjust their silence window using partial/final ASR text.
 type TextAware interface {
 	OnText(text string)
+}
+
+// ProbAware is an optional interface implemented by Endpoint policies that
+// compute their silence window W(p) from an asynchronous EOU probability
+// prediction (Phase 1 dynamic_prob arm).
+type ProbAware interface {
+	OnEOUProb(p float64, turnID uint64, atSamples int64)
+}
+
+// SignalSnapshot summarizes the policy's current endpointing classification
+// and active silence window for low-frequency control-plane telemetry.
+type SignalSnapshot struct {
+	TurnKind      string
+	DigitMode     bool
+	WindowSamples int64
+}
+
+// SignalObserver is an optional interface implemented by Endpoint policies
+// that expose their current classification state without extra computation.
+type SignalObserver interface {
+	Signals() SignalSnapshot
 }
 
 // Fixed commits once silence since the acoustic speech end reaches a fixed
@@ -69,6 +91,11 @@ func (f *Fixed) Tick(now int64) Decision {
 	return Decision{Commit: true, SpeechEndTs: f.endTs, SilenceSamples: sil}
 }
 
+// Signals implements SignalObserver.
+func (f *Fixed) Signals() SignalSnapshot {
+	return SignalSnapshot{TurnKind: TurnNeutral.String(), WindowSamples: f.window}
+}
+
 // Dynamic wraps a baseline silence window (e.g. 750 ms) with a pluggable
 // TurnClassifier strategy:
 //   - TurnHesitation relaxes the window to hesitationWindow (e.g. 1200 ms).
@@ -79,10 +106,11 @@ type Dynamic struct {
 	terminalWindow   int64
 	classifier       TurnClassifier
 
-	speech bool
-	armed  bool
-	endTs  int64
-	text   string
+	speech   bool
+	armed    bool
+	endTs    int64
+	text     string
+	lastKind TurnKind
 }
 
 // NewDynamic constructs a Dynamic endpoint policy using the default local
@@ -124,17 +152,25 @@ func (d *Dynamic) OnSpeechEnd(ts int64) {
 // OnText updates the latest candidate transcript for the current turn.
 func (d *Dynamic) OnText(text string) {
 	d.text = text
+	d.lastKind, _ = d.classifier.Classify(text)
 }
 
 func (d *Dynamic) activeWindow() int64 {
-	kind, _ := d.classifier.Classify(d.text)
-	switch kind {
+	switch d.lastKind {
 	case TurnTerminal:
 		return d.terminalWindow
 	case TurnHesitation:
 		return d.hesitationWindow
 	default:
 		return d.baseWindow
+	}
+}
+
+// Signals implements SignalObserver.
+func (d *Dynamic) Signals() SignalSnapshot {
+	return SignalSnapshot{
+		TurnKind:      d.lastKind.String(),
+		WindowSamples: d.activeWindow(),
 	}
 }
 
@@ -148,7 +184,260 @@ func (d *Dynamic) Tick(now int64) Decision {
 	}
 	d.armed = false
 	d.text = ""
+	d.lastKind = TurnNeutral
 	return Decision{Commit: true, SpeechEndTs: d.endTs, SilenceSamples: sil}
+}
+
+// DynamicProbConfig parameterizes the Phase 1 dynamic_prob endpoint policy.
+type DynamicProbConfig struct {
+	// FallbackSamples is used before a prediction arrives or if prediction degrades.
+	FallbackSamples int64
+	// WMinSamples is the shortest silence window (when p >= PHi).
+	WMinSamples int64
+	// WMaxSamples is the longest silence window (when p <= PLo) for normal turns.
+	WMaxSamples int64
+	// WMaxDigitSamples extends WMax during digit/code/phone-number dictation
+	// (design Appendix B w_max_digit_ms, default 2500 ms).
+	WMaxDigitSamples int64
+	// TerminalSamples caps the silence window when Classifier marks the
+	// utterance as TurnTerminal (e.g. short farewells where audio-only EOU
+	// confidence is low). Disabled when <= 0 or Classifier is nil.
+	TerminalSamples int64
+	// PHi and PLo bound the linear mapping from EOU probability p to W(p).
+	PHi float64
+	PLo float64
+	// Classifier is an optional pluggable TurnClassifier seam (lexical rules
+	// in Phase 1; replaceable by a local or remote model classifier without
+	// changing DynamicProb).
+	Classifier TurnClassifier
+}
+
+// DynamicProb maps asynchronous EOU probability predictions p to a silence
+// window W(p) in [WMinSamples, WMaxSamples] (or up to WMaxDigitSamples during
+// digit dictation). W(p) is computed when OnEOUProb arrives (or when text
+// classification changes after a prediction) rather than recomputed on every
+// 32 ms Tick.
+type DynamicProb struct {
+	cfg    DynamicProbConfig
+	window int64
+
+	speech       bool
+	armed        bool
+	endTs        int64
+	hasProb      bool
+	probTurn     uint64
+	probAt       int64
+	lastProb     float64
+	digitMode    bool
+	terminalMode bool
+	lastKind     TurnKind
+}
+
+var (
+	_ Endpoint       = (*DynamicProb)(nil)
+	_ ProbAware      = (*DynamicProb)(nil)
+	_ TextAware      = (*DynamicProb)(nil)
+	_ SignalObserver = (*DynamicProb)(nil)
+)
+
+// NewDynamicProb constructs a DynamicProb policy with validated defaults.
+func NewDynamicProb(cfg DynamicProbConfig) *DynamicProb {
+	if cfg.FallbackSamples <= 0 {
+		cfg.FallbackSamples = 8000 // 500 ms @ 16 kHz
+	}
+	if cfg.WMinSamples <= 0 {
+		cfg.WMinSamples = 3200 // 200 ms @ 16 kHz
+	}
+	if cfg.WMaxSamples <= 0 {
+		cfg.WMaxSamples = 24000 // 1500 ms @ 16 kHz
+	}
+	if cfg.WMaxSamples < cfg.WMinSamples {
+		cfg.WMaxSamples = cfg.WMinSamples
+	}
+	if cfg.WMaxDigitSamples <= 0 {
+		cfg.WMaxDigitSamples = 40000 // 2500 ms @ 16 kHz
+	}
+	if cfg.WMaxDigitSamples < cfg.WMaxSamples {
+		cfg.WMaxDigitSamples = cfg.WMaxSamples
+	}
+	if cfg.TerminalSamples > 0 && cfg.TerminalSamples < cfg.WMinSamples {
+		cfg.TerminalSamples = cfg.WMinSamples
+	}
+	if cfg.PHi <= 0 || cfg.PHi > 1 {
+		cfg.PHi = 0.8
+	}
+	if cfg.PLo < 0 || cfg.PLo >= cfg.PHi {
+		cfg.PLo = 0.3
+		if cfg.PLo >= cfg.PHi {
+			cfg.PLo = cfg.PHi / 2
+		}
+	}
+	return &DynamicProb{
+		cfg:    cfg,
+		window: cfg.FallbackSamples,
+	}
+}
+
+func (d *DynamicProb) OnSpeechStart(int64) {
+	d.speech = true
+	d.armed = false
+	d.hasProb = false
+	d.window = d.fallbackWindow()
+}
+
+func (d *DynamicProb) OnSpeechEnd(ts int64) {
+	d.speech = false
+	d.armed = true
+	d.endTs = ts
+	d.hasProb = false
+	d.window = d.fallbackWindow()
+}
+
+// OnText tracks digit/code dictation (extending WMax to WMaxDigitSamples) and
+// terminal turn classification (capping the silence window at TerminalSamples
+// via the pluggable TurnClassifier seam).
+func (d *DynamicProb) OnText(text string) {
+	nextDigit := isDigitDictation(text)
+	nextKind := TurnNeutral
+	if d.cfg.Classifier != nil {
+		nextKind, _ = d.cfg.Classifier.Classify(text)
+	}
+	nextTerminal := !nextDigit && d.cfg.TerminalSamples > 0 && nextKind == TurnTerminal
+	d.lastKind = nextKind
+	if nextDigit == d.digitMode && nextTerminal == d.terminalMode {
+		return
+	}
+	d.digitMode = nextDigit
+	d.terminalMode = nextTerminal
+	if d.armed && !d.speech {
+		if d.hasProb {
+			d.window = d.windowForProb(d.lastProb)
+		} else {
+			d.window = d.fallbackWindow()
+		}
+	}
+}
+
+// OnEOUProb updates the cached silence window W(p) when a TurnPredictor
+// result arrives. Stale predictions (older turn or earlier sample clock within
+// the same turn) and non-finite probabilities are ignored.
+func (d *DynamicProb) OnEOUProb(p float64, turnID uint64, atSamples int64) {
+	if math.IsNaN(p) || math.IsInf(p, 0) {
+		return
+	}
+	if !d.armed || d.speech {
+		return
+	}
+	if d.hasProb && (turnID < d.probTurn || (turnID == d.probTurn && atSamples < d.probAt)) {
+		return
+	}
+	d.lastProb = p
+	d.window = d.windowForProb(p)
+	d.hasProb = true
+	d.probTurn = turnID
+	d.probAt = atSamples
+}
+
+// Window returns the currently active silence window in samples.
+func (d *DynamicProb) Window() int64 { return d.window }
+
+// Signals implements SignalObserver.
+func (d *DynamicProb) Signals() SignalSnapshot {
+	return SignalSnapshot{
+		TurnKind:      d.lastKind.String(),
+		DigitMode:     d.digitMode,
+		WindowSamples: d.window,
+	}
+}
+
+func (d *DynamicProb) fallbackWindow() int64 {
+	w := d.cfg.FallbackSamples
+	if d.terminalMode && d.cfg.TerminalSamples > 0 && w > d.cfg.TerminalSamples {
+		return d.cfg.TerminalSamples
+	}
+	return w
+}
+
+func (d *DynamicProb) windowForProb(p float64) int64 {
+	var w int64
+	if p >= d.cfg.PHi {
+		w = d.cfg.WMinSamples
+	} else {
+		wMax := d.cfg.WMaxSamples
+		if d.digitMode {
+			wMax = d.cfg.WMaxDigitSamples
+		}
+		if p <= d.cfg.PLo {
+			w = wMax
+		} else {
+			ratio := (p - d.cfg.PLo) / (d.cfg.PHi - d.cfg.PLo)
+			span := float64(wMax - d.cfg.WMinSamples)
+			w = wMax - int64(math.Round(ratio*span))
+		}
+	}
+	if d.terminalMode && d.cfg.TerminalSamples > 0 && w > d.cfg.TerminalSamples {
+		return d.cfg.TerminalSamples
+	}
+	return w
+}
+
+func (d *DynamicProb) Tick(now int64) Decision {
+	if !d.armed || d.speech {
+		return Decision{}
+	}
+	sil := now - d.endTs
+	if sil < d.window {
+		return Decision{}
+	}
+	d.armed = false
+	d.hasProb = false
+	d.digitMode = false
+	d.terminalMode = false
+	d.lastKind = TurnNeutral
+	return Decision{Commit: true, SpeechEndTs: d.endTs, SilenceSamples: sil}
+}
+
+// isDigitDictation detects active digit/phone/verification-code dictation in
+// Chinese or English so mid-sequence pauses receive the extended w_max_digit_ms window.
+func isDigitDictation(text string) bool {
+	norm := normalizeText(text)
+	if norm == "" {
+		return false
+	}
+	for _, kw := range []string{"手机号", "电话号", "验证码", "尾号", "卡号", "订单号", "工号", "身份证", "phone number", "verification code", "order number"} {
+		if strings.Contains(norm, kw) {
+			return true
+		}
+	}
+	runes := []rune(norm)
+	digits := 0
+	for i := len(runes) - 1; i >= 0; i-- {
+		r := runes[i]
+		if r == ' ' {
+			continue
+		}
+		if isSpokenDigit(r) {
+			digits++
+			if digits >= 2 {
+				return true
+			}
+		} else {
+			break
+		}
+	}
+	return false
+}
+
+func isSpokenDigit(r rune) bool {
+	if r >= '0' && r <= '9' {
+		return true
+	}
+	switch r {
+	case '零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '幺', '两', '〇':
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizeText(s string) string {

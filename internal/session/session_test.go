@@ -1,6 +1,11 @@
 package session
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -250,5 +255,223 @@ func TestSpeechDuringAgentCarriesOverToNextTurn(t *testing.T) {
 	n := telemetry.Count(r.tl.Events(), telemetry.TTSFirstAudio)
 	if n != 2 {
 		t.Fatalf("replies = %d, want 2 (second answers the carried-over speech)", n)
+	}
+}
+
+func TestAsyncTurnPredictorUpdatesDynamicProb(t *testing.T) {
+	t.Run("low_prob_extends_to_wmax", func(t *testing.T) {
+		cfg := experiment.Default()
+		cfg.Endpoint.Arm = experiment.ArmDynamicProb
+		clk := clock.NewVirtual()
+		tl := telemetry.NewTimeline()
+		pred := &provider.MockTurnPredictor{
+			Clock:   clk,
+			Latency: 40 * time.Millisecond,
+			Prob:    0.1, // <= p_lo (0.3) -> w_max (1500 ms)
+		}
+		policy := arbiter.NewDynamicProb(arbiter.DynamicProbConfig{
+			FallbackSamples: clock.MsToSamples(int64(cfg.Endpoint.FixedSilenceMs)),
+			WMinSamples:     clock.MsToSamples(int64(cfg.Endpoint.WMinMs)),
+			WMaxSamples:     clock.MsToSamples(int64(cfg.Endpoint.WMaxMs)),
+			PHi:             cfg.Endpoint.PHi,
+			PLo:             cfg.Endpoint.PLo,
+		})
+		s := New(Deps{
+			ID: 1, Clock: clk, Cfg: cfg, Policy: policy,
+			ASR:       provider.NewNullASR(),
+			Predictor: pred,
+			LLM:       &provider.MockLLM{Clock: clk, FirstChunkIn: 5 * time.Millisecond, Reply: "ok"},
+			TTS:       &provider.MockTTS{Clock: clk, TTFB: 10 * time.Millisecond, ReplyDurMs: 500},
+			Rec:       tl,
+		})
+		s.Start(nil)
+		r := &rig{clk: clk, tl: tl, s: s, cfg: cfg}
+		r.speechStart(0)
+		r.speechEnd(16000)
+		r.run(16000 + clock.MsToSamples(1000)) // past 500 ms fallback, before 1500 ms wMax
+		if _, ok := r.first(telemetry.TurnCommitted); ok {
+			t.Fatal("committed early despite low EOU prob")
+		}
+		if ev, ok := r.first(telemetry.TurnEvaluated); !ok || ev.Payload["eou_prob"] != 0.1 {
+			t.Fatalf("TurnEvaluated = %+v ok=%v", ev, ok)
+		}
+		r.run(16000 + clock.MsToSamples(1600))
+		commit, ok := r.first(telemetry.TurnCommitted)
+		if !ok {
+			t.Fatal("did not commit at wMax")
+		}
+		if commit.LatencyMs < 1500 || commit.LatencyMs > 1540 {
+			t.Fatalf("S1 = %.1f ms, want ~1500 ms", commit.LatencyMs)
+		}
+	})
+
+	t.Run("high_prob_tightens_to_wmin", func(t *testing.T) {
+		cfg := experiment.Default()
+		cfg.Endpoint.Arm = experiment.ArmDynamicProb
+		clk := clock.NewVirtual()
+		tl := telemetry.NewTimeline()
+		pred := &provider.MockTurnPredictor{
+			Clock:   clk,
+			Latency: 30 * time.Millisecond,
+			Prob:    0.95, // >= p_hi (0.8) -> w_min (200 ms)
+		}
+		policy := arbiter.NewDynamicProb(arbiter.DynamicProbConfig{
+			FallbackSamples: clock.MsToSamples(int64(cfg.Endpoint.FixedSilenceMs)),
+			WMinSamples:     clock.MsToSamples(int64(cfg.Endpoint.WMinMs)),
+			WMaxSamples:     clock.MsToSamples(int64(cfg.Endpoint.WMaxMs)),
+			PHi:             cfg.Endpoint.PHi,
+			PLo:             cfg.Endpoint.PLo,
+		})
+		s := New(Deps{
+			ID: 1, Clock: clk, Cfg: cfg, Policy: policy,
+			ASR:       provider.NewNullASR(),
+			Predictor: pred,
+			LLM:       &provider.MockLLM{Clock: clk, FirstChunkIn: 5 * time.Millisecond, Reply: "ok"},
+			TTS:       &provider.MockTTS{Clock: clk, TTFB: 10 * time.Millisecond, ReplyDurMs: 500},
+			Rec:       tl,
+		})
+		s.Start(nil)
+		r := &rig{clk: clk, tl: tl, s: s, cfg: cfg}
+		r.speechStart(0)
+		r.speechEnd(16000)
+		r.run(16000 + clock.MsToSamples(300))
+		commit, ok := r.first(telemetry.TurnCommitted)
+		if !ok {
+			t.Fatal("did not commit near wMin")
+		}
+		if commit.LatencyMs < 200 || commit.LatencyMs > 260 {
+			t.Fatalf("S1 = %.1f ms, want ~200 ms (+ quantization)", commit.LatencyMs)
+		}
+	})
+}
+
+type manualTurnPredictor struct {
+	sinks []func(provider.TurnResult)
+}
+
+func (m *manualTurnPredictor) PredictTurn(_ context.Context, _ provider.TurnRequest, sink func(provider.TurnResult)) error {
+	m.sinks = append(m.sinks, sink)
+	return nil
+}
+
+func TestStalePredictionWithinSameTurnIsDropped(t *testing.T) {
+	cfg := experiment.Default()
+	cfg.Endpoint.Arm = experiment.ArmDynamicProb
+	clk := clock.NewVirtual()
+	tl := telemetry.NewTimeline()
+	pred := &manualTurnPredictor{}
+	policy := arbiter.NewDynamicProb(arbiter.DynamicProbConfig{
+		FallbackSamples: clock.MsToSamples(int64(cfg.Endpoint.FixedSilenceMs)),
+		WMinSamples:     clock.MsToSamples(int64(cfg.Endpoint.WMinMs)),
+		WMaxSamples:     clock.MsToSamples(int64(cfg.Endpoint.WMaxMs)),
+		PHi:             cfg.Endpoint.PHi,
+		PLo:             cfg.Endpoint.PLo,
+	})
+	s := New(Deps{
+		ID: 1, Clock: clk, Cfg: cfg, Policy: policy,
+		ASR:       provider.NewNullASR(),
+		Predictor: pred,
+		LLM:       &provider.MockLLM{Clock: clk, FirstChunkIn: 5 * time.Millisecond, Reply: "ok"},
+		TTS:       &provider.MockTTS{Clock: clk, TTFB: 10 * time.Millisecond, ReplyDurMs: 500},
+		Rec:       tl,
+	})
+	s.Start(nil)
+	r := &rig{clk: clk, tl: tl, s: s, cfg: cfg}
+
+	// Pause #1 triggers prediction #1 on turn 1.
+	r.speechStart(0)
+	r.speechEnd(8000)
+	r.run(8000 + clock.MsToSamples(160))
+	if len(pred.sinks) != 1 {
+		t.Fatalf("dispatched = %d, want 1", len(pred.sinks))
+	}
+
+	// User resumes speaking and pauses again on the SAME turn 1.
+	r.speechStart(r.now)
+	pause2End := r.now + clock.MsToSamples(400)
+	r.speechEnd(pause2End)
+	r.run(pause2End + clock.MsToSamples(160))
+	if len(pred.sinks) != 2 {
+		t.Fatalf("dispatched = %d, want 2", len(pred.sinks))
+	}
+
+	// Pause #2 gets low prob (extend to 1500 ms), then stale pause #1 arrives with high prob.
+	pred.sinks[1](provider.TurnResult{EOUProb: 0.1, ModelVersion: "v1"})
+	pred.sinks[0](provider.TurnResult{EOUProb: 0.95, ModelVersion: "v1"})
+
+	r.run(pause2End + clock.MsToSamples(600))
+	if _, ok := r.first(telemetry.TurnCommitted); ok {
+		t.Fatal("stale prediction from pause #1 shortened pause #2 window")
+	}
+	if got := telemetry.Count(r.tl.Events(), telemetry.StaleDropped); got != 1 {
+		t.Fatalf("StaleDropped = %d, want 1", got)
+	}
+}
+
+func TestTurnPredictionLogsTurnEvaluatedAndDegraded(t *testing.T) {
+	cfg := experiment.Default()
+	cfg.Endpoint.Arm = experiment.ArmDynamicProb
+	clk := clock.NewVirtual()
+	tl := telemetry.NewTimeline()
+	pred := &manualTurnPredictor{}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	policy := arbiter.NewDynamicProb(arbiter.DynamicProbConfig{
+		FallbackSamples: clock.MsToSamples(int64(cfg.Endpoint.FixedSilenceMs)),
+		WMinSamples:     clock.MsToSamples(int64(cfg.Endpoint.WMinMs)),
+		WMaxSamples:     clock.MsToSamples(int64(cfg.Endpoint.WMaxMs)),
+		PHi:             cfg.Endpoint.PHi,
+		PLo:             cfg.Endpoint.PLo,
+	})
+	s := New(Deps{
+		ID: 1, Clock: clk, Cfg: cfg, Policy: policy,
+		ASR:       provider.NewNullASR(),
+		Predictor: pred,
+		LLM:       &provider.MockLLM{Clock: clk, FirstChunkIn: 5 * time.Millisecond, Reply: "ok"},
+		TTS:       &provider.MockTTS{Clock: clk, TTFB: 10 * time.Millisecond, ReplyDurMs: 500},
+		Rec:       tl,
+		Log:       logger,
+	})
+	s.Start(nil)
+	r := &rig{clk: clk, tl: tl, s: s, cfg: cfg}
+
+	// Pause #1 -> successful prediction logs turn_evaluated.
+	r.speechStart(0)
+	r.speechEnd(8000)
+	r.run(8000 + clock.MsToSamples(160))
+	if len(pred.sinks) != 1 {
+		t.Fatalf("dispatched = %d, want 1", len(pred.sinks))
+	}
+	pred.sinks[0](provider.TurnResult{
+		EOUProb:      0.8765,
+		AudioProb:    0.8,
+		TextProb:     0.9,
+		ModelVersion: "heuristic-v1",
+		InferMs:      12,
+		QueueMs:      1,
+	})
+
+	// Resume and pause #2 -> error logs inference_degraded.
+	r.speechStart(r.now)
+	pause2End := r.now + clock.MsToSamples(400)
+	r.speechEnd(pause2End)
+	r.run(pause2End + clock.MsToSamples(160))
+	if len(pred.sinks) != 2 {
+		t.Fatalf("dispatched = %d, want 2", len(pred.sinks))
+	}
+	pred.sinks[1](provider.TurnResult{Err: errors.New("deadline exceeded")})
+
+	out := logBuf.String()
+	for _, want := range []string{
+		"msg=turn_evaluated",
+		"eou_prob=0.8765",
+		"infer_ms=12",
+		"model_version=heuristic-v1",
+		"level=WARN msg=inference_degraded",
+		"component=turn_predictor",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("log missing %q:\n%s", want, out)
+		}
 	}
 }

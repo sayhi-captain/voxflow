@@ -22,6 +22,8 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/chunker"
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/experiment"
+	"github.com/sayhi-captain/voxflow/internal/inference"
+	"github.com/sayhi-captain/voxflow/internal/provider"
 	"github.com/sayhi-captain/voxflow/internal/provider/cartesia"
 	"github.com/sayhi-captain/voxflow/internal/provider/deepgram"
 	"github.com/sayhi-captain/voxflow/internal/provider/openai"
@@ -42,14 +44,39 @@ func (Secret) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 // Config is the complete runtime configuration for the live server.
 type Config struct {
-	Server   ServerConfig   `json:"server"`
-	Session  SessionConfig  `json:"session"`
-	VAD      VADConfig      `json:"vad"`
-	Endpoint EndpointConfig `json:"endpoint"`
-	Chunker  ChunkerConfig  `json:"chunker"`
-	ASR      ASRConfig      `json:"asr"`
-	LLM      LLMConfig      `json:"llm"`
-	TTS      TTSConfig      `json:"tts"`
+	Server    ServerConfig    `json:"server"`
+	WebRTC    WebRTCConfig    `json:"webrtc"`
+	Session   SessionConfig   `json:"session"`
+	VAD       VADConfig       `json:"vad"`
+	Endpoint  EndpointConfig  `json:"endpoint"`
+	BargeIn   BargeInConfig   `json:"barge_in"`
+	Chunker   ChunkerConfig   `json:"chunker"`
+	ASR       ASRConfig       `json:"asr"`
+	LLM       LLMConfig       `json:"llm"`
+	TTS       TTSConfig       `json:"tts"`
+	Inference InferenceConfig `json:"inference"`
+}
+
+type WebRTCConfig struct {
+	Port       int      `json:"port"`
+	NAT1To1IP  string   `json:"nat_1to1_ip,omitempty"`
+	ICEServers []string `json:"ice_servers,omitempty"`
+}
+
+type BargeInConfig struct {
+	Strategy               string  `json:"strategy"` // "disabled" | "vad_only" | "two_stage"
+	OnsetGateMs            int     `json:"onset_gate_ms"`
+	DVerifyMs              int     `json:"d_verify_ms"`
+	DLongMs                int     `json:"d_long_ms"`
+	FalseInterruptResumeMs int     `json:"false_interrupt_resume_ms"`
+	BoundaryStartMs        int     `json:"boundary_start_ms"`
+	BoundaryEndMs          int     `json:"boundary_end_ms"`
+	AECWarmupMs            int     `json:"aec_warmup_ms"`
+	EchoEnergyFloorDB      float64 `json:"echo_energy_floor_db"`
+	BCThreshold            float64 `json:"bc_threshold"`
+	DuckGain               float64 `json:"duck_gain"`
+	DuckRampMs             int     `json:"duck_ramp_ms"`
+	FadeOutMs              int     `json:"fade_out_ms"`
 }
 
 type ServerConfig struct {
@@ -74,26 +101,32 @@ type SessionConfig struct {
 }
 
 type VADConfig struct {
-	Strategy       string  `json:"strategy"` // "energy" | "silero" (Phase 1 placeholder)
-	MinSpeechMs    int     `json:"min_speech_ms"`
-	MinSilenceMs   int     `json:"min_silence_ms"`
-	EnergyCenterDB float64 `json:"energy_center_db"`
-	EnergySlopeDB  float64 `json:"energy_slope_db"`
-	PosThreshold   float32 `json:"pos_threshold"`
-	NegThreshold   float32 `json:"neg_threshold"`
-	HissZCR        float64 `json:"hiss_zcr"`
-	HissLevelDB    float64 `json:"hiss_level_db"`
-	HissFactor     float64 `json:"hiss_factor"`
+	Strategy        string  `json:"strategy"` // "energy" | "silero"
+	SileroModelPath string  `json:"silero_model_path,omitempty"`
+	MinSpeechMs     int     `json:"min_speech_ms"`
+	MinSilenceMs    int     `json:"min_silence_ms"`
+	EnergyCenterDB  float64 `json:"energy_center_db"`
+	EnergySlopeDB   float64 `json:"energy_slope_db"`
+	PosThreshold    float32 `json:"pos_threshold"`
+	NegThreshold    float32 `json:"neg_threshold"`
+	HissZCR         float64 `json:"hiss_zcr"`
+	HissLevelDB     float64 `json:"hiss_level_db"`
+	HissFactor      float64 `json:"hiss_factor"`
 }
 
 type EndpointConfig struct {
-	Strategy            string   `json:"strategy"` // "dynamic_lexical" | "fixed" | "smart_turn" (Phase 1 placeholder)
+	Strategy            string   `json:"strategy"` // "dynamic_lexical" | "fixed" | "dynamic_prob"
 	FixedSilenceMs      int      `json:"fixed_silence_ms"`
 	HesitationSilenceMs int      `json:"hesitation_silence_ms"`
 	TerminalSilenceMs   int      `json:"terminal_silence_ms"`
 	HesitationMaxWords  int      `json:"hesitation_max_words"`
 	HesitationWords     []string `json:"hesitation_words"`
 	TerminalPhrases     []string `json:"terminal_phrases"`
+	WMinMs              int      `json:"w_min_ms,omitempty"`
+	WMaxMs              int      `json:"w_max_ms,omitempty"`
+	WMaxDigitMs         int      `json:"w_max_digit_ms,omitempty"`
+	PHi                 float64  `json:"p_hi,omitempty"`
+	PLo                 float64  `json:"p_lo,omitempty"`
 }
 
 type ChunkerConfig struct {
@@ -131,6 +164,13 @@ type TTSConfig struct {
 	URL     string `json:"url"`
 }
 
+type InferenceConfig struct {
+	SocketPath   string `json:"socket_path,omitempty"` // unix socket path or host:port
+	TimeoutMs    int    `json:"timeout_ms,omitempty"`
+	Model        string `json:"model,omitempty"`
+	ModelVersion string `json:"model_version,omitempty"`
+}
+
 // Default returns the baseline live-server configuration with sensible
 // defaults for all non-secret parameters.
 func Default() Config {
@@ -145,6 +185,9 @@ func Default() Config {
 			ShutdownTimeoutMs:   5000,
 			LogLevel:            "info",
 			LogFormat:           "text",
+		},
+		WebRTC: WebRTCConfig{
+			Port: 8081,
 		},
 		Session: SessionConfig{
 			SystemPrompt:            DefaultSystemPrompt,
@@ -174,6 +217,26 @@ func Default() Config {
 			HesitationMaxWords:  2,
 			HesitationWords:     arbiter.DefaultHesitationWords(),
 			TerminalPhrases:     arbiter.DefaultTerminalPhrases(),
+			WMinMs:              exp.Endpoint.WMinMs,
+			WMaxMs:              exp.Endpoint.WMaxMs,
+			WMaxDigitMs:         exp.Endpoint.WMaxDigitMs,
+			PHi:                 exp.Endpoint.PHi,
+			PLo:                 exp.Endpoint.PLo,
+		},
+		BargeIn: BargeInConfig{
+			Strategy:               arbiter.BargeTwoStage,
+			OnsetGateMs:            exp.Barge.OnsetGateMs,
+			DVerifyMs:              exp.Barge.DVerifyMs,
+			DLongMs:                exp.Barge.DLongMs,
+			FalseInterruptResumeMs: 600,
+			BoundaryStartMs:        500,
+			BoundaryEndMs:          800,
+			AECWarmupMs:            0,
+			EchoEnergyFloorDB:      -32.0,
+			BCThreshold:            0.75,
+			DuckGain:               0.02,
+			DuckRampMs:             20,
+			FadeOutMs:              exp.Playout.FadeOutMs,
 		},
 		Chunker: ChunkerConfig{
 			MinSentence:        chunker.DefaultMinSentence,
@@ -196,6 +259,9 @@ func Default() Config {
 			Model:   "sonic-3",
 			Version: cartesia.DefaultVersion,
 			URL:     cartesia.DefaultURL,
+		},
+		Inference: InferenceConfig{
+			TimeoutMs: int(inference.DefaultTimeout.Milliseconds()),
 		},
 	}
 }
@@ -316,8 +382,24 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 	str("VOXFLOW_SYSTEM_PROMPT", &cfg.Session.SystemPrompt)
 	str("VOXFLOW_VAD_STRATEGY", &cfg.VAD.Strategy)
 	str("VOXFLOW_ENDPOINT_STRATEGY", &cfg.Endpoint.Strategy)
+	str("VOXFLOW_BARGE_IN_STRATEGY", &cfg.BargeIn.Strategy)
+	str("VOXFLOW_SILERO_MODEL_PATH", &cfg.VAD.SileroModelPath)
+	str("VOXFLOW_INFER_SOCKET", &cfg.Inference.SocketPath)
+	str("VOXFLOW_INFER_MODEL", &cfg.Inference.Model)
+	str("VOXFLOW_INFER_MODEL_VERSION", &cfg.Inference.ModelVersion)
+	str("VOXFLOW_WEBRTC_NAT_1TO1_IP", &cfg.WebRTC.NAT1To1IP)
+	if raw := strings.TrimSpace(getenv("VOXFLOW_WEBRTC_ICE_SERVERS")); raw != "" {
+		var list []string
+		for _, item := range strings.Split(raw, ",") {
+			if s := strings.TrimSpace(item); s != "" {
+				list = append(list, s)
+			}
+		}
+		cfg.WebRTC.ICEServers = list
+	}
 
 	for _, fn := range []func() error{
+		func() error { return num("VOXFLOW_WEBRTC_PORT", &cfg.WebRTC.Port) },
 		func() error { return num("VOXFLOW_MAX_CALLS", &cfg.Server.MaxCalls) },
 		func() error { return num("VOXFLOW_MAX_CALL_MINUTES", &cfg.Server.MaxCallMinutes) },
 		func() error { return num("VOXFLOW_MAX_SILENCE_TIMEOUTS", &cfg.Server.MaxSilenceTimeouts) },
@@ -327,6 +409,39 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 		func() error { return num("VOXFLOW_MIN_SPEECH_MS", &cfg.VAD.MinSpeechMs) },
 		func() error { return num("VOXFLOW_VAD_MIN_SILENCE_MS", &cfg.VAD.MinSilenceMs) },
 		func() error { return flt("VOXFLOW_VAD_CENTER_DB", &cfg.VAD.EnergyCenterDB) },
+		func() error {
+			var v float64
+			if err := flt("VOXFLOW_VAD_POS_THRESHOLD", &v); err != nil {
+				return err
+			}
+			if v > 0 {
+				cfg.VAD.PosThreshold = float32(v)
+			}
+			return nil
+		},
+		func() error {
+			var v float64
+			if err := flt("VOXFLOW_VAD_NEG_THRESHOLD", &v); err != nil {
+				return err
+			}
+			if v > 0 {
+				cfg.VAD.NegThreshold = float32(v)
+			}
+			return nil
+		},
+		func() error { return num("VOXFLOW_INFER_TIMEOUT_MS", &cfg.Inference.TimeoutMs) },
+		func() error { return num("VOXFLOW_W_MIN_MS", &cfg.Endpoint.WMinMs) },
+		func() error { return num("VOXFLOW_W_MAX_MS", &cfg.Endpoint.WMaxMs) },
+		func() error { return num("VOXFLOW_W_MAX_DIGIT_MS", &cfg.Endpoint.WMaxDigitMs) },
+		func() error { return flt("VOXFLOW_P_HI", &cfg.Endpoint.PHi) },
+		func() error { return flt("VOXFLOW_P_LO", &cfg.Endpoint.PLo) },
+		func() error { return num("VOXFLOW_BARGE_ONSET_GATE_MS", &cfg.BargeIn.OnsetGateMs) },
+		func() error { return num("VOXFLOW_BARGE_D_VERIFY_MS", &cfg.BargeIn.DVerifyMs) },
+		func() error { return num("VOXFLOW_BARGE_D_LONG_MS", &cfg.BargeIn.DLongMs) },
+		func() error { return num("VOXFLOW_BARGE_FALSE_RESUME_MS", &cfg.BargeIn.FalseInterruptResumeMs) },
+		func() error { return num("VOXFLOW_BARGE_AEC_WARMUP_MS", &cfg.BargeIn.AECWarmupMs) },
+		func() error { return flt("VOXFLOW_BARGE_ECHO_FLOOR_DB", &cfg.BargeIn.EchoEnergyFloorDB) },
+		func() error { return flt("VOXFLOW_BARGE_BC_THRESHOLD", &cfg.BargeIn.BCThreshold) },
 	} {
 		if err := fn(); err != nil {
 			return err
@@ -383,7 +498,28 @@ func (c Config) Validate() error {
 	if _, err := c.NewEndpoint(); err != nil {
 		errs = append(errs, err)
 	}
+	if _, err := c.BargeConfig().Normalize(); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
+}
+
+// BargeConfig converts BargeInConfig to arbiter.BargeConfig.
+func (c Config) BargeConfig() arbiter.BargeConfig {
+	return arbiter.BargeConfig{
+		Strategy:               c.BargeIn.Strategy,
+		OnsetGateMs:            c.BargeIn.OnsetGateMs,
+		DVerifyMs:              c.BargeIn.DVerifyMs,
+		DLongMs:                c.BargeIn.DLongMs,
+		FalseInterruptResumeMs: c.BargeIn.FalseInterruptResumeMs,
+		BoundaryStartMs:        c.BargeIn.BoundaryStartMs,
+		BoundaryEndMs:          c.BargeIn.BoundaryEndMs,
+		AECWarmupMs:            c.BargeIn.AECWarmupMs,
+		EchoEnergyFloorDB:      c.BargeIn.EchoEnergyFloorDB,
+		BCThreshold:            c.BargeIn.BCThreshold,
+		DuckGain:               c.BargeIn.DuckGain,
+		DuckRampMs:             c.BargeIn.DuckRampMs,
+	}
 }
 
 // ExperimentConfig builds the validated experiment.Config snapshot used by the
@@ -394,24 +530,76 @@ func (c Config) ExperimentConfig() experiment.Config {
 		exp.Endpoint.Arm = c.Endpoint.Strategy
 	}
 	exp.Endpoint.FixedSilenceMs = c.Endpoint.FixedSilenceMs
+	if c.Endpoint.WMinMs > 0 {
+		exp.Endpoint.WMinMs = c.Endpoint.WMinMs
+	}
+	if c.Endpoint.WMaxMs > 0 {
+		exp.Endpoint.WMaxMs = c.Endpoint.WMaxMs
+	}
+	if c.Endpoint.WMaxDigitMs > 0 {
+		exp.Endpoint.WMaxDigitMs = c.Endpoint.WMaxDigitMs
+	}
+	if c.Endpoint.PHi > 0 {
+		exp.Endpoint.PHi = c.Endpoint.PHi
+	}
+	if c.Endpoint.PLo > 0 {
+		exp.Endpoint.PLo = c.Endpoint.PLo
+	}
+	if c.BargeIn.Strategy != "" {
+		exp.Barge.Strategy = c.BargeIn.Strategy
+	}
+	if c.BargeIn.OnsetGateMs > 0 {
+		exp.Barge.OnsetGateMs = c.BargeIn.OnsetGateMs
+	}
+	if c.BargeIn.DVerifyMs > 0 {
+		exp.Barge.DVerifyMs = c.BargeIn.DVerifyMs
+	}
+	if c.BargeIn.DLongMs > 0 {
+		exp.Barge.DLongMs = c.BargeIn.DLongMs
+	}
+	if c.BargeIn.FalseInterruptResumeMs > 0 {
+		exp.Barge.FalseInterruptResumeMs = c.BargeIn.FalseInterruptResumeMs
+	}
+	if c.BargeIn.BoundaryStartMs > 0 {
+		exp.Barge.BoundaryStartMs = c.BargeIn.BoundaryStartMs
+	}
+	if c.BargeIn.BoundaryEndMs > 0 {
+		exp.Barge.BoundaryEndMs = c.BargeIn.BoundaryEndMs
+	}
+	if c.BargeIn.AECWarmupMs > 0 {
+		exp.Barge.AECWarmupMs = c.BargeIn.AECWarmupMs
+	}
+	if c.BargeIn.BCThreshold > 0 {
+		exp.Barge.BCThreshold = c.BargeIn.BCThreshold
+	}
+	if c.BargeIn.FadeOutMs > 0 {
+		exp.Playout.FadeOutMs = c.BargeIn.FadeOutMs
+	}
 	exp.VAD.MinSpeechMs = c.VAD.MinSpeechMs
 	exp.VAD.MinSilenceMs = c.VAD.MinSilenceMs
 	exp.VAD.EnergyCenterDB = c.VAD.EnergyCenterDB
 	exp.VAD.EnergySlopeDB = c.VAD.EnergySlopeDB
-	exp.VAD.PosThreshold = c.VAD.PosThreshold
-	exp.VAD.NegThreshold = c.VAD.NegThreshold
+	posTh, negTh := c.VAD.PosThreshold, c.VAD.NegThreshold
+	if strings.EqualFold(strings.TrimSpace(c.VAD.Strategy), vad.StrategySilero) && posTh == 0.5 && negTh == 0.35 {
+		posTh = 0.65
+		negTh = 0.45
+	}
+	exp.VAD.PosThreshold = posTh
+	exp.VAD.NegThreshold = negTh
 	exp.Providers.MockRouteMs = 0
 	return exp
 }
 
 // NewVADModel instantiates the configured VAD Model strategy.
 func (c Config) NewVADModel() (vad.Model, error) {
-	return vad.NewModel(c.VAD.Strategy, vad.EnergyConfig{
+	return vad.NewModelWithSilero(c.VAD.Strategy, vad.EnergyConfig{
 		CenterDB:    c.VAD.EnergyCenterDB,
 		SlopeDB:     c.VAD.EnergySlopeDB,
 		HissZCR:     c.VAD.HissZCR,
 		HissLevelDB: c.VAD.HissLevelDB,
 		HissFactor:  c.VAD.HissFactor,
+	}, vad.SileroConfig{
+		ModelPath: c.VAD.SileroModelPath,
 	})
 }
 
@@ -422,6 +610,11 @@ func (c Config) NewEndpoint() (arbiter.Endpoint, error) {
 		BaseSamples:       clock.MsToSamples(int64(c.Endpoint.FixedSilenceMs)),
 		HesitationSamples: clock.MsToSamples(int64(c.Endpoint.HesitationSilenceMs)),
 		TerminalSamples:   clock.MsToSamples(int64(c.Endpoint.TerminalSilenceMs)),
+		WMinSamples:       clock.MsToSamples(int64(c.Endpoint.WMinMs)),
+		WMaxSamples:       clock.MsToSamples(int64(c.Endpoint.WMaxMs)),
+		WMaxDigitSamples:  clock.MsToSamples(int64(c.Endpoint.WMaxDigitMs)),
+		PHi:               c.Endpoint.PHi,
+		PLo:               c.Endpoint.PLo,
 		Lexical: arbiter.LexicalConfig{
 			HesitationWords:    c.Endpoint.HesitationWords,
 			TerminalPhrases:    c.Endpoint.TerminalPhrases,
@@ -457,4 +650,33 @@ func (c Config) ShutdownTimeout() time.Duration {
 		return 5 * time.Second
 	}
 	return time.Duration(c.Server.ShutdownTimeoutMs) * time.Millisecond
+}
+
+// NewInferenceClient returns the inference-worker Client when
+// inference.socket_path is configured, or nil when disabled.
+func (c Config) NewInferenceClient() (*inference.Client, error) {
+	sock := strings.TrimSpace(c.Inference.SocketPath)
+	if sock == "" {
+		return nil, nil
+	}
+	timeout := time.Duration(c.Inference.TimeoutMs) * time.Millisecond
+	if timeout <= 0 {
+		timeout = inference.DefaultTimeout
+	}
+	return inference.NewClient(inference.Config{
+		Address:      sock,
+		Timeout:      timeout,
+		Model:        c.Inference.Model,
+		ModelVersion: c.Inference.ModelVersion,
+	})
+}
+
+// NewTurnPredictor returns an inference-worker TurnPredictor when
+// inference.socket_path is configured, or nil when disabled.
+func (c Config) NewTurnPredictor() (provider.TurnPredictor, error) {
+	cli, err := c.NewInferenceClient()
+	if err != nil || cli == nil {
+		return nil, err
+	}
+	return cli, nil
 }

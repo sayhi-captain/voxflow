@@ -18,6 +18,12 @@ const (
 
 	ArmFixed          = "fixed"
 	ArmDynamicLexical = "dynamic_lexical"
+	ArmDynamicProb    = "dynamic_prob"
+
+	// G1BaselineArm and G1BaselineFixedSilenceMs lock the G1 evaluation baseline
+	// per design 4.4 (500 ms fixed silence, never the live 750 ms neutral default).
+	G1BaselineArm            = ArmFixed
+	G1BaselineFixedSilenceMs = 500
 )
 
 type VAD struct {
@@ -49,10 +55,16 @@ type Endpoint struct {
 }
 
 type Barge struct {
-	OnsetGateMs int `json:"onset_gate_ms"`
-	DVerifyMs   int `json:"d_verify_ms"`
-	DLongMs     int `json:"d_long_ms"`
-	TIntMs      int `json:"t_int_ms"` // interruption-recall window (7.3)
+	Strategy               string  `json:"strategy,omitempty"` // ""|"disabled"|"vad_only"|"two_stage"
+	OnsetGateMs            int     `json:"onset_gate_ms"`
+	DVerifyMs              int     `json:"d_verify_ms"`
+	DLongMs                int     `json:"d_long_ms"`
+	TIntMs                 int     `json:"t_int_ms"` // interruption-recall window (7.3)
+	FalseInterruptResumeMs int     `json:"false_interrupt_resume_ms,omitempty"`
+	BoundaryStartMs        int     `json:"boundary_start_ms,omitempty"`
+	BoundaryEndMs          int     `json:"boundary_end_ms,omitempty"`
+	AECWarmupMs            int     `json:"aec_warmup_ms,omitempty"`
+	BCThreshold            float64 `json:"bc_threshold,omitempty"`
 }
 
 type Playout struct {
@@ -137,7 +149,7 @@ func (c Config) Validate() error {
 		"need 0 < neg_threshold <= pos_threshold < 1")
 	chk(c.VAD.MinSpeechMs >= 0, "vad.min_speech_ms must be >= 0")
 	chk(c.VAD.MinSilenceMs >= c.VAD.BlockMs, "vad.min_silence_ms must be >= one block")
-	chk(c.Endpoint.Arm == ArmFixed || c.Endpoint.Arm == ArmDynamicLexical,
+	chk(c.Endpoint.Arm == ArmFixed || c.Endpoint.Arm == ArmDynamicLexical || c.Endpoint.Arm == ArmDynamicProb,
 		"endpoint.arm %q not implemented", c.Endpoint.Arm)
 	chk(c.Endpoint.TTriggerMs > 0 && c.Endpoint.TTriggerMs%c.VAD.BlockMs == 0,
 		"t_trigger_ms must be a positive multiple of the VAD block")

@@ -3,205 +3,202 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>voxflow live test</title>
-<style>
-  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
-  body { max-width: 860px; margin: 1.5rem auto; padding: 0 1rem; }
-  h1 { font-size: 1.2rem; margin: 0 0 .25rem; }
-  .row { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; margin: .75rem 0; }
-  button { font: inherit; padding: .5rem 1rem; border-radius: 6px; border: 1px solid #8886; cursor: pointer; }
-  button.primary { background: #2a6df4; color: #fff; border-color: #2a6df4; }
-  button:disabled { opacity: .5; cursor: default; }
-  #status { font-size: .9rem; opacity: .8; }
-  .cols { display: grid; grid-template-columns: 3fr 2fr; gap: 1rem; }
-  @media (max-width: 700px) { .cols { grid-template-columns: 1fr; } }
-  .panel { border: 1px solid #8884; border-radius: 8px; padding: .5rem .75rem; height: 380px; overflow-y: auto; }
-  .msg { margin: .4rem 0; }
-  .msg b { font-size: .75rem; text-transform: uppercase; opacity: .6; display: block; }
-  .msg.agent { color: #1a7f4b; }
-  .ev { font: .75rem ui-monospace, monospace; margin: .1rem 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .note { font-size: .8rem; opacity: .7; }
-  input[type=text], select { font: inherit; padding: .35rem .5rem; border-radius: 6px; border: 1px solid #8886; }
-  input[type=text] { width: 14rem; }
-</style>
+<title>voxflow · Live Voice Test</title>
+<link rel="stylesheet" href="app.css">
 </head>
 <body>
-<h1>voxflow live test client</h1>
-<div class="note">Use headphones: there is no barge-in yet and the agent ignores speech while it is talking.</div>
-<div class="row">
-  <button id="start" class="primary">Start call</button>
-  <button id="stop" disabled>Hang up</button>
-  <label>Language
-    <select id="lang" aria-label="Language">
-      <option value="en-US" selected>English (US)</option>
-      <option value="zh-CN">中文 (普通话)</option>
-      <option value="es">Español</option>
-      <option value="ja">日本語</option>
-      <option value="fr">Français</option>
-      <option value="de">Deutsch</option>
-      <option value="ko">한국어</option>
-      <option value="multi">Auto (Multi)</option>
-    </select>
-  </label>
-  <label id="tokenWrap" hidden>token <input type="text" id="token" autocomplete="off"></label>
-  <span id="status">idle</span>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" id="brandDot"></span>
+      <h1>voxflow</h1>
+      <span class="pill status-pill" id="status">Idle</span>
+      <span class="pill cap-pill" id="capBadge" hidden></span>
+    </div>
+    <div class="controls">
+      <label class="sr-only" for="transport">Transport</label>
+      <select id="transport" aria-label="Transport">
+        <option value="webrtc" selected>WebRTC (Opus · AEC3)</option>
+        <option value="ws">WebSocket (PCM)</option>
+      </select>
+      <label class="sr-only" for="lang">Language</label>
+      <select id="lang" aria-label="Language">
+        <option value="en-US" selected>English (US)</option>
+        <option value="zh-CN">中文 (普通话)</option>
+        <option value="es">Español</option>
+        <option value="ja">日本語</option>
+        <option value="fr">Français</option>
+        <option value="de">Deutsch</option>
+        <option value="ko">한국어</option>
+        <option value="multi">Auto (Multi)</option>
+      </select>
+      <label id="tokenWrap" hidden>
+        <input type="text" id="token" placeholder="Access token" autocomplete="off">
+      </label>
+      <span class="timer" id="callTimer">00:00</span>
+      <button id="start" class="primary">Start call</button>
+      <button id="stop" class="danger" disabled>Hang up</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left: Real-time Streaming Conversation -->
+    <section class="card" aria-label="Live transcript">
+      <div class="card-header">
+        <span class="card-title">Live Conversation</span>
+        <span class="hint" id="transportHint">WebRTC AEC3 active · Speakers or headphones · Preserved until refresh</span>
+      </div>
+      <div class="transcript-body" id="transcript">
+        <div class="empty-state" id="emptyState">
+          <strong>Ready to test voice endpointing</strong>
+          Start a call to see real-time streaming User ASR &amp; Agent replies, live waveforms, and traceable turn decisions.
+        </div>
+      </div>
+    </section>
+
+    <!-- Right: Real-time Waveform & Turn Perception -->
+    <aside class="side-panel" aria-label="Voice activity and turn detection">
+      <section class="card wave-card">
+        <div class="card-header">
+          <span class="card-title">Live Acoustic Monitor</span>
+          <span class="stage-badge" id="stageBadge" data-stage="idle">IDLE</span>
+        </div>
+        <div class="wave-wrap">
+          <canvas id="waveCanvas" class="wave-canvas"></canvas>
+          <div class="scrub-row">
+            <input type="range" id="waveScrub" class="wave-scrub" min="0" max="0" value="0" step="1" aria-label="Waveform timeline scrubber" disabled>
+            <span class="scrub-time" id="scrubTime">00:00.0</span>
+          </div>
+          <div class="wave-legend">
+            <div class="legend-items">
+              <span><i class="legend-dot" style="background:#10b981"></i>User Mic</span>
+              <span><i class="legend-dot" style="background:#a78bfa"></i>Agent TTS</span>
+            </div>
+            <span id="waveMarker">Waiting for audio</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <span class="card-title">Turn &amp; Signal Detection</span>
+          <span class="hint" id="windowSummary">Window: —</span>
+        </div>
+        <div class="signals-body">
+          <!-- Silence wait countdown bar (client-side 60fps, 0 server load) -->
+          <div class="meter-block">
+            <div class="meter-row">
+              <span class="meter-label">Endpoint Silence Wait</span>
+              <span class="meter-val" id="silenceVal">0 / — ms</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-fill" id="silenceBar"></div>
+            </div>
+          </div>
+
+          <!-- Smart Turn EOU probability gauge -->
+          <div class="meter-block" id="eouBlock">
+            <div class="meter-row">
+              <span class="meter-label">EOU Probability (Smart Turn)</span>
+              <span class="meter-val" id="eouVal">—</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-tick" id="tickPLo" hidden title="p_lo"></div>
+              <div class="bar-tick" id="tickPHi" hidden title="p_hi"></div>
+              <div class="bar-fill eou" id="eouBar"></div>
+            </div>
+          </div>
+
+          <!-- Live detector status cards (retained after call end) -->
+          <div class="detector-grid">
+            <div class="detector" id="detVad">
+              <div class="detector-head">
+                <span class="detector-name">VAD 语音活动</span>
+                <span class="detector-dot"></span>
+              </div>
+              <div class="detector-state" id="detVadText">Idle</div>
+            </div>
+
+            <div class="detector" id="detHesitation">
+              <div class="detector-head">
+                <span class="detector-name">停顿词 · Hesitation</span>
+                <span class="detector-dot"></span>
+              </div>
+              <div class="detector-state" id="detHesitationText">0 hits</div>
+            </div>
+
+            <div class="detector" id="detTerminal">
+              <div class="detector-head">
+                <span class="detector-name">告别词 · Farewell</span>
+                <span class="detector-dot"></span>
+              </div>
+              <div class="detector-state" id="detTerminalText">0 hits</div>
+            </div>
+
+            <div class="detector" id="detDigit">
+              <div class="detector-head">
+                <span class="detector-name">数字听写 · Digit</span>
+                <span class="detector-dot"></span>
+              </div>
+              <div class="detector-state" id="detDigitText">0 hits</div>
+            </div>
+
+            <div class="detector wide" id="detControl">
+              <div class="detector-head">
+                <span class="detector-name">会话控制 · Continuation / Hangup</span>
+                <span class="detector-dot"></span>
+              </div>
+              <div class="detector-state" id="detControlText">Normal flow</div>
+            </div>
+          </div>
+
+          <!-- Last Turn 5-Stage Latency -->
+          <div class="latency-grid" aria-label="Last turn latency">
+            <div class="lat-box">
+              <span class="lat-k">S1 EOU</span>
+              <span class="lat-v" id="latS1">—</span>
+            </div>
+            <div class="lat-box">
+              <span class="lat-k">S4 LLM</span>
+              <span class="lat-v" id="latS4">—</span>
+            </div>
+            <div class="lat-box">
+              <span class="lat-k">S5 TTS</span>
+              <span class="lat-v" id="latS5">—</span>
+            </div>
+            <div class="lat-box">
+              <span class="lat-k">E2E</span>
+              <span class="lat-v" id="latE2E">—</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Persistent Traceable Decision Timeline (preserved until refresh) -->
+      <section class="card trace-card" aria-label="Decision trace log">
+        <div class="card-header">
+          <span class="card-title">判别溯源 · Decision Trace</span>
+          <span class="pill" id="traceCount">0</span>
+        </div>
+        <div class="trace-list" id="traceList">
+          <div class="trace-empty" id="traceEmpty">VAD / 停顿词 / 告别词 / EOU 判别记录将保留在此，点击可定位声波时间点</div>
+        </div>
+      </section>
+
+      <!-- Collapsible Raw Event Timeline (Debug) -->
+      <details class="debug-drawer">
+        <summary>
+          <span>Raw Timeline Events</span>
+          <span class="pill" id="eventCount">0</span>
+        </summary>
+        <div class="events-log" id="events" aria-label="timeline events"></div>
+      </details>
+    </aside>
+  </main>
 </div>
-<div class="cols">
-  <div class="panel" id="transcript" aria-label="transcript"></div>
-  <div class="panel" id="events" aria-label="timeline events"></div>
-</div>
+
+<audio id="remoteAudio" autoplay playsinline hidden></audio>
 <script src="pcm.js"></script>
-<script>
-"use strict";
-const $ = id => document.getElementById(id);
-const tokenParam = new URLSearchParams(location.search).get("token");
-if (tokenParam === null && location.hash === "#token") $("tokenWrap").hidden = false;
-
-let ws, ctx, pctx, stream, node, player, resample = (x) => x;
-
-function setStatus(s) {
-  $("status").textContent = s;
-}
-function addMsg(role, text) {
-  const d = document.createElement("div");
-  d.className = "msg " + role;
-  const b = document.createElement("b"); b.textContent = role === "user" ? "you" : "agent";
-  const t = document.createElement("div"); t.textContent = text;
-  d.append(b, t);
-  const p = $("transcript"); p.append(d); p.scrollTop = p.scrollHeight;
-}
-function addUser(text) {
-  // A late continuation re-commits the SAME turn with the earlier text as a
-  // prefix: update that line in place instead of repeating it.
-  const p = $("transcript"), last = p.lastElementChild;
-  if (last && last.classList.contains("user") && last.dataset.text && text.startsWith(last.dataset.text)) {
-    last.dataset.text = text;
-    last.lastElementChild.textContent = text;
-    return;
-  }
-  addMsg("user", text);
-  p.lastElementChild.dataset.text = text;
-}
-function addEvent(e) {
-  if (e.type === "InferenceDegraded" && e.payload) {
-    addMsg("agent", "[" + e.payload.component + " error: " + e.payload.error + "]");
-  }
-  const d = document.createElement("div"); d.className = "ev";
-  const ms = (e.ts_samples !== undefined ? (e.ts_samples / 16).toFixed(0) : "?");
-  d.textContent = ms + "ms " + (e.type || e.kind || JSON.stringify(e));
-  d.title = JSON.stringify(e);
-  const p = $("events"); p.append(d);
-  while (p.childElementCount > 400) p.firstChild.remove();
-  p.scrollTop = p.scrollHeight;
-}
-
-function playFrame(buf) {
-  // Hand the frame to the playback worklet, which plays one continuous stream.
-  const f = resample(PCM.int16ToFloat(new Int16Array(buf)));
-  if (f.length) player.port.postMessage(f, [f.buffer]);
-}
-
-async function start() {
-  $("start").disabled = true;
-  $("transcript").textContent = "";
-  $("events").textContent = "";
-  try {
-    setStatus("requesting microphone…");
-    const audioConstraints = { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
-    stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
-    const trackSettings = stream.getAudioTracks()[0]?.getSettings?.() || {};
-    ctx = new AudioContext({ latencyHint: "interactive" });
-    await ctx.audioWorklet.addModule("mic-worklet.js");
-    // Playback runs in its own 16 kHz context so agent audio is never resampled
-    // per frame (that produced a 50 Hz crackle). If the browser refuses 16 kHz,
-    // fall back to its native rate with one continuous resampler.
-    try { pctx = new AudioContext({ latencyHint: "interactive", sampleRate: 16000 }); }
-    catch { pctx = new AudioContext({ latencyHint: "interactive" }); }
-    resample = PCM.makeResampler(16000, pctx.sampleRate);
-    await pctx.audioWorklet.addModule("player-worklet.js");
-    player = new AudioWorkletNode(pctx, "player-processor", { numberOfOutputs: 1, outputChannelCount: [1] });
-    player.connect(pctx.destination);
-    await pctx.resume();
-    const src = ctx.createMediaStreamSource(stream);
-    node = new AudioWorkletNode(ctx, "mic-processor");
-    src.connect(node); // not connected to destination: no mic monitoring
-
-    const clientMeta = {
-      type: "client_meta",
-      mic_hz: ctx.sampleRate,
-      play_hz: pctx.sampleRate,
-      aec: trackSettings.echoCancellation ?? audioConstraints.echoCancellation,
-      ns: trackSettings.noiseSuppression ?? audioConstraints.noiseSuppression,
-      agc: trackSettings.autoGainControl ?? audioConstraints.autoGainControl,
-      resampler: ctx.sampleRate === 16000 ? "native-16k" : "fir-lpf-linear"
-    };
-
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const tok = tokenParam ?? $("token").value;
-    const qs = new URLSearchParams();
-    if (tok) qs.set("token", tok);
-    if ($("lang").value) qs.set("lang", $("lang").value);
-    const qstr = qs.toString();
-    ws = new WebSocket(`${proto}//${location.host}/ws` + (qstr ? `?${qstr}` : ""));
-    ws.binaryType = "arraybuffer";
-    ws.onopen = () => {
-      setStatus("connecting…");
-      try { ws.send(JSON.stringify(clientMeta)); } catch {}
-    };
-    ws.onmessage = ev => {
-      if (typeof ev.data !== "string") { playFrame(ev.data); return; }
-      const m = JSON.parse(ev.data);
-      if (m.type === "ready") {
-        if (m.language) $("lang").value = m.language;
-        setStatus("live — speak");
-        $("stop").disabled = false;
-      }
-      else if (m.type === "language") {
-        if (m.language) $("lang").value = m.language;
-        setStatus("live — speak (" + m.language + ")");
-      }
-      else if (m.type === "transcript") { if (m.role === "user") addUser(m.text); else addMsg(m.role, m.text); }
-      else if (m.type === "event") addEvent(m.event);
-      else if (m.type === "call_end") {
-        setStatus("call ended (" + (m.reason || "auto") + ")");
-      }
-      else if (m.type === "error") {
-        setStatus("error: " + m.message);
-        addMsg("agent", "[" + m.message + "]");
-      }
-    };
-    ws.onclose = () => stop(false);
-    ws.onerror = () => setStatus("connection error");
-    node.port.onmessage = ev => { if (ws && ws.readyState === 1 && ws.bufferedAmount < 256 * 1024) ws.send(ev.data); };
-  } catch (e) {
-    setStatus("failed: " + e.message);
-    cleanup();
-  }
-}
-function cleanup() {
-  try { node && node.disconnect(); } catch {}
-  try { stream && stream.getTracks().forEach(t => t.stop()); } catch {}
-  try { player && player.disconnect(); } catch {}
-  try { ctx && ctx.close(); } catch {}
-  try { pctx && pctx.close(); } catch {}
-  node = stream = ctx = pctx = player = null; resample = (x) => x;
-  $("start").disabled = false; $("stop").disabled = true;
-}
-function stop(userInitiated = true) {
-  if (ws && ws.readyState === 1 && userInitiated) { try { ws.send(JSON.stringify({ type: "hangup" })); } catch {} }
-  try { ws && ws.close(); } catch {}
-  ws = null;
-  cleanup();
-  if (userInitiated || $("status").textContent.startsWith("live")) setStatus("call ended");
-}
-$("start").onclick = start;
-$("stop").onclick = () => stop(true);
-$("lang").onchange = () => {
-  if (ws && ws.readyState === 1) {
-    setStatus("switching language…");
-    ws.send(JSON.stringify({ type: "set_language", language: $("lang").value }));
-  }
-};
-</script>
+<script src="app.js"></script>
 </body>
 </html>

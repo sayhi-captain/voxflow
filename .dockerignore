@@ -1,0 +1,9 @@
+.git
+.idea
+.DS_Store
+out/
+*.local.json
+.env
+__pycache__/
+*.pyc
+.pytest_cache/

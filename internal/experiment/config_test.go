@@ -48,3 +48,15 @@ func TestLoadOverridesAndRejectsUnknown(t *testing.T) {
 		t.Fatal("unknown field accepted")
 	}
 }
+
+func TestG1BaselineLockedToFixed500(t *testing.T) {
+	c := Default()
+	if c.Endpoint.Arm != G1BaselineArm || c.Endpoint.FixedSilenceMs != G1BaselineFixedSilenceMs {
+		t.Fatalf("G1 baseline drifted: arm=%q fixed_silence_ms=%d, want %q %d",
+			c.Endpoint.Arm, c.Endpoint.FixedSilenceMs, G1BaselineArm, G1BaselineFixedSilenceMs)
+	}
+	c.Endpoint.Arm = ArmDynamicProb
+	if err := c.Validate(); err != nil {
+		t.Fatalf("dynamic_prob arm failed validation: %v", err)
+	}
+}

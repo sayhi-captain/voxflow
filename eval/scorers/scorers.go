@@ -33,7 +33,11 @@ type FileScore struct {
 	FalseBargeIns int // ... of which caused a TTSCancelled within TInt
 
 	InterruptSpans    int
-	InterruptsStopped int // caused a TTSCancelled within TInt
+	InterruptsStopped int       // caused a TTSCancelled within TInt
+	TimeToStopMs      []float64 // cancel_ts - interrupt_start_ms for stopped interrupts
+
+	PendingTotal   int // InterruptPending events observed during quiet spans (false-interrupt candidates)
+	PendingResumed int // ... of which resolved via BackchannelFiltered (resumed playback)
 }
 
 type interval struct{ from, to float64 }
@@ -47,7 +51,7 @@ func ScoreFile(in Input) FileScore {
 		tInt = 1000
 	}
 
-	var audioMs, commitMs, cancelMs []float64
+	var audioMs, commitMs, cancelMs, pendingMs, resumedMs []float64
 	var speaking []interval
 	open := -1.0
 	for _, e := range in.Events {
@@ -60,6 +64,10 @@ func ScoreFile(in Input) FileScore {
 			}
 		case telemetry.TurnCommitted:
 			commitMs = append(commitMs, t)
+		case telemetry.InterruptPending:
+			pendingMs = append(pendingMs, t)
+		case telemetry.BackchannelFiltered:
+			resumedMs = append(resumedMs, t)
 		case telemetry.TTSCompleted, telemetry.TTSCancelled:
 			if e.Type == telemetry.TTSCancelled && e.Payload["reason"] != "late_continuation" {
 				cancelMs = append(cancelMs, t)
@@ -130,13 +138,20 @@ func ScoreFile(in Input) FileScore {
 				continue
 			}
 			fs.QuietSpans++
+			if anyIn(pendingMs, start, start+tInt) {
+				fs.PendingTotal++
+				if anyIn(resumedMs, start, start+tInt+1000) && !anyIn(cancelMs, start, start+tInt) {
+					fs.PendingResumed++
+				}
+			}
 			if anyIn(cancelMs, start, start+tInt) {
 				fs.FalseBargeIns++
 			}
 		case dataset.SpanInterrupt:
 			fs.InterruptSpans++
-			if anyIn(cancelMs, start, start+tInt) {
+			if c, ok := firstAtOrAfter(cancelMs, start); ok && c < start+tInt {
 				fs.InterruptsStopped++
+				fs.TimeToStopMs = append(fs.TimeToStopMs, c-start)
 			}
 		}
 	}
@@ -159,10 +174,15 @@ type Summary struct {
 	ExcessWaitP50  *float64 `json:"excess_wait_p50_ms"`
 	ExcessWaitP95  *float64 `json:"excess_wait_p95_ms"`
 
-	QuietSpans         int      `json:"quiet_spans"`
-	FBR                *float64 `json:"false_barge_in_rate"`
-	InterruptSpans     int      `json:"interrupt_spans"`
-	InterruptionRecall *float64 `json:"interruption_recall"`
+	QuietSpans               int      `json:"quiet_spans"`
+	FBR                      *float64 `json:"false_barge_in_rate"`
+	InterruptSpans           int      `json:"interrupt_spans"`
+	InterruptionRecall       *float64 `json:"interruption_recall"`
+	TimeToStopP50            *float64 `json:"time_to_stop_p50_ms,omitempty"`
+	TimeToStopP95            *float64 `json:"time_to_stop_p95_ms,omitempty"`
+	PendingTotal             int      `json:"pending_total,omitempty"`
+	PendingResumed           int      `json:"pending_resumed,omitempty"`
+	FalseInterruptResumeRate *float64 `json:"false_interrupt_resume_rate,omitempty"`
 }
 
 func ratio(n, d int) *float64 {
@@ -184,7 +204,7 @@ func pct(xs []float64, q float64) *float64 {
 // Aggregate pools files.
 func Aggregate(files []FileScore) Summary {
 	var s Summary
-	var gaps, excess []float64
+	var gaps, excess, ttsStop []float64
 	var premAudio, premCommit, falseBI, stopped int
 	for _, f := range files {
 		s.Files++
@@ -199,6 +219,9 @@ func Aggregate(files []FileScore) Summary {
 		falseBI += f.FalseBargeIns
 		s.InterruptSpans += f.InterruptSpans
 		stopped += f.InterruptsStopped
+		ttsStop = append(ttsStop, f.TimeToStopMs...)
+		s.PendingTotal += f.PendingTotal
+		s.PendingResumed += f.PendingResumed
 	}
 	s.PIR = ratio(premAudio, s.PauseSpans)
 	s.PIRCommit = ratio(premCommit, s.PauseSpans)
@@ -206,5 +229,7 @@ func Aggregate(files []FileScore) Summary {
 	s.ExcessWaitP50, s.ExcessWaitP95 = pct(excess, 0.5), pct(excess, 0.95)
 	s.FBR = ratio(falseBI, s.QuietSpans)
 	s.InterruptionRecall = ratio(stopped, s.InterruptSpans)
+	s.TimeToStopP50, s.TimeToStopP95 = pct(ttsStop, 0.5), pct(ttsStop, 0.95)
+	s.FalseInterruptResumeRate = ratio(s.PendingResumed, s.PendingTotal)
 	return s
 }

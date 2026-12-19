@@ -8,9 +8,11 @@
 //	client -> server  binary: PCM16LE mono 16 kHz, any packet size <= 64 KiB
 //	                  text:   {"type":"client_meta","mic_hz":48000,"play_hz":16000,"aec":true,"ns":true,"agc":true,"resampler":"fir-lpf-linear"}
 //	                          {"type":"set_language","language":"en-US"}
+//	                          {"type":"playout_ack","gen_id":4,"played_samples":19200}
 //	                          {"type":"hangup"}
 //	server -> client  text:   {"type":"ready","sample_rate":16000,"frame_ms":20}
 //	                          {"type":"transcript","role":"user|agent","text":"..."}
+//	                          {"type":"playout_control","action":"duck|resume|flush","gen_id":4}
 //	                          {"type":"event","event":{telemetry.Event}}
 //	                          {"type":"error","message":"..."}
 //	                  binary: one 20 ms PCM16LE frame (640 bytes) of agent audio
@@ -22,6 +24,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -71,6 +74,12 @@ type Config struct {
 	NewVADModel func() (vad.Model, error)
 	// NewEndpoint builds the per-call endpointing strategy (defaults to dynamic lexical).
 	NewEndpoint func() (arbiter.Endpoint, error)
+	// Predictor, if set, is wired into session.Deps.Predictor for dynamic_prob.
+	Predictor provider.TurnPredictor
+	// Backchannel, if set, classifies overlap speech during Speaking / InterruptPending.
+	Backchannel provider.BackchannelClassifier
+	// BargeCfg configures full-duplex barge-in arbitration (zero uses Experiment.Barge).
+	BargeCfg arbiter.BargeConfig
 	// Capabilities records active capability identifiers for structured call logs.
 	Capabilities session.Capabilities
 	// ChunkerCfg configures streaming TTS sentence chunking (zero = defaults).
@@ -403,8 +412,21 @@ func (s *Server) runCall(id uint32, conn *ws.Conn, initialLang string, log *slog
 		return
 	}
 
+	ring := audio.NewRing(audio.RawRingSamples, 0) // raw branch (design 4.1 item 5)
+	var ringMu sync.Mutex
+	rawAudio := func(maxSamples int) []int16 {
+		if maxSamples <= 0 {
+			return nil
+		}
+		ringMu.Lock()
+		defer ringMu.Unlock()
+		buf := make([]int16, maxSamples)
+		n, _ := ring.ReadLast(buf)
+		return buf[:n]
+	}
+
 	clk := clock.NewAnchored()
-	sess := r.newSession(clk, policy, asr, initialLang)
+	sess := r.newSession(clk, policy, asr, initialLang, rawAudio)
 	sess.Start(nil)
 	r.startAutoHangup()
 	r.warmProvider("tts", s.cfg.TTS)
@@ -412,7 +434,28 @@ func (s *Server) runCall(id uint32, conn *ws.Conn, initialLang string, log *slog
 	s.cfg.Pacer.Add(id, s.cfg.PacerClock.Now(), func(pacer.Due) { sess.PumpFrame() })
 
 	asrDone := startASRForwarder(asr, sess)
-	r.c.sendJSON(map[string]any{"type": "ready", "sample_rate": audio.SampleRate, "frame_ms": 20, "language": initialLang})
+	ep := s.cfg.Experiment.Endpoint
+	r.c.sendJSON(map[string]any{
+		"type":        "ready",
+		"sample_rate": audio.SampleRate,
+		"frame_ms":    20,
+		"language":    initialLang,
+		"capabilities": map[string]any{
+			"vad":            s.cfg.Capabilities.VAD,
+			"endpoint":       s.cfg.Capabilities.Endpoint,
+			"barge_in":       s.cfg.Capabilities.BargeIn,
+			"asr":            s.cfg.Capabilities.ASR,
+			"llm":            s.cfg.Capabilities.LLM,
+			"tts":            s.cfg.Capabilities.TTS,
+			"t_trigger_ms":   ep.TTriggerMs,
+			"fixed_ms":       ep.FixedSilenceMs,
+			"w_min_ms":       ep.WMinMs,
+			"w_max_ms":       ep.WMaxMs,
+			"w_max_digit_ms": ep.WMaxDigitMs,
+			"p_hi":           ep.PHi,
+			"p_lo":           ep.PLo,
+		},
+	})
 
 	ing := &callIngester{
 		srv:     s,
@@ -422,6 +465,8 @@ func (s *Server) runCall(id uint32, conn *ws.Conn, initialLang string, log *slog
 		curLang: initialLang,
 		clk:     clk,
 		log:     log,
+		ring:    ring,
+		ringMu:  &ringMu,
 	}
 	ingestErr := ing.run(ctx, s.cfg.Experiment)
 
@@ -492,7 +537,7 @@ func (r *callRunner) buildEndpointPolicy() (arbiter.Endpoint, error) {
 	), nil
 }
 
-func (r *callRunner) newSession(clk *clock.Anchored, policy arbiter.Endpoint, asr *switchableASR, initialLang string) *session.Session {
+func (r *callRunner) newSession(clk *clock.Anchored, policy arbiter.Endpoint, asr *switchableASR, initialLang string, rawAudio func(int) []int16) *session.Session {
 	s := r.srv
 	sessionLang := ""
 	if s.cfg.NewASRWithLang != nil {
@@ -505,6 +550,10 @@ func (r *callRunner) newSession(clk *clock.Anchored, policy arbiter.Endpoint, as
 		Cfg:                     s.cfg.Experiment,
 		Policy:                  policy,
 		ASR:                     asr,
+		Predictor:               s.cfg.Predictor,
+		Backchannel:             s.cfg.Backchannel,
+		BargeCfg:                s.cfg.BargeCfg,
+		RawAudio:                rawAudio,
 		LLM:                     s.cfg.LLM,
 		STTS:                    s.cfg.TTS,
 		Log:                     r.log,
@@ -525,6 +574,26 @@ func (r *callRunner) newSession(clk *clock.Anchored, policy arbiter.Endpoint, as
 		Rec: recorder{r.c, r.log},
 		OnText: func(role, text string) {
 			r.c.sendJSON(map[string]string{"type": "transcript", "role": role, "text": text})
+		},
+		OnTextDelta: func(role, delta string) {
+			r.c.sendJSON(map[string]string{"type": "transcript_delta", "role": role, "text": delta})
+		},
+		OnPlayoutControl: func(ctrl session.PlayoutControl) {
+			msg := map[string]any{
+				"type":   "playout_control",
+				"action": ctrl.Action,
+				"gen_id": ctrl.GenID,
+			}
+			if ctrl.Gain > 0 {
+				msg["gain"] = ctrl.Gain
+			}
+			if ctrl.RampMs > 0 {
+				msg["ramp_ms"] = ctrl.RampMs
+			}
+			if ctrl.FadeOutMs > 0 {
+				msg["fade_out_ms"] = ctrl.FadeOutMs
+			}
+			r.c.sendJSON(msg)
 		},
 		Out: func(frame []int16) {
 			// Called from the pacer goroutine: copy and enqueue, never block.
@@ -637,9 +706,11 @@ type callIngester struct {
 	clk     *clock.Anchored
 	log     *slog.Logger
 
+	vadModel       vad.Model
 	eng            *vad.TickEngine
 	rf             *audio.Reframer
 	ring           *audio.Ring
+	ringMu         *sync.Mutex
 	batch          []vad.Block
 	pts            int64
 	samples        []int16
@@ -658,18 +729,37 @@ func (in *callIngester) initVAD(cfg experiment.Config) error {
 	} else {
 		vadModel = vad.NewEnergyModel(cfg.VAD.EnergyCenterDB, cfg.VAD.EnergySlopeDB)
 	}
+	in.vadModel = vadModel
 	in.eng = vad.NewEngine(
 		vadModel,
 		vad.Config{PosThreshold: cfg.VAD.PosThreshold, NegThreshold: cfg.VAD.NegThreshold, MinSilenceMs: cfg.VAD.MinSilenceMs, MinSpeechMs: cfg.VAD.MinSpeechMs},
 	)
 	in.rf = audio.NewReframer(audio.VADBlock)
-	in.ring = audio.NewRing(audio.RawRingSamples, 0) // raw branch (design 4.1 item 5)
+	if in.ring == nil {
+		in.ring = audio.NewRing(audio.RawRingSamples, 0) // raw branch (design 4.1 item 5)
+	}
 	in.batch = make([]vad.Block, 1)
 	return nil
 }
 
+func (in *callIngester) closeVAD() {
+	if in.eng != nil {
+		in.eng.Release(0)
+	}
+	if c, ok := in.vadModel.(io.Closer); ok {
+		_ = c.Close()
+	}
+}
+
 func (in *callIngester) onBlock(blockPts int64, block []int16) {
-	in.ring.Write(block)
+	if in.ringMu != nil {
+		in.ringMu.Lock()
+		in.ring.Write(block)
+		in.ringMu.Unlock()
+	} else {
+		in.ring.Write(block)
+	}
+	in.sess.OnMicBlock(block)
 	in.batch[0] = vad.Block{Session: 0, PtsSamples: blockPts, Samples: block}
 	in.sess.OnVAD(in.eng.ProcessTick(in.batch)[0])
 	in.sess.Tick()
@@ -679,6 +769,7 @@ func (in *callIngester) run(ctx context.Context, cfg experiment.Config) error {
 	if err := in.initVAD(cfg); err != nil {
 		return err
 	}
+	defer in.closeVAD()
 	// Unblock ReadMessage when the call's context ends (timeout or write failure).
 	stop := context.AfterFunc(ctx, func() { _ = in.c.conn.SetReadDeadline(time.Unix(1, 0)) })
 	defer stop()
@@ -730,11 +821,11 @@ func (in *callIngester) handleAudioFrame(ctx context.Context, data []byte) error
 }
 
 func (in *callIngester) muteWhileSpeaking(data []byte, samples []int16) ([]byte, []int16) {
-	if !in.sess.IsSpeaking() {
+	if !in.sess.IsSpeaking() || in.sess.IsBargeInEnabled() {
 		return data, samples
 	}
-	// No barge-in yet: send silence to ASR and VAD while agent audio is
-	// playing so speaker echo never buffers in Deepgram or spams VAD.
+	// Half-duplex fallback (barge-in disabled): send silence to ASR and VAD
+	// while agent audio is playing so speaker echo never triggers turns.
 	if len(in.silenceBuf) < len(data) {
 		in.silenceBuf = make([]byte, len(data))
 	}
@@ -746,14 +837,16 @@ func (in *callIngester) muteWhileSpeaking(data []byte, samples []int16) ([]byte,
 
 func (in *callIngester) handleControlMessage(ctx context.Context, data []byte) bool {
 	var m struct {
-		Type      string `json:"type"`
-		Language  string `json:"language"`
-		MicHz     int    `json:"mic_hz"`
-		PlayHz    int    `json:"play_hz"`
-		AEC       bool   `json:"aec"`
-		NS        bool   `json:"ns"`
-		AGC       bool   `json:"agc"`
-		Resampler string `json:"resampler"`
+		Type          string `json:"type"`
+		Language      string `json:"language"`
+		MicHz         int    `json:"mic_hz"`
+		PlayHz        int    `json:"play_hz"`
+		AEC           bool   `json:"aec"`
+		NS            bool   `json:"ns"`
+		AGC           bool   `json:"agc"`
+		Resampler     string `json:"resampler"`
+		GenID         uint64 `json:"gen_id"`
+		PlayedSamples int64  `json:"played_samples"`
 	}
 	if json.Unmarshal(data, &m) != nil {
 		return false
@@ -761,6 +854,8 @@ func (in *callIngester) handleControlMessage(ctx context.Context, data []byte) b
 	switch m.Type {
 	case "hangup":
 		return true
+	case "playout_ack":
+		in.sess.OnPlayoutAck(m.GenID, m.PlayedSamples)
 	case "client_meta":
 		in.log.LogAttrs(ctx, slog.LevelInfo, "client_meta",
 			slog.Int("mic_hz", m.MicHz),

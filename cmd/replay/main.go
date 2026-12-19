@@ -1,6 +1,6 @@
-// Command replay runs an annotated dataset through the Phase-0 kernel and
-// scores it (design section 8: cmd/replay). With the default virtual clock the
-// run is repeatable bit-for-bit; -realtime paces the audio at wall-clock speed.
+// Command replay runs an annotated dataset through the kernel and scores it
+// (design section 8: cmd/replay). With the default virtual clock the run is
+// repeatable bit-for-bit; -realtime paces the audio at wall-clock speed.
 //
 //	replay -dataset out/pause-set/manifest.json -out out/baseline-fixed500 -fixed-ms 500
 package main
@@ -11,14 +11,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/sayhi-captain/voxflow/eval/dataset"
 	"github.com/sayhi-captain/voxflow/eval/scorers"
 	"github.com/sayhi-captain/voxflow/internal/audio"
 	"github.com/sayhi-captain/voxflow/internal/experiment"
+	"github.com/sayhi-captain/voxflow/internal/inference"
 	"github.com/sayhi-captain/voxflow/internal/provider"
 	"github.com/sayhi-captain/voxflow/internal/replay"
 	"github.com/sayhi-captain/voxflow/internal/telemetry"
+	"github.com/sayhi-captain/voxflow/internal/vad"
 )
 
 func main() {
@@ -39,14 +42,21 @@ type report struct {
 
 func run() error {
 	var (
-		dsPath   = flag.String("dataset", "", "dataset manifest.json (required)")
-		outDir   = flag.String("out", "out/replay", "output directory")
-		cfgPath  = flag.String("config", "", "optional JSON config overriding defaults")
-		fixedMs  = flag.Int("fixed-ms", 0, "override endpoint.fixed_silence_ms")
-		packetMs = flag.Int("packet-ms", 20, "ingress packet size fed to the re-framer")
-		tailMs   = flag.Int("tail-ms", 3000, "silence appended after each file")
-		realtime = flag.Bool("realtime", false, "pace audio at wall-clock speed (slow)")
-		limit    = flag.Int("limit", 0, "score only the first N items (0 = all)")
+		dsPath         = flag.String("dataset", "", "dataset manifest.json (required)")
+		outDir         = flag.String("out", "out/replay", "output directory")
+		cfgPath        = flag.String("config", "", "optional JSON config overriding defaults")
+		arm            = flag.String("arm", "", "override endpoint.arm (fixed|dynamic_lexical|dynamic_prob)")
+		fixedMs        = flag.Int("fixed-ms", 0, "override endpoint.fixed_silence_ms")
+		vadStrategy    = flag.String("vad-strategy", vad.StrategyEnergy, "VAD strategy (energy|silero)")
+		sileroModel    = flag.String("silero-model", "", "path to Silero v5 ONNX model when -vad-strategy=silero")
+		inferSock      = flag.String("infer-sock", "", "inference worker UDS path or host:port for dynamic_prob")
+		inferTimeoutMs = flag.Int("infer-timeout-ms", 150, "per-request inference deadline in ms")
+		asrDir         = flag.String("asr-dir", "", "optional directory of <id>.asr.json deterministic ASR transcripts")
+		useAnnASR      = flag.Bool("ann-asr", false, "derive deterministic ReplayASR events from annotation span transcripts when no <id>.asr.json exists")
+		packetMs       = flag.Int("packet-ms", 20, "ingress packet size fed to the re-framer")
+		tailMs         = flag.Int("tail-ms", 3000, "silence appended after each file")
+		realtime       = flag.Bool("realtime", false, "pace audio at wall-clock speed (slow)")
+		limit          = flag.Int("limit", 0, "score only the first N items (0 = all)")
 	)
 	flag.Parse()
 	if *dsPath == "" {
@@ -61,15 +71,34 @@ func run() error {
 			return err
 		}
 	}
+	if *arm != "" {
+		cfg.Endpoint.Arm = *arm
+		cfg.ExperimentID = *arm
+	}
 	if *fixedMs > 0 {
 		cfg.Endpoint.FixedSilenceMs = *fixedMs
-		cfg.ExperimentID = fmt.Sprintf("fixed-%dms", *fixedMs)
+		if cfg.Endpoint.Arm == experiment.ArmFixed {
+			cfg.ExperimentID = fmt.Sprintf("fixed-%dms", *fixedMs)
+		}
 	}
 	if *realtime {
 		cfg.Clock = experiment.ClockRealtime
 	}
 	if err := cfg.Validate(); err != nil {
 		return err
+	}
+
+	var predictor provider.TurnPredictor
+	if *inferSock != "" {
+		cli, err := inference.NewClient(inference.Config{
+			Address:      *inferSock,
+			Timeout:      time.Duration(*inferTimeoutMs) * time.Millisecond,
+			ExperimentID: cfg.ExperimentID,
+		})
+		if err != nil {
+			return err
+		}
+		predictor = cli
 	}
 
 	ds, err := dataset.LoadManifest(*dsPath)
@@ -87,9 +116,13 @@ func run() error {
 	man.ClockMode = cfg.Clock
 	man.Seed = cfg.Seed
 	man.Language = ds.Lang
-	man.Models = []telemetry.ModelRef{{Name: "vad-energy", Version: "builtin", SHA256: ""}}
+	man.Models = []telemetry.ModelRef{{Name: "vad-" + *vadStrategy, Version: "builtin", SHA256: ""}}
+	asrMode := provider.ModeMock
+	if *asrDir != "" || *useAnnASR {
+		asrMode = "replay"
+	}
 	man.ProviderModes = map[string]string{
-		"asr": provider.ModeMock, "llm": provider.ModeMock, "tts": provider.ModeMock,
+		"asr": asrMode, "llm": provider.ModeMock, "tts": provider.ModeMock,
 	}
 
 	tlDir := filepath.Join(*outDir, "timelines")
@@ -108,8 +141,19 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		asrEvents, err := loadItemASREvents(*asrDir, it.ID, ld.Ann, *useAnnASR)
+		if err != nil {
+			return fmt.Errorf("%s: load asr: %w", it.ID, err)
+		}
 		res, err := replay.Run(cfg, pcm, replay.Options{
-			PacketMs: *packetMs, TailMs: *tailMs, Realtime: *realtime, Manifest: nil,
+			PacketMs:        *packetMs,
+			TailMs:          *tailMs,
+			Realtime:        *realtime,
+			Manifest:        nil,
+			ASREvents:       asrEvents,
+			VADStrategy:     *vadStrategy,
+			SileroModelPath: *sileroModel,
+			Predictor:       predictor,
 		})
 		if err != nil {
 			return fmt.Errorf("%s: %w", it.ID, err)
@@ -130,11 +174,18 @@ func run() error {
 	}
 
 	sum := scorers.Aggregate(scores)
+	isG1Baseline := cfg.Endpoint.Arm == experiment.G1BaselineArm && cfg.Endpoint.FixedSilenceMs == experiment.G1BaselineFixedSilenceMs
+	gateNotes := map[string]string{
+		"G1": "relative PIR reduction >= 50% vs locked fixed-500 baseline, median response gap <= baseline + 100 ms",
+	}
+	if isG1Baseline {
+		gateNotes["G1_baseline"] = "locked: fixed 500 ms (design 4.4)"
+	} else {
+		gateNotes["G1_baseline"] = fmt.Sprintf("non-baseline arm (%s, fixed_silence_ms=%d); G1 baseline is locked to %s %d ms", cfg.Endpoint.Arm, cfg.Endpoint.FixedSilenceMs, experiment.G1BaselineArm, experiment.G1BaselineFixedSilenceMs)
+	}
 	rep := report{
 		Experiment: cfg.ExperimentID, Dataset: ds.Name, Quality: man.Quality, Excluded: excluded, Summary: sum,
-		Gate: map[string]string{
-			"G1": "relative PIR reduction >= 50% vs this fixed-500 baseline, median response gap <= baseline + 100 ms",
-		},
+		Gate: gateNotes,
 	}
 	if ds.Synthetic {
 		rep.Gate["synthetic"] = "dataset is synthetic: plumbing/regression only, do not freeze gates from these numbers"
@@ -147,6 +198,25 @@ func run() error {
 	}
 	printSummary(cfg, ds, sum, man.Quality)
 	return nil
+}
+
+func loadItemASREvents(asrDir, id string, ann *dataset.Annotation, useAnnFallback bool) ([]replay.ASREvent, error) {
+	if asrDir != "" {
+		p := filepath.Join(asrDir, id+".asr.json")
+		if b, err := os.ReadFile(p); err == nil {
+			var evs []replay.ASREvent
+			if err := json.Unmarshal(b, &evs); err != nil {
+				return nil, err
+			}
+			return evs, nil
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+	if useAnnFallback && ann != nil {
+		return replay.ASREventsFromAnnotation(ann), nil
+	}
+	return nil, nil
 }
 
 func writeTimeline(path string, evs []telemetry.Event) error {

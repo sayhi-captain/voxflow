@@ -52,7 +52,7 @@ const postPlaybackEchoGuardMs = 700
 // so structured logs can be compared directly after switching strategies.
 type Capabilities struct {
 	VAD      string // e.g. "energy", "silero"
-	Endpoint string // e.g. "dynamic_lexical", "fixed", "smart_turn"
+	Endpoint string // e.g. "dynamic_lexical", "fixed", "dynamic_prob"
 	BargeIn  string // e.g. "disabled", "backchannel_classifier"
 	Intent   string // e.g. "direct_llm", "embed_fast_path"
 	ASR      string // e.g. "deepgram/nova-3"
@@ -95,14 +95,17 @@ func (c Capabilities) LogAttrs() []slog.Attr {
 
 // Deps are the collaborators of one session.
 type Deps struct {
-	ID     uint32
-	Clock  clock.Clock
-	Cfg    experiment.Config
-	Policy arbiter.Endpoint
-	ASR    provider.StreamingASR // optional; Finalize is called at t_trigger
-	LLM    provider.LLM
-	TTS    provider.TTS // mock path (one-shot)
-	Rec    telemetry.Recorder
+	ID        uint32
+	Clock     clock.Clock
+	Cfg       experiment.Config
+	Policy    arbiter.Endpoint
+	ASR       provider.StreamingASR  // optional; Finalize is called at t_trigger
+	Predictor provider.TurnPredictor // optional; PredictTurn is dispatched asynchronously at t_trigger
+	// RawAudio, if set, returns up to maxSamples of recent raw 16 kHz PCM for TurnPredictor.
+	RawAudio func(maxSamples int) []int16
+	LLM      provider.LLM
+	TTS      provider.TTS // mock path (one-shot)
+	Rec      telemetry.Recorder
 	// Log, if set, receives structured server-side call logs pre-bound with call_id.
 	Log *slog.Logger
 	// Caps records the active capability module identifiers for structured logging.
@@ -138,6 +141,18 @@ type Deps struct {
 	// OnText reports transcript lines ("user" at commit, "agent" at the end of
 	// a reply). Must not block.
 	OnText func(role, text string)
+	// OnTextDelta reports incremental streamed reply text (e.g. LLM chunks with
+	// control markers stripped). Optional; must not block.
+	OnTextDelta func(role, delta string)
+
+	// Phase 2 full-duplex barge-in additions.
+	// Backchannel classifies short overlap utterances as backchannel vs interrupt.
+	Backchannel provider.BackchannelClassifier
+	// BargeCfg overrides Cfg.Barge when non-zero.
+	BargeCfg arbiter.BargeConfig
+	// OnPlayoutControl emits duck/resume/flush directives to the transport layer.
+	// Called with the session lock held; must not block.
+	OnPlayoutControl func(ctrl PlayoutControl)
 }
 
 // Stats is a snapshot of session counters.
@@ -190,7 +205,25 @@ type Session struct {
 	carry   string // text restored after a late continuation
 	// userText is the committed turn's text, kept until the reply completes so
 	// a late continuation can merge it with what the user says next.
-	userText string
+	userText      string
+	lastAgentText string
+
+	// in-flight async TurnPredictor cancellation and generation for the active pause
+	predCancel context.CancelFunc
+	predSeq    uint64
+
+	// Phase 2 barge-in arbiter and overlap state
+	barge            *arbiter.BargeArbiter
+	fadeOutMs        int
+	clientBufSamples int64
+	bcCancel         context.CancelFunc
+	bcSeq            uint64
+	bargeFinals      []string
+	bargeInterim     string
+	bargeStartTs     int64
+	sentSamples      int64
+	ackedGen         uint64
+	ackedSamples     int64
 
 	hist []provider.Message
 
@@ -237,6 +270,10 @@ func New(d Deps) *Session {
 	if egMs <= 0 {
 		egMs = postPlaybackEchoGuardMs
 	}
+	barge, err := arbiter.NewBargeArbiter(resolveBargeConfig(d))
+	if err != nil {
+		barge, _ = arbiter.NewBargeArbiter(arbiter.DefaultBargeConfig())
+	}
 	return &Session{
 		d:                d,
 		tTrigger:         clock.MsToSamples(int64(c.Endpoint.TTriggerMs)),
@@ -246,6 +283,9 @@ func New(d Deps) *Session {
 		echoGuardSamples: clock.MsToSamples(int64(egMs)),
 		chunkCfg:         d.ChunkerCfg,
 		lang:             d.Language,
+		barge:            barge,
+		fadeOutMs:        10,
+		clientBufSamples: clock.MsToSamples(50),
 	}
 }
 
@@ -271,9 +311,38 @@ func (s *Session) notifyText(role, text string) {
 	}
 }
 
+func (s *Session) notifyTextDelta(role, delta string) {
+	if s.d.OnTextDelta != nil {
+		s.d.OnTextDelta(role, delta)
+	}
+}
+
 func (s *Session) updatePolicyTextLocked() {
 	if ta, ok := s.d.Policy.(arbiter.TextAware); ok {
 		ta.OnText(s.peekUserTextLocked())
+	}
+}
+
+func (s *Session) policySignalsLocked() (arbiter.SignalSnapshot, bool) {
+	obs, ok := s.d.Policy.(arbiter.SignalObserver)
+	if !ok {
+		return arbiter.SignalSnapshot{}, false
+	}
+	return obs.Signals(), true
+}
+
+func attachPolicySignals(payload map[string]any, sig arbiter.SignalSnapshot, ok bool) {
+	if !ok {
+		return
+	}
+	if sig.TurnKind != "" {
+		payload["turn_kind"] = sig.TurnKind
+	}
+	if sig.DigitMode {
+		payload["digit_mode"] = true
+	}
+	if sig.WindowSamples > 0 {
+		payload["window_ms"] = round1(clock.SamplesToMs(sig.WindowSamples))
 	}
 }
 
@@ -290,7 +359,11 @@ func (s *Session) Start(m *telemetry.Manifest) {
 	s.started = true
 	_, _ = s.m.Apply(state.SessionStartedNoGreeting)
 	s.id.NextTurn()
-	s.turnOpenedAt = s.now()
+	now := s.now()
+	s.turnOpenedAt = now
+	if s.barge != nil {
+		s.barge.OnSessionStart(now)
+	}
 	p := map[string]any{"config_hash": s.d.Cfg.Hash(), "arm": s.d.Cfg.Endpoint.Arm}
 	if m != nil {
 		p["manifest"] = m
@@ -304,7 +377,8 @@ func (s *Session) Start(m *telemetry.Manifest) {
 func (s *Session) IsSpeaking() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.m.State() == state.Speaking
+	st := s.m.State()
+	return st == state.Speaking || st == state.InterruptPending
 }
 
 func (s *Session) requestHangupLocked(reason string) {
@@ -319,9 +393,29 @@ func (s *Session) requestHangupLocked(reason string) {
 
 // OnVAD consumes one per-block VAD result for this session.
 func (s *Session) OnVAD(r vad.Result) {
+	var bcDisp *bcDispatch
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || !s.started {
+	if s.closed || !s.started || s.hangupRequested {
+		s.mu.Unlock()
+		return
+	}
+	st := s.m.State()
+	if (st == state.Speaking || st == state.InterruptPending) && s.barge != nil && s.barge.Enabled() {
+		now := s.now()
+		switch r.Event {
+		case vad.EventSpeechStart:
+			s.emit(telemetry.VADSpeechStart, r.EventTs, 0, 0, nil)
+			s.userSpeaking = true
+			s.silenceTimeouts = 0
+		case vad.EventSpeechEnd:
+			s.emit(telemetry.VADSpeechEnd, r.EventTs, 0, 0, map[string]any{"decided_at": r.PtsSamples + audio.VADBlock})
+			s.userSpeaking = false
+			s.lastSpeechMs = r.SpeechMs
+		}
+		d := s.barge.OnVAD(r, st == state.Speaking, st == state.InterruptPending, now)
+		bcDisp = s.handleBargeDecisionLocked(d, now)
+		s.mu.Unlock()
+		s.dispatchBackchannel(bcDisp)
 		return
 	}
 	switch r.Event {
@@ -334,6 +428,7 @@ func (s *Session) OnVAD(r vad.Result) {
 		s.silenceTimeouts = 0
 		switch s.m.State() {
 		case state.EvaluatingEOU:
+			s.cancelPredictionLocked()
 			_, _ = s.m.Apply(state.SpeechResumed)
 		case state.Thinking:
 			if s.d.RequireText {
@@ -362,15 +457,58 @@ func (s *Session) OnVAD(r vad.Result) {
 			)
 		}
 	}
+	s.mu.Unlock()
 }
 
-// OnASR consumes a partial or final transcript. While the agent is speaking
-// the session does not listen (no barge-in yet), so results are dropped; this
-// also stops echo of the agent's own voice from becoming the next user turn.
+// OnASR consumes a partial or final transcript. When barge-in is enabled,
+// transcripts arriving during Speaking / InterruptPending feed the barge-in
+// arbiter (escape keywords + backchannel classification) and are promoted to
+// the next user turn on confirmed interruption.
 func (s *Session) OnASR(r provider.ASRResult) {
+	var bcDisp *bcDispatch
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.closed || !s.started || s.hangupRequested || r.Text == "" {
+		s.mu.Unlock()
+		return
+	}
+	st := s.m.State()
+	if st == state.Speaking || st == state.InterruptPending {
+		if s.barge == nil || !s.barge.Enabled() {
+			s.mu.Unlock()
+			return
+		}
+		if st == state.Speaking && !s.barge.AcceptingASR() {
+			// Drop stale trailing ASR from the prior turn or speaker echo when no
+			// echo-clean user speech onset is active in the current agent turn.
+			s.emit(telemetry.StaleDropped, s.now(), s.gen, 0, map[string]any{"kind": "asr_during_speaking_no_onset"})
+			s.mu.Unlock()
+			return
+		}
+		now := s.now()
+		typ := telemetry.ASRPartial
+		if r.Final {
+			s.bargeFinals = append(s.bargeFinals, r.Text)
+			s.bargeInterim = ""
+			typ = telemetry.ASRFinal
+		} else {
+			s.bargeInterim = r.Text
+		}
+		payload := map[string]any{"text": r.Text, "during_playback": true}
+		if r.Language != "" {
+			payload["lang"] = r.Language
+		}
+		if r.Confidence > 0 {
+			payload["conf"] = r.Confidence
+		}
+		s.emit(typ, now, s.gen, 0, payload)
+		d := s.barge.OnASR(s.peekBargeTextLocked(), r.Final, st == state.Speaking, st == state.InterruptPending, now)
+		bcDisp = s.handleBargeDecisionLocked(d, now)
+		s.mu.Unlock()
+		s.dispatchBackchannel(bcDisp)
+		return
+	}
 	if s.shouldIgnoreASRLocked(r) {
+		s.mu.Unlock()
 		return
 	}
 	if s.d.RequireText && s.m.State() == state.Thinking {
@@ -387,11 +525,14 @@ func (s *Session) OnASR(r provider.ASRResult) {
 	if r.Confidence > 0 {
 		payload["conf"] = r.Confidence
 	}
+	sig, ok := s.policySignalsLocked()
+	attachPolicySignals(payload, sig, ok)
 	s.emit(typ, now, 0, 0, payload)
+	s.mu.Unlock()
 }
 
 func (s *Session) shouldIgnoreASRLocked(r provider.ASRResult) bool {
-	if s.closed || !s.started || r.Text == "" || s.m.State() == state.Speaking {
+	if s.closed || !s.started || r.Text == "" || s.m.State() == state.Speaking || s.m.State() == state.InterruptPending {
 		return true
 	}
 	if !s.d.RequireText {
@@ -455,12 +596,31 @@ func (s *Session) clearUserTextLocked() {
 	s.updatePolicyTextLocked()
 }
 
+// maxTurnPredictorSamples caps raw audio sent to PredictTurn at 8 s (proto/inference.proto).
+const maxTurnPredictorSamples = 8 * audio.SampleRate
+
+func (s *Session) cancelPredictionLocked() {
+	if s.predCancel != nil {
+		s.predCancel()
+		s.predCancel = nil
+		s.predSeq++
+	}
+}
+
 // Tick evaluates endpointing at the current clock position. Call once per
 // 32 ms VAD tick, after OnVAD for the same tick.
 func (s *Session) Tick() {
-	var finalize bool
+	var (
+		finalize  bool
+		predCtx   context.Context
+		predReq   provider.TurnRequest
+		predTurn  uint64
+		predSeq   uint64
+		predictor provider.TurnPredictor
+		bcDisp    *bcDispatch
+	)
 	s.mu.Lock()
-	if s.closed || !s.started {
+	if s.closed || !s.started || s.hangupRequested {
 		s.mu.Unlock()
 		return
 	}
@@ -468,18 +628,111 @@ func (s *Session) Tick() {
 	switch s.m.State() {
 	case state.Listening:
 		finalize = s.tickListeningLocked(now)
+		if finalize && s.d.Predictor != nil {
+			s.cancelPredictionLocked()
+			s.predSeq++
+			predSeq = s.predSeq
+			predCtx, s.predCancel = context.WithCancel(context.Background())
+			predTurn = s.id.Turn()
+			predReq = provider.TurnRequest{
+				Tags:      state.Tags{Session: s.d.ID, TurnID: predTurn},
+				AgentText: s.lastAgentText,
+				UserText:  s.peekUserTextLocked(),
+				Language:  s.lang,
+			}
+			if s.d.RawAudio != nil {
+				predReq.PCM16 = s.d.RawAudio(maxTurnPredictorSamples)
+			}
+			predictor = s.d.Predictor
+		}
 	case state.EvaluatingEOU:
+		sig, hasSig := s.policySignalsLocked()
 		if d := s.d.Policy.Tick(now); d.Commit {
 			s.pendingEnd = false
-			s.commitLocked(now, d.SpeechEndTs, "silence", state.CommitReady)
+			s.commitLocked(now, d.SpeechEndTs, "silence", state.CommitReady, sig, hasSig)
+		}
+	case state.Speaking, state.InterruptPending:
+		if s.barge != nil && s.barge.Enabled() {
+			st := s.m.State()
+			d := s.barge.Tick(st == state.Speaking, st == state.InterruptPending, now)
+			bcDisp = s.handleBargeDecisionLocked(d, now)
 		}
 	}
 	asr := s.d.ASR
 	s.mu.Unlock()
 
-	// ASR.Finalize at t_trigger (design 4.5 L1) runs outside the lock.
-	if finalize && asr != nil {
-		_ = asr.Finalize(context.Background())
+	// ASR.Finalize, async TurnPredictor, and BackchannelClassifier run outside the lock.
+	if finalize {
+		if asr != nil {
+			_ = asr.Finalize(context.Background())
+		}
+		if predictor != nil {
+			sink := func(res provider.TurnResult) { s.onTurnPrediction(predTurn, predSeq, res) }
+			if err := predictor.PredictTurn(predCtx, predReq, sink); err != nil {
+				sink(provider.TurnResult{Err: err})
+			}
+		}
+	}
+	s.dispatchBackchannel(bcDisp)
+}
+
+func (s *Session) onTurnPrediction(turnID, seq uint64, res provider.TurnResult) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	if !s.id.AcceptUser(turnID) || seq != s.predSeq {
+		s.emit(telemetry.StaleDropped, s.now(), 0, 0, map[string]any{"kind": "turn_prediction", "turn_id": turnID})
+		return
+	}
+	now := s.now()
+	if res.Err != nil {
+		s.emit(telemetry.InferenceDegraded, now, 0, 0, map[string]any{
+			"component": "turn_predictor",
+			"error":     res.Err.Error(),
+		})
+		if s.d.Log != nil {
+			s.d.Log.LogAttrs(context.Background(), slog.LevelWarn, "inference_degraded",
+				slog.Uint64("turn", turnID),
+				slog.String("component", "turn_predictor"),
+				slog.String("error", res.Err.Error()),
+			)
+		}
+		return
+	}
+	if s.m.State() != state.EvaluatingEOU {
+		return
+	}
+	if pa, ok := s.d.Policy.(arbiter.ProbAware); ok {
+		pa.OnEOUProb(res.EOUProb, turnID, now)
+	}
+	payload := map[string]any{"eou_prob": res.EOUProb}
+	if res.ModelVersion != "" {
+		payload["model_version"] = res.ModelVersion
+	}
+	if res.InferMs > 0 {
+		payload["infer_ms"] = res.InferMs
+	}
+	if res.QueueMs > 0 {
+		payload["queue_ms"] = res.QueueMs
+	}
+	sig, ok := s.policySignalsLocked()
+	attachPolicySignals(payload, sig, ok)
+	s.emit(telemetry.TurnEvaluated, now, 0, float64(res.InferMs), payload)
+	if s.d.Log != nil {
+		attrs := []slog.Attr{
+			slog.Uint64("turn", turnID),
+			slog.Float64("eou_prob", math.Round(res.EOUProb*10000)/10000),
+			slog.Float64("audio_prob", math.Round(res.AudioProb*10000)/10000),
+			slog.Float64("text_prob", math.Round(res.TextProb*10000)/10000),
+			slog.Uint64("infer_ms", uint64(res.InferMs)),
+			slog.Uint64("queue_ms", uint64(res.QueueMs)),
+		}
+		if res.ModelVersion != "" {
+			attrs = append(attrs, slog.String("model_version", res.ModelVersion))
+		}
+		s.d.Log.LogAttrs(context.Background(), slog.LevelInfo, "turn_evaluated", attrs...)
 	}
 }
 
@@ -500,7 +753,8 @@ func (s *Session) tickListeningLocked(now int64) bool {
 func (s *Session) handleNoSpeechTimeoutLocked(now int64) {
 	s.emit(telemetry.UserSilenceTimeout, now, 0, 0, nil)
 	if !s.d.RequireText {
-		s.commitLocked(now, s.turnOpenedAt, "no_speech", state.NoSpeechTimeout)
+		sig, hasSig := s.policySignalsLocked()
+		s.commitLocked(now, s.turnOpenedAt, "no_speech", state.NoSpeechTimeout, sig, hasSig)
 		return
 	}
 	s.silenceTimeouts++
@@ -530,6 +784,9 @@ func (s *Session) resetGenLocked() {
 	s.chunkIdx = 0
 	s.genStage = ""
 	s.genLog = nil
+	s.sentSamples = 0
+	s.ackedGen = 0
+	s.ackedSamples = 0
 }
 
 // stripEndCallMarkerLocked removes EndCallMarker from streamed LLM text while
@@ -563,7 +820,8 @@ func (s *Session) stripEndCallMarkerLocked(delta string, final bool) (string, bo
 }
 
 // commitLocked closes the user turn and starts a committed generation.
-func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.Trigger) {
+func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.Trigger, sig arbiter.SignalSnapshot, hasSig bool) {
+	s.cancelPredictionLocked()
 	hasPartial := s.interim != ""
 	text := s.peekUserTextLocked()
 	if s.d.RequireText && text == "" && trig == state.CommitReady {
@@ -590,9 +848,11 @@ func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.T
 		s.genLog = s.d.Log.With(slog.Uint64("turn", s.id.Turn()), slog.Uint64("gen", gen))
 	}
 	s1 := clock.SamplesToMs(now - speechEnd)
-	s.emit(telemetry.TurnCommitted, now, gen, s1, map[string]any{
+	commitPayload := map[string]any{
 		"arm": s.d.Cfg.Endpoint.Arm, "reason": reason, "speech_end_ts": speechEnd,
-	})
+	}
+	attachPolicySignals(commitPayload, sig, hasSig)
+	s.emit(telemetry.TurnCommitted, now, gen, s1, commitPayload)
 	s.logTurnCommittedLocked(now, reason, text, s1, hasPartial)
 	s.route = s.d.Clock.AfterFunc(s.routeDur, func() { s.onRoute(gen) })
 }
@@ -744,6 +1004,9 @@ func (s *Session) consumeLLMChunkLocked(gen uint64, c provider.LLMChunk) (llmStr
 		s.emit(telemetry.LLMFirstToken, now, gen, clock.SamplesToMs(now-s.routeTs), nil)
 	}
 	s.reply.WriteString(clean)
+	if clean != "" {
+		s.notifyTextDelta("agent", clean)
+	}
 	chunks := s.chunk.Feed(clean)
 	if c.Final {
 		if r := s.chunk.Flush(); r != "" {
@@ -884,7 +1147,7 @@ func (s *Session) failGenLocked(gen uint64, component string, err error) {
 		s.dropLastUserMsgLocked()
 		s.userText = "" // the user was not answered; they will have to repeat
 		s.resetGenLocked()
-	case state.Speaking:
+	case state.Speaking, state.InterruptPending:
 		s.genCancel()
 		s.ttsDone = true
 	}
@@ -906,7 +1169,7 @@ func (s *Session) PumpFrame() {
 		return
 	}
 	st := s.m.State()
-	if (st != state.Thinking && st != state.Speaking) || s.gen == 0 || s.id.Live() != s.gen {
+	if (st != state.Thinking && st != state.Speaking && st != state.InterruptPending) || s.gen == 0 || s.id.Live() != s.gen {
 		s.mu.Unlock()
 		return
 	}
@@ -923,6 +1186,10 @@ func (s *Session) PumpFrame() {
 			s.frame[i] = 0
 		}
 		s.pcm = s.pcm[n:]
+		s.sentSamples += int64(n)
+		if s.barge != nil && s.barge.Enabled() {
+			s.barge.OnAgentAudio(s.frame[:])
+		}
 		out := s.d.Out
 		s.mu.Unlock()
 		out(s.frame[:])
@@ -944,11 +1211,15 @@ func (s *Session) onFirstAudioFrameLocked(gen uint64) bool {
 	}
 	s.firstFrame = true
 	s.clearUserTextLocked() // anything transcribed so far is stale or echo
+	s.clearBargeTextLocked()
 	if !s.userSpeaking {
 		s.pendingEnd = false // discard any noise blip that ended during Thinking
 	}
 	now := s.now()
 	s.firstAudioTs = now
+	if s.barge != nil {
+		s.barge.OnAgentStart(now, true)
+	}
 	e2eMs := clock.SamplesToMs(now - s.speechEndTs)
 	firstSentenceMs, ttsTTFBMs := s.ttsLatencyMsLocked(now)
 	s.emit(telemetry.TTSFirstAudio, now, gen, e2eMs, map[string]any{
@@ -989,6 +1260,10 @@ func (s *Session) onTTS(gen uint64, a provider.TTSAudio) {
 	}
 	now := s.now()
 	s.firstAudioTs = now
+	s.clearBargeTextLocked()
+	if s.barge != nil {
+		s.barge.OnAgentStart(now, true)
+	}
 	stages := map[string]any{
 		"s1_endpoint_ms":       clock.SamplesToMs(s.commitTs - s.speechEndTs),
 		"s2_text_ms":           0.0, // NullASR: transcript never gates the commit
@@ -1020,13 +1295,24 @@ func (s *Session) completeLocked(gen uint64) {
 	now := s.now()
 	endCall := s.endCallPending
 	s.turnsAnswered++
-	s.emit(telemetry.TTSCompleted, now, gen, 0, nil)
+	var ttsDonePayload map[string]any
+	if endCall {
+		ttsDonePayload = map[string]any{"end_call": true}
+	}
+	s.emit(telemetry.TTSCompleted, now, gen, 0, ttsDonePayload)
 	reply := strings.TrimSpace(s.reply.String())
 	if reply != "" {
+		s.lastAgentText = reply
 		s.hist = append(s.hist, provider.Message{Role: "assistant", Content: reply})
 		s.notifyText("agent", reply)
 	}
-	s.logTurnSummaryLocked(reply)
+	s.logTurnSummaryLocked(reply, false)
+	s.cancelBackchannelLocked()
+	if s.barge != nil {
+		s.barge.OnAgentEnd()
+	}
+	s.clearBargeTextLocked()
+	s.bargeStartTs = 0
 	s.id.CancelGen(gen)
 	s.genCancel()
 	s.resetGenLocked()
@@ -1052,12 +1338,13 @@ func (s *Session) completeLocked(gen uint64) {
 	}
 }
 
-func (s *Session) logTurnSummaryLocked(reply string) {
+func (s *Session) logTurnSummaryLocked(reply string, interrupted bool) {
 	if s.genLog == nil || s.firstAudioTs <= 0 {
 		return
 	}
 	firstSentenceMs, ttsTTFBMs := s.ttsLatencyMsLocked(s.firstAudioTs)
 	sumAttrs := append(s.d.Caps.LogAttrs(),
+		slog.Bool("interrupted", interrupted),
 		slog.Float64("e2e_ms", round1(clock.SamplesToMs(s.firstAudioTs-s.speechEndTs))),
 		slog.Float64("s1_endpoint_ms", round1(clock.SamplesToMs(s.commitTs-s.speechEndTs))),
 		slog.Float64("s3_route_ms", round1(clock.SamplesToMs(s.routeTs-s.commitTs))),
@@ -1136,6 +1423,8 @@ func (s *Session) Close() {
 		return
 	}
 	s.closed = true
+	s.cancelPredictionLocked()
+	s.cancelBackchannelLocked()
 	_, _ = s.m.Apply(state.Hangup)
 	if s.genCancel != nil {
 		s.genCancel()

@@ -97,6 +97,64 @@ type StreamingTTS interface {
 	Open(ctx context.Context, req TTSRequest, sink func(TTSAudio)) (TTSInput, error)
 }
 
+// TurnRequest carries inputs for an asynchronous EOU probability prediction
+// (design 6.2 PredictTurn) dispatched at t_trigger.
+type TurnRequest struct {
+	Tags       state.Tags
+	PCM16      []int16 // optional: last <= 8 s of raw 16 kHz mono user audio
+	AgentText  string  // previous agent utterance (text arm)
+	UserText   string  // current partial/final user transcript (text arm)
+	Language   string
+	DeadlineMs uint32
+}
+
+// TurnResult is the outcome of one PredictTurn request.
+type TurnResult struct {
+	EOUProb      float64 // model-native EOU probability in [0, 1]
+	AudioProb    float64 // optional audio-arm probability
+	TextProb     float64 // optional text-arm probability
+	ModelVersion string
+	InferMs      uint32
+	QueueMs      uint32
+	Err          error
+}
+
+// TurnPredictor estimates end-of-turn probability asynchronously at t_trigger.
+// Like LLM and TTS it is callback-style so virtual-clock replay runs stay
+// single-threaded and deterministic, while live clients invoke sink from their
+// RPC goroutine. Callers must not hold locks across PredictTurn.
+type TurnPredictor interface {
+	PredictTurn(ctx context.Context, req TurnRequest, sink func(TurnResult)) error
+}
+
+// BackchannelRequest carries inputs for an asynchronous ClassifyBackchannel
+// RPC (proto/inference.proto) dispatched during InterruptPending arbitration.
+type BackchannelRequest struct {
+	Tags             state.Tags
+	Text             string    // current partial/final user transcript during overlap
+	AgentText        string    // optional agent utterance being spoken
+	SpeechMs         uint32    // duration of user overlap speech in milliseconds
+	AcousticFeatures []float32 // optional acoustic features (e.g. rms_db, peak_db, zcr)
+	Language         string
+	DeadlineMs       uint32
+}
+
+// BackchannelResult is the outcome of one ClassifyBackchannel request.
+type BackchannelResult struct {
+	IsBackchannel bool
+	Confidence    float64
+	IntentLabel   string // e.g. "backchannel", "escape_keyword", "interruption", "noise"
+	ModelVersion  string
+	InferMs       uint32
+	Err           error
+}
+
+// BackchannelClassifier distinguishes passive backchannels/noise from real
+// user interruptions during InterruptPending arbitration.
+type BackchannelClassifier interface {
+	ClassifyBackchannel(ctx context.Context, req BackchannelRequest, sink func(BackchannelResult)) error
+}
+
 // Mode values recorded in the run manifest.
 const (
 	ModeMock   = "mock"

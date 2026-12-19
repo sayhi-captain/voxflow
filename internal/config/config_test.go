@@ -86,7 +86,7 @@ func TestLoadRejectsUnknownFieldsAndMissingSecrets(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsUnimplementedModelStrategies(t *testing.T) {
+func TestLoadModelStrategies(t *testing.T) {
 	env := baseEnv()
 	env["VOXFLOW_VAD_STRATEGY"] = vad.StrategySilero
 	_, err := Load("", mapGetter(env))
@@ -95,10 +95,23 @@ func TestLoadRejectsUnimplementedModelStrategies(t *testing.T) {
 	}
 
 	env = baseEnv()
-	env["VOXFLOW_ENDPOINT_STRATEGY"] = arbiter.StrategySmartTurn
-	_, err = Load("", mapGetter(env))
-	if !errors.Is(err, arbiter.ErrModelNotImplemented) {
-		t.Fatalf("expected arbiter.ErrModelNotImplemented, got %v", err)
+	env["VOXFLOW_ENDPOINT_STRATEGY"] = arbiter.StrategyDynamicProb
+	cfg, err := Load("", mapGetter(env))
+	if err != nil {
+		t.Fatalf("expected dynamic_prob strategy to load, got %v", err)
+	}
+	ep, err := cfg.NewEndpoint()
+	if err != nil {
+		t.Fatalf("NewEndpoint failed: %v", err)
+	}
+	if _, ok := ep.(arbiter.ProbAware); !ok {
+		t.Fatal("dynamic_prob endpoint should implement arbiter.ProbAware")
+	}
+
+	env = baseEnv()
+	env["VOXFLOW_ENDPOINT_STRATEGY"] = "smart_turn"
+	if _, err := Load("", mapGetter(env)); err == nil {
+		t.Fatal("deprecated smart_turn strategy should be rejected")
 	}
 }
 
@@ -121,5 +134,55 @@ func TestSecretNeverSerializesOrLogs(t *testing.T) {
 	log.LogAttrs(context.Background(), slog.LevelInfo, "check", slog.Any("key", cfg.LLM.APIKey))
 	if strings.Contains(buf.String(), "oa-secret") || !strings.Contains(buf.String(), "[redacted]") {
 		t.Fatalf("secret log output = %s", buf.String())
+	}
+}
+
+func TestInferenceConfigAndPredictor(t *testing.T) {
+	env := baseEnv()
+	cfg, err := Load("", mapGetter(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pred, err := cfg.NewTurnPredictor()
+	if err != nil || pred != nil {
+		t.Fatalf("empty socket should return (nil, nil), got (%v, %v)", pred, err)
+	}
+
+	env["VOXFLOW_INFER_SOCKET"] = "/run/voice/infer.sock"
+	env["VOXFLOW_INFER_TIMEOUT_MS"] = "120"
+	env["VOXFLOW_W_MIN_MS"] = "300"
+	env["VOXFLOW_W_MAX_MS"] = "1600"
+	env["VOXFLOW_W_MAX_DIGIT_MS"] = "2600"
+	env["VOXFLOW_P_HI"] = "0.92"
+	env["VOXFLOW_P_LO"] = "0.60"
+	cfg, err = Load("", mapGetter(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Inference.TimeoutMs != 120 ||
+		cfg.Endpoint.WMinMs != 300 ||
+		cfg.Endpoint.WMaxMs != 1600 ||
+		cfg.Endpoint.WMaxDigitMs != 2600 ||
+		cfg.Endpoint.PHi != 0.92 ||
+		cfg.Endpoint.PLo != 0.60 {
+		t.Fatalf("unexpected overrides: infer=%+v endpoint=%+v", cfg.Inference, cfg.Endpoint)
+	}
+	expCfg := cfg.ExperimentConfig()
+	if expCfg.Endpoint.WMinMs != 300 || expCfg.Endpoint.WMaxMs != 1600 || expCfg.Endpoint.WMaxDigitMs != 2600 ||
+		expCfg.Endpoint.PHi != 0.92 || expCfg.Endpoint.PLo != 0.60 {
+		t.Fatalf("ExperimentConfig().Endpoint = %+v", expCfg.Endpoint)
+	}
+	h1 := expCfg.Hash()
+	env["VOXFLOW_W_MAX_DIGIT_MS"] = "3000"
+	cfg2, err := Load("", mapGetter(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.ExperimentConfig().Hash() == h1 {
+		t.Fatal("changing VOXFLOW_W_MAX_DIGIT_MS must change ExperimentConfig().Hash()")
+	}
+	pred, err = cfg.NewTurnPredictor()
+	if err != nil || pred == nil {
+		t.Fatalf("configured socket should construct predictor, got (%v, %v)", pred, err)
 	}
 }

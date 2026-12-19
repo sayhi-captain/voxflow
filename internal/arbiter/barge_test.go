@@ -1,0 +1,296 @@
+package arbiter
+
+import (
+	"testing"
+
+	"github.com/sayhi-captain/voxflow/internal/clock"
+	"github.com/sayhi-captain/voxflow/internal/vad"
+)
+
+func msSamples(ms int64) int64 { return clock.MsToSamples(ms) }
+
+func TestBargeVADOnlyInterruptsAtOnsetGate(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeVADOnly
+	cfg.OnsetGateMs = 96
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.OnAgentStart(msSamples(1000), true)
+
+	// SpeechStart at 1500 ms -> below 96 ms onset gate
+	d := b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(1500), Speaking: true}, true, false, msSamples(1532))
+	if d.Action != BargeNone {
+		t.Fatalf("expected BargeNone before onset gate, got %v", d.Action)
+	}
+	// At 1596 ms -> reaches 96 ms onset gate -> immediate interrupt
+	d = b.Tick(true, false, msSamples(1596))
+	if d.Action != BargeInterrupt || d.Reason != "vad_only" {
+		t.Fatalf("expected BargeInterrupt(vad_only), got %+v", d)
+	}
+}
+
+func TestBargeTwoStageBackchannelResumes(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.OnAgentStart(msSamples(1000), true)
+
+	// Onset at 2000 ms (past 500 ms start boundary)
+	b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), Speaking: true}, true, false, msSamples(2032))
+	d := b.Tick(true, false, msSamples(2096))
+	if d.Action != BargeEnterPending {
+		t.Fatalf("expected BargeEnterPending, got %+v", d)
+	}
+
+	// User finishes short backchannel "嗯嗯" -> EventSpeechEnd then ASR
+	b.OnVAD(vad.Result{Event: vad.EventSpeechEnd, EventTs: msSamples(2200), Speaking: false}, false, true, msSamples(2210))
+	d = b.OnASR("嗯嗯", true, false, true, msSamples(2220))
+	if d.Action != BargeClassify {
+		t.Fatalf("expected BargeClassify, got %+v", d)
+	}
+
+	// ClassifyLocal returns backchannel with high confidence after SpeechEnd -> BargeResume
+	res := ClassifyLocal(d.Text, d.SpeechMs)
+	d = b.OnBackchannelResult(res, true, msSamples(2240))
+	if d.Action != BargeResume || d.Reason != "backchannel_filtered" {
+		t.Fatalf("expected BargeResume(backchannel_filtered), got %+v", d)
+	}
+}
+
+func TestBargeTwoStageOkayPrefixContinuesToInterrupt(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.OnAgentStart(msSamples(1000), true)
+
+	// User starts speaking "Okay, let's talk about driving."
+	b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), Speaking: true}, true, false, msSamples(2032))
+	if d := b.Tick(true, false, msSamples(2096)); d.Action != BargeEnterPending {
+		t.Fatalf("expected BargeEnterPending, got %+v", d)
+	}
+
+	// Interim single-token "Okay" while still speaking must not trigger premature classify.
+	if d := b.OnASR("Okay", false, false, true, msSamples(2260)); d.Action != BargeNone {
+		t.Fatalf("expected BargeNone on interim 'Okay' while speaking, got %+v", d)
+	}
+
+	// Even if ASR finalizes "Okay." while user is still speaking, never resume mid-utterance.
+	d := b.OnASR("Okay.", true, false, true, msSamples(2400))
+	if d.Action != BargeClassify {
+		t.Fatalf("expected BargeClassify on final 'Okay.', got %+v", d)
+	}
+	res := ClassifyLocal(d.Text, d.SpeechMs)
+	if d = b.OnBackchannelResult(res, true, msSamples(2420)); d.Action != BargeNone {
+		t.Fatalf("expected BargeNone (stay ducked) while user still speaking, got %+v", d)
+	}
+
+	// Continuation arrives -> classifies as interruption and interrupts immediately.
+	d = b.OnASR("Okay. Let's talk about driving", false, false, true, msSamples(2520))
+	if d.Action != BargeClassify {
+		t.Fatalf("expected BargeClassify on continuation, got %+v", d)
+	}
+	res = ClassifyLocal(d.Text, d.SpeechMs)
+	d = b.OnBackchannelResult(res, true, msSamples(2540))
+	if d.Action != BargeInterrupt || d.Reason != "classifier_interrupt" {
+		t.Fatalf("expected BargeInterrupt(classifier_interrupt), got %+v", d)
+	}
+}
+
+func TestBargeClassifyLocalRecognizesMhmm(t *testing.T) {
+	for _, txt := range []string{"Mhmm.", "mmhmm", "uhhuh"} {
+		res := ClassifyLocal(txt, 350)
+		if !res.IsBackchannel || res.Confidence < 0.85 {
+			t.Fatalf("expected %q to be high-confidence backchannel, got %+v", txt, res)
+		}
+	}
+}
+
+func TestBargeTwoStageEscapeKeywordImmediateInterrupt(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.OnAgentStart(msSamples(1000), true)
+
+	for _, kw := range []string{"等一下", "停", "wait a second", "Hold on!", "actually no"} {
+		d := b.OnASR(kw, false, false, true, msSamples(2120))
+		if d.Action != BargeInterrupt || d.Reason != "escape_keyword" {
+			t.Fatalf("keyword %q: expected BargeInterrupt(escape_keyword), got %+v", kw, d)
+		}
+	}
+}
+
+func TestBargeTwoStageSustainedSpeechHitsDLong(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	cfg.DVerifyMs = 450
+	cfg.DLongMs = 700
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.OnAgentStart(msSamples(1000), true)
+	b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), Speaking: true}, true, false, msSamples(2032))
+	if d := b.Tick(true, false, msSamples(2096)); d.Action != BargeEnterPending {
+		t.Fatalf("expected BargeEnterPending, got %+v", d)
+	}
+	if d := b.Tick(false, true, msSamples(2450)); d.Action != BargeClassify {
+		t.Fatalf("expected BargeClassify at DVerify, got %+v", d)
+	}
+	if d := b.Tick(false, true, msSamples(2700)); d.Action != BargeInterrupt || d.Reason != "d_long" {
+		t.Fatalf("expected BargeInterrupt(d_long) at DLong, got %+v", d)
+	}
+}
+
+func TestBargeFalseInterruptTimeoutResumes(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	cfg.FalseInterruptResumeMs = 600
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.OnAgentStart(msSamples(1000), true)
+	b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), Speaking: true}, true, false, msSamples(2032))
+	b.Tick(true, false, msSamples(2096))
+	// Cough ends at 2180 ms with no ASR text
+	b.OnVAD(vad.Result{Event: vad.EventSpeechEnd, EventTs: msSamples(2180), Speaking: false}, false, true, msSamples(2244))
+	if d := b.Tick(false, true, msSamples(2700)); d.Action != BargeNone {
+		t.Fatalf("expected BargeNone before timeout, got %+v", d)
+	}
+	if d := b.Tick(false, true, msSamples(2780)); d.Action != BargeResume || d.Reason != "false_interrupt_timeout" {
+		t.Fatalf("expected BargeResume(false_interrupt_timeout), got %+v", d)
+	}
+}
+
+func TestEchoGateBlocksWarmupAndLowEnergy(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	cfg.AECWarmupMs = 1500
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.OnSessionStart(0)
+	b.OnAgentStart(msSamples(500), true)
+	d := b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(800), Speaking: true}, true, false, msSamples(832))
+	if d.Action != BargeEchoSuspected || d.Reason != "aec_warmup" {
+		t.Fatalf("expected BargeEchoSuspected(aec_warmup), got %+v", d)
+	}
+}
+
+func TestBargeIgnoresStaleASRWithoutActiveOnset(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.OnAgentStart(msSamples(1000), true)
+
+	// Stale trailing "No." from prior turn arrives while Speaking with no VAD onset.
+	d := b.OnASR("No.", true, true, false, msSamples(1200))
+	if d.Action != BargeNone {
+		t.Fatalf("expected stale ASR without onset to be ignored, got %+v", d)
+	}
+}
+
+func TestBargeEmptyTextShortVocalDoesNotHardInterrupt(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	cfg.DVerifyMs = 450
+	cfg.FalseInterruptResumeMs = 600
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.OnAgentStart(msSamples(1000), true)
+	b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), Speaking: true}, true, false, msSamples(2032))
+	b.Tick(true, false, msSamples(2096))
+
+	// At DVerify (450 ms), ASR text is still empty; classifier returns short_vocal (0.65 < 0.75).
+	d := b.Tick(false, true, msSamples(2450))
+	if d.Action != BargeClassify {
+		t.Fatalf("expected BargeClassify at DVerify, got %+v", d)
+	}
+	res := ClassifyLocal("", d.SpeechMs)
+	d = b.OnBackchannelResult(res, true, msSamples(2460))
+	if d.Action != BargeNone {
+		t.Fatalf("expected BargeNone for empty-text short_vocal, got %+v", d)
+	}
+
+	// Ambient noise ends at 2512 ms with no ASR text -> resumes after FalseInterruptResumeMs.
+	b.OnVAD(vad.Result{Event: vad.EventSpeechEnd, EventTs: msSamples(2512), Speaking: false}, false, true, msSamples(2544))
+	d = b.Tick(false, true, msSamples(3112))
+	if d.Action != BargeResume || d.Reason != "false_interrupt_timeout" {
+		t.Fatalf("expected BargeResume(false_interrupt_timeout), got %+v", d)
+	}
+}
+
+func TestEchoGateBlocksQuietAmbientNoiseAtOnsetGate(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	cfg.EchoEnergyFloorDB = -38.0
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.OnAgentStart(msSamples(1000), true)
+
+	// Transient loud click triggers SpeechStart...
+	loud := make([]int16, 512)
+	for i := range loud {
+		loud[i] = 4000
+	}
+	b.OnMicBlock(loud)
+	b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), Speaking: true}, true, false, msSamples(2032))
+
+	// ...followed by quiet ambient noise (-45 dBFS) at onset gate expiry.
+	quiet := make([]int16, 512)
+	for i := range quiet {
+		quiet[i] = 180
+	}
+	b.OnMicBlock(quiet)
+	d := b.Tick(true, false, msSamples(2096))
+	if d.Action != BargeEchoSuspected || d.Reason != "below_energy_floor" {
+		t.Fatalf("expected BargeEchoSuspected(below_energy_floor), got %+v", d)
+	}
+}
+
+func TestBargeRequireTextPreventsNoiseDLongAndResumesOnNoTextTimeout(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	cfg.RequireTextForDLong = true
+	cfg.DVerifyMs = 450
+	cfg.DLongMs = 700
+	cfg.NoTextTimeoutMs = 1500
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.OnAgentStart(msSamples(1000), true)
+
+	// Continuous ambient noise triggers SpeechStart with zero ASR text.
+	b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), Speaking: true}, true, false, msSamples(2032))
+	if d := b.Tick(true, false, msSamples(2096)); d.Action != BargeEnterPending {
+		t.Fatalf("expected BargeEnterPending, got %+v", d)
+	}
+	// Past DLongMs (700ms) with empty text must NOT hard-interrupt.
+	if d := b.Tick(false, true, msSamples(2750)); d.Action != BargeNone && d.Action != BargeClassify {
+		t.Fatalf("expected no hard interrupt on zero-text noise at DLong, got %+v", d)
+	}
+	// Past NoTextTimeoutMs (1500ms) with still zero text -> resumes cleanly.
+	if d := b.Tick(false, true, msSamples(3500)); d.Action != BargeResume || d.Reason != "no_text_timeout" {
+		t.Fatalf("expected BargeResume(no_text_timeout), got %+v", d)
+	}
+}

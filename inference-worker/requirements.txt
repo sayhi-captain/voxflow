@@ -1,0 +1,4 @@
+# Optional ONNX runtime dependencies for Smart Turn model weights.
+# The worker runs out-of-the-box with Python stdlib under INFER_BACKEND=heuristic.
+numpy>=1.26.0
+onnxruntime>=1.19.0

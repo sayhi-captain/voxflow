@@ -65,6 +65,8 @@ func Dial(ctx context.Context, cfg Config) (*ASR, error) {
 	q.Set("channels", "1")
 	q.Set("interim_results", "true")
 	q.Set("smart_format", "true")
+	q.Set("no_delay", "true")
+	q.Set("endpointing", "300")
 	h := http.Header{}
 	h.Set("Authorization", "Token "+cfg.APIKey)
 	conn, err := ws.Dial(ctx, cfg.URL+"?"+q.Encode(), h)

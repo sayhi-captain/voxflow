@@ -1,0 +1,10 @@
+{
+  "experiment_id": "dynamic_prob_conservative",
+  "endpoint": {
+    "arm": "dynamic_prob",
+    "w_min_ms": 300,
+    "w_max_ms": 1500,
+    "p_hi": 0.92,
+    "p_lo": 0.60
+  }
+}
