@@ -37,6 +37,9 @@ const (
 	// definitions in 7.3 (excess_wait uses commit_ts) need the EOU commit
 	// instant as its own event rather than inferring it from first audio.
 	TurnCommitted EventType = "TurnCommitted"
+
+	// ToolCallStarted records dispatch of a single LLM tool invocation.
+	ToolCallStarted EventType = "ToolCallStarted"
 )
 
 // Event is one timeline entry. TsSamples is the sample-clock timestamp

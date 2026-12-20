@@ -18,7 +18,8 @@ Capability Verification Service* (`in-call-verification-service-design-v2.md`).
 | **1** | Pause handling vertical slice: in-process Silero VAD v5 (CGO + ONNX Runtime), Python `inference-worker` with Smart Turn v3.2 int8 ONNX over UDS, `dynamic_prob` endpointing (`W(p)`, `w_max_digit_ms`, pluggable `TurnClassifier` terminal fast path), `eval/calibrate`, full EN+ZH `livekit/eot-bench-data` G1 calibration | **completed (G1 PASS: PIR -67.9%, Gap P50 -64.0 ms)** |
 | **2** | Full-duplex barge-in arbitration (two-stage `duck`/`resume`/`flush`, `EchoGate`, escape keywords, `/v1/classify_backchannel`), spoken-progress context truncation, Pion WebRTC (Opus 20 ms + browser AEC3 + smooth volume ramping), duplex replay & G2 calibration (`voxflow-replay -barge-strategy`, `voxflow-calibrate -gate g2`) | **completed (G2 PASS: Recall 100%, FBR 0.0%, Stop P50 136 ms / P95 200 ms)** |
 | **3** | Low-latency P0: side-effect-free speculative LLM prefetch (`EnablePrefetch` / `PPrefetch`), pre-cached PCM filler clips (`FillerManager` / `FillerDelayMs`), Cartesia `max_buffer_delay_ms` tuning, and ZH/EN code-switching duplex barge-in (`g2_codeswitch_test.go`) | **P0 completed (G2-CS PASS); P2 roadmap in [`docs/roadmap-v3.md`](./docs/roadmap-v3.md)** |
-| **4** | Multilingual text EOU fusion (`text_prob`, LiveKit Turn Detector `v0.4.1-intl` + Smart Turn parallel hybrid), per-session online adaptation (`SessionAdapter`), P1 interruptible tool calling (function calling), multi-process `inference-worker` (`INFER_WORKERS`) + Prometheus `/metrics`, 8 kHz G.711 resampling & Twilio Media Streams adapter | **P1 completed** (P2 next steps in [`docs/roadmap-v3.md`](./docs/roadmap-v3.md)) |
+| **Phase 4** | Multilingual text EOU fusion (`text_prob`, LiveKit Turn Detector `v0.4.1-intl` + Smart Turn confidence/language-aware dynamic fusion), language-agnostic online adaptation (`SessionAdapter`), P1 interruptible tool calling (function calling), multi-process `inference-worker` (`INFER_WORKERS`) + Prometheus `/metrics`, 8 kHz G.711 resampling & Twilio Media Streams adapter | **completed** |
+| **Phase 5** | Universal zero-hardcoding multilingual engine: removed all hardcoded ZH/EN lexicons in Go & Python, language-agnostic acoustic+structural & pluggable ONNX multilingual backchannel classifier (`BACKCHANNEL_MODEL_DIR`), SNR-adaptive `EchoGate`, continuous `VOXFLOW_RESPONSIVENESS` `[0.0, 1.0]` control, universal Unicode script detection & chunking, punctuation-insensitive speculative prefetch, Cartesia word-level timestamp truncation (`add_timestamps`), `VOXFLOW_FILLER_DIR` live wiring, and zero-Base64 binary UDS inference framing (`/v1/predict_turn_bin`) | **completed** |
 
 ## Overall Architecture
 
@@ -41,22 +42,22 @@ flowchart LR
         TTS["Streaming TTS Adapter (Cartesia Sonic-3)"]
     end
 
-    subgraph Worker["inference-worker (Python Sidecar via UDS)"]
-        ST["Smart Turn v3.2 CPU int8 ONNX (audio_prob)"]
-        TextEOU["LiveKit Turn Detector v0.4.1-intl INT8 ONNX (text_prob)"]
-        BC["ClassifyBackchannel (Bilingual Backchannel / Interrupt)"]
+    subgraph Worker["inference-worker (Python Sidecar via Binary UDS)"]
+        ST["Smart Turn v3.2 CPU int8 ONNX (audio_prob, 23 langs)"]
+        TextEOU["LiveKit Turn Detector v0.4.1-intl INT8 ONNX (text_prob, 14 langs)"]
+        BC["ClassifyBackchannel (Universal Acoustic/Structural or Multilingual ONNX)"]
     end
 
     Mic --> Reframe
     Reframe --> VAD
     Reframe --> ASR
     VAD -->|"VADSpeechStart / VADSpeechEnd"| Session
-    ASR -->|"Partial / Final Transcript"| Session
-    Session -->|"PredictTurn (UDS /run/voice/infer.sock, parallel)"| ST
-    ST -->|"eou_prob (audio_prob + text_prob fusion)"| Arbiter
-    TextEOU -->|"semantic veto / weighted fusion"| ST
+    ASR -->|"Partial / Final + Confidence + Lang"| Session
+    Session -->|"PredictTurnBin (Binary UDS /run/voice/infer.sock, zero-Base64)"| ST
+    ST -->|"eou_prob (confidence & lang-aware fusion)"| Arbiter
+    TextEOU -->|"semantic veto / dynamic-weight fusion"| ST
     Session --> Clf
-    Clf -->|"TurnTerminal / Digit Dictation"| Arbiter
+    Clf -->|"Universal Digit / Optional Domain Seam"| Arbiter
     Arbiter -->|"TurnCommitted"| Session
     Session --> LLM --> Chunker --> TTS --> Spk
 ```
@@ -65,11 +66,12 @@ flowchart LR
 
 | Layer | Selected Implementation | Alternatives Considered | Rationale & Extensibility |
 | :-- | :-- | :-- | :-- |
-| **VAD** | **Silero VAD v5** in-process via Go CGO + official `libonnxruntime` (`-tags silero_onnx`, `internal/vad/silero_onnx.go`) | Pure-Go energy VAD (kept as default/fallback); RPC VAD in Python worker | Sub-millisecond per-32 ms frame without UDS hop overhead; `go.mod` remains stdlib-only; Alpine zero-CGO build still works when `VOXFLOW_ENABLE_SILERO_ONNX=0`. |
-| **Acoustic EOU (Turn Detection)** | **Smart Turn v3.2 CPU int8 ONNX** (`8.3 MB`, Whisper Tiny encoder, pure-NumPy `80x800` Slaney log-Mel in `inference-worker/server.py`) | PyTorch/Transformers runtime; heuristic-only fallback | Zero `torch`/`transformers` dependency in Docker image; CPU latency **P50=57 ms / P95=79 ms / P99=107 ms** well within 150 ms budget; supports 23 languages. |
-| **Endpoint Policy** | **`dynamic_prob`** (`internal/arbiter`) mapping `eou_prob` linearly across `[p_lo, p_hi]` into `[w_min, w_max]` + `w_max_digit_ms` (2500 ms) + `TerminalSamples` cap (450 ms) | Fixed silence (`fixed-500ms`); lexical-only (`dynamic_lexical`) | Separates scoring (model) from decision execution (deterministic sample-clock state machine); automatic fallback on inference timeout/degradation. |
-| **Text / Semantic EOU (`text_prob`)** | **LiveKit Turn Detector (`v0.4.1-intl`)** INT8 ONNX (`378 MB`, Qwen2.5-0.5B, 14 languages incl. EN+ZH, pure `onnxruntime` + `tokenizers`) running in parallel with Smart Turn + semantic-incomplete veto; paired with `LexicalClassifier` terminal/digit fast paths | Lightweight English-only `livekit/turn-detector` (`v1.2.2-en`, `62.7 MB`); acoustic-only mode (leave `TEXT_EOU_MODEL_DIR` empty) | Evaluates `agent_text + user_text` grammatical/conversational completeness to prevent mid-thought cutoffs; **133–229 ms** parallel CPU latency without PyTorch or GPU. |
-| **Per-Session Adaptation** | **`SessionAdapter`** (`internal/arbiter/adaptive.go`): dynamically scales `WMaxMs` from intra-turn pauses / `LateContinuation` and tightens/restores `DLongMs` & `BCThreshold` from speaker barge-in habits | Static `.env` thresholds | Zero extra model/compute overhead; adapts automatically per speaker and resets cleanly on hangup. |
+| **VAD** | **Silero VAD v5** in-process via Go CGO + official `libonnxruntime` (`-tags silero_onnx`, `internal/vad/silero_onnx.go`) | Pure-Go energy VAD (kept as fallback); RPC VAD in Python worker | Sub-millisecond per-32 ms frame without UDS hop overhead; zero-CGO Alpine build still works when `VOXFLOW_ENABLE_SILERO_ONNX=0`. |
+| **Acoustic EOU (Turn Detection)** | **Smart Turn v3.2 CPU int8 ONNX** (`8.3 MB`, Whisper Tiny encoder, pure-NumPy `80x800` Slaney log-Mel in `inference-worker/server.py`) over **zero-Base64 binary UDS** (`/v1/predict_turn_bin`) | PyTorch/Transformers runtime; language-agnostic universal fallback | Zero `torch`/`transformers` dependency; CPU latency **P50=57 ms / P95=79 ms / P99=107 ms**; supports 23 languages natively. |
+| **Endpoint Policy** | **`dynamic_prob`** (`internal/arbiter`) mapping `eou_prob` linearly across `[p_lo, p_hi]` into `[w_min, w_max]` + universal Unicode digit-sequence detection (`w_max_digit_ms`) + optional caller-supplied `TurnClassifier` seam | Fixed silence (`fixed-500ms`); caller-configured `dynamic_lexical` | Zero hardcoded language word lists; separates model scoring from deterministic sample-clock state machine with automatic degradation fallback. |
+| **Text / Semantic EOU (`text_prob`)** | **LiveKit Turn Detector (`v0.4.1-intl`)** INT8 ONNX (`378 MB`, Qwen2.5-0.5B, 14 languages, pure `onnxruntime` + `tokenizers`) running in parallel with Smart Turn + **ASR-confidence & language-support dynamic fusion** | Lightweight English-only `v1.2.2-en`; acoustic-only mode (leave `TEXT_EOU_MODEL_DIR` empty) | Evaluates `agent_text + user_text` completeness; automatically down-weights `text_prob` and trusts Smart Turn when ASR confidence is low or language is outside the 14-language table. |
+| **Backchannel / Barge-in** | **Two-stage `BargeArbiter`** (`SNR-adaptive EchoGate`, optional `EscapeMatcher` domain hook) + **pluggable `ONNXBackchannelClassifier`** (`BACKCHANNEL_MODEL_DIR`) or zero-weight language-agnostic `UniversalBackchannelClassifier` | Raw VAD-only (`vad_only`) | Zero hardcoded language lexicons; works identically across EN, ZH, JA, KO, DE, FR, ES, AR, HI, and code-switching. |
+| **Per-Session Adaptation** | **`SessionAdapter`** (`internal/arbiter/adaptive.go`): proportionally adapts `WMaxMs`, `DLongMs`, and `BCThreshold` from pure behavioral/pause statistics (`pauseEMA`, `LateContinuation`, repeated `d_long`, `BargeResume`) | Static `.env` thresholds | Completely language-agnostic; zero extra compute overhead; adapts per speaker and resets cleanly on hangup. |
 | **Pause Evaluation Dataset** | **`livekit/eot-bench-data`** (full EN + ZH: 2,088 turns, 2,516 pause spans via `scripts/fetch_eot_bench.py`) | Synthetic tone pause set (`cmd/synthpause`, kept for plumbing regression) | Real human conversational pauses + EOT annotations across English and Chinese; reproducible manifest hash (`972a2eaab454`). |
 | **Barge-in Dataset (Phase 2)** | Planned: **`Soul-AILab/SoulX-Duplug-Eval`** | Custom recorded barge-in set | Full-duplex interruption & backchannel evaluation candidate for Phase 2. |
 | **ASR / LLM / TTS** | Deepgram `nova-3` / OpenAI-compatible streaming LLM / Cartesia `sonic-3` | Any provider behind `internal/provider` interfaces | Streaming-first adapters with dialect-aware LLM thinking control and HTTP 400 automatic backoff. |
@@ -132,7 +134,7 @@ make smoke      # Tier-A smoke: N sessions, mock providers, real clock
 make web-test   # node --test for browser PCM/resampling/buffering logic
 ```
 
-Requires Go 1.24+. There are no third-party Go dependencies (`go.mod` is stdlib-only).
+Requires Go 1.24+ (core media/orchestration kernel uses stdlib only; `github.com/pion/webrtc/v4` is used for the optional WebRTC transport).
 
 ### Docker Stack (Silero VAD v5 + Smart Turn v3.2 + LiveKit Turn Detector)
 
@@ -177,11 +179,10 @@ Configuration follows Go 12-Factor layering (highest precedence wins):
 
 Key environment overrides:
 
-- **Interaction Profile**: `VOXFLOW_PROFILE` (`balanced` default | `snappy` | `patient`) — configures endpointing and barge-in baselines in one knob; `SessionAdapter` and `EchoGate` online noise-floor estimation further adapt per call automatically.
-- **Providers**: `DEEPGRAM_API_KEY`, `DEEPGRAM_MODEL` (`nova-3`), `DEEPGRAM_LANGUAGE` (`en-US`), `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL`, `OPENAI_PROVIDER`, `OPENAI_ENABLE_THINKING`, `CARTESIA_API_KEY`, `CARTESIA_VOICE_ID`, `CARTESIA_MODEL` (`sonic-3`), `CARTESIA_MAX_BUFFER_DELAY_MS` (`0` default; lower values such as `200` reduce TTS first-audio latency)
-- **VAD**: `VOXFLOW_ENABLE_SILERO_ONNX` (`0` | `1`), `VOXFLOW_VAD_STRATEGY` (`energy` | `silero`), `VOXFLOW_SILERO_MODEL_PATH`, `VOXFLOW_VAD_MIN_SILENCE_MS` (`224` default; `128` recommended for Silero)
-- **Endpointing, Barge-in & Low-Latency**: `VOXFLOW_ENDPOINT_STRATEGY` (`dynamic_prob` | `dynamic_lexical` | `fixed`), `VOXFLOW_BARGE_IN_STRATEGY` (`two_stage` | `vad_only` | `disabled`), `VOXFLOW_ENABLE_PREFETCH` (`0` default | `1` to enable side-effect-free speculative LLM prefetch), `VOXFLOW_P_PREFETCH` (`0.75` default), `VOXFLOW_FILLER_DELAY_MS` (`0` disabled; e.g. `450` to splice pre-cached PCM filler clips before first TTS audio), `VOXFLOW_WEBRTC_PORT`, `VOXFLOW_WEBRTC_NAT_1TO1_IP` *(low-level overrides such as `VOXFLOW_P_HI`/`VOXFLOW_P_LO`/`VOXFLOW_W_MIN_MS`/`VOXFLOW_W_MAX_MS`/`VOXFLOW_BARGE_*` remain supported for advanced tuning)*
-- **Inference Worker**: `VOXFLOW_INSTALL_ONNX` (`0` | `1`), `INFER_BACKEND` (`heuristic` | `smart_turn_onnx` | `auto`), `INFER_WORKERS` (`1` default; set `>1` for multi-process UDS worker pooling), `SMART_TURN_MODEL_PATH`, `TEXT_EOU_MODEL_DIR` (e.g., `/models/turn-detector-v0.4.1-intl`), `VOXFLOW_INFER_SOCKET` *(optional overrides: `SMART_TURN_THREADS`, `TEXT_EOU_THREADS`, `VOXFLOW_INFER_TIMEOUT_MS` — auto-calibrated from container CPU quota and warmup latency when unset)*
+- **Continuous Responsiveness**: `VOXFLOW_RESPONSIVENESS` (`0.0` = most patient to `1.0` = snappiest, default `0.5`) — smoothly interpolates endpointing and barge-in baselines in one continuous knob; `SessionAdapter` and SNR-adaptive `EchoGate` further adapt online per call.
+- **Providers (registry-driven)**: `VOXFLOW_ASR_PROVIDER` (`auto` | `gladia` | `deepgram`), `GLADIA_API_KEY`, `DEEPGRAM_API_KEY`, `VOXFLOW_LANGUAGE` (`multi` or any BCP-47 tag), `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL`, `OPENAI_PROVIDER`, `OPENAI_ENABLE_THINKING`, `VOXFLOW_TTS_PROVIDER` (`auto` | `cartesia` | `openai`), `CARTESIA_API_KEY`, `CARTESIA_VOICE_ID`, `CARTESIA_MAX_BUFFER_DELAY_MS`
+- **Auto-detected VAD / Endpointing / Barge-in**: VAD (`silero` when model + runtime are present, else `energy`), endpointing (`dynamic_prob` when an inference worker socket is reachable, else `dynamic_lexical`), and barge-in (`two_stage`) are chosen automatically with no strategy env enums. Optional overrides: `VOXFLOW_ENABLE_SILERO_ONNX` (`0` | `1`), `VOXFLOW_SILERO_MODEL_PATH`, `VOXFLOW_VAD_MIN_SILENCE_MS`, `VOXFLOW_ENABLE_PREFETCH` (`0` | `1`), `VOXFLOW_P_PREFETCH` (`0.60` default), `VOXFLOW_FILLER_DIR`, `VOXFLOW_FILLER_DELAY_MS` (`0` disabled), `VOXFLOW_WEBRTC_PORT`, `VOXFLOW_WEBRTC_NAT_1TO1_IP`
+- **Inference Worker**: `VOXFLOW_INSTALL_ONNX` (`0` | `1`), `INFER_BACKEND` (`auto` | `smart_turn_onnx` | `heuristic`), `INFER_WORKERS` (`1` default; set `>1` for multi-process UDS worker pooling), `SMART_TURN_MODEL_PATH`, `TEXT_EOU_MODEL_DIR`, `BACKCHANNEL_MODEL_DIR` (optional multilingual ONNX backchannel classifier), `INFER_ESCAPE_PHRASES` (optional comma-separated domain escape phrases), `VOXFLOW_INFER_SOCKET`
 - **Server & Logging**: `TZ`, `VOXFLOW_ADDR`, `VOXFLOW_PORT`, `VOXFLOW_MAX_CALLS`, `VOXFLOW_MAX_CALL_MINUTES`, `VOXFLOW_TOKEN`, `VOXFLOW_LOG_LEVEL`, `VOXFLOW_LOG_FORMAT`
 
 ### Observability (`log/slog`)

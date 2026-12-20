@@ -558,8 +558,8 @@ func TestPartialASRGraceTimesOutAndCommits(t *testing.T) {
 	lr.s.OnASR(provider.ASRResult{Text: "Yeah. Something about", Final: false})
 	lr.speechEnd(16000)
 
-	// Advance past silence threshold + 200 ms grace window without ASRFinal.
-	lr.run(16000 + clock.MsToSamples(850))
+	// Advance past silence threshold + 450 ms grace window without ASRFinal.
+	lr.run(16000 + clock.MsToSamples(1050))
 	if st := lr.s.Stats().State; st != state.Thinking {
 		t.Fatalf("expected commit after partial grace timeout, got %s", st)
 	}

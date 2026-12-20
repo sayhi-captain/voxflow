@@ -414,28 +414,24 @@ func (d *DynamicProb) Tick(now int64) Decision {
 	return Decision{Commit: true, SpeechEndTs: d.endTs, SilenceSamples: sil}
 }
 
-// isDigitDictation detects active digit/phone/verification-code dictation in
-// Chinese or English so mid-sequence pauses receive the extended w_max_digit_ms window.
+// isDigitDictation detects active numeric-sequence dictation (phone numbers,
+// OTP codes, IDs) in any Unicode script via trailing digit density, without
+// hardcoded language keywords.
 func isDigitDictation(text string) bool {
 	norm := normalizeText(text)
 	if norm == "" {
 		return false
 	}
-	for _, kw := range []string{"手机号", "电话号", "验证码", "尾号", "卡号", "订单号", "工号", "身份证", "phone number", "verification code", "order number"} {
-		if strings.Contains(norm, kw) {
-			return true
-		}
-	}
 	runes := []rune(norm)
-	digits := 0
+	trailingDigits := 0
 	for i := len(runes) - 1; i >= 0; i-- {
 		r := runes[i]
 		if r == ' ' {
 			continue
 		}
-		if isSpokenDigit(r) {
-			digits++
-			if digits >= 2 {
+		if unicode.IsDigit(r) {
+			trailingDigits++
+			if trailingDigits >= 2 {
 				return true
 			}
 		} else {
@@ -443,18 +439,6 @@ func isDigitDictation(text string) bool {
 		}
 	}
 	return false
-}
-
-func isSpokenDigit(r rune) bool {
-	if r >= '0' && r <= '9' {
-		return true
-	}
-	switch r {
-	case '零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '幺', '两', '〇':
-		return true
-	default:
-		return false
-	}
 }
 
 func normalizeText(s string) string {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/provider"
+	"github.com/sayhi-captain/voxflow/internal/telemetry"
 )
 
 const defaultMaxToolRounds = 4
@@ -69,6 +70,14 @@ func (s *Session) handleToolCalls(gen uint64, c provider.LLMChunk) {
 	glog := s.genLog
 	exec := s.d.ToolExecutor
 	calls := append([]provider.ToolCall(nil), c.ToolCalls...)
+	now := s.now()
+	for _, tc := range calls {
+		s.emit(telemetry.ToolCallStarted, now, gen, 0, map[string]any{
+			"round":        round,
+			"tool_call_id": tc.ID,
+			"tool_name":    tc.Name,
+		})
+	}
 	s.mu.Unlock()
 
 	go s.runToolRound(gen, round, ctx, glog, exec, assistantContent, calls)

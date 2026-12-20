@@ -1,7 +1,7 @@
 {
   "server": {
     "addr": "127.0.0.1:8080",
-    "max_calls": 2,
+    "max_calls": 0,
     "max_call_minutes": 10,
     "max_silence_timeouts": 3,
     "read_header_timeout_ms": 10000,
@@ -10,84 +10,25 @@
     "log_format": "text"
   },
   "session": {
-    "profile": "balanced",
-    "default_language": "en-US",
+    "responsiveness": 0.5,
+    "default_language": "multi",
     "max_history": 24,
     "post_playback_echo_guard_ms": 700,
     "agent_hangup_drain_ms": 650,
-    "other_hangup_drain_ms": 150
-  },
-  "vad": {
-    "strategy": "energy",
-    "min_speech_ms": 128,
-    "min_silence_ms": 224,
-    "energy_center_db": -28,
-    "energy_slope_db": 3,
-    "pos_threshold": 0.5,
-    "neg_threshold": 0.35,
-    "hiss_zcr": 0.45,
-    "hiss_level_db": -30,
-    "hiss_factor": 0.5
+    "other_hangup_drain_ms": 150,
+    "filler_delay_ms": 0,
+    "filler_dir": ""
   },
   "endpoint": {
-    "strategy": "dynamic_lexical",
-    "fixed_silence_ms": 750,
-    "hesitation_silence_ms": 1200,
-    "terminal_silence_ms": 450,
-    "hesitation_max_words": 2,
-    "hesitation_words": [
-      "yeah", "yes", "okay", "ok", "well", "so",
-      "um", "uh", "uhh", "umm", "hmm", "hm",
-      "erm", "like", "right", "wait", "actually",
-      "and", "but", "or",
-      "嗯", "呃", "那个", "就是", "然后"
-    ],
-    "terminal_phrases": [
-      "bye", "bye bye", "goodbye", "good bye", "see you",
-      "thanks", "thank you",
-      "拜拜", "再见", "谢谢"
-    ]
-  },
-  "barge_in": {
-    "strategy": "two_stage",
-    "onset_gate_ms": 80,
-    "d_verify_ms": 250,
-    "d_long_ms": 500,
-    "false_interrupt_resume_ms": 500,
-    "boundary_start_ms": 500,
-    "boundary_end_ms": 800,
-    "aec_warmup_ms": 0,
-    "bc_threshold": 0.75,
-    "duck_gain": 0.02,
-    "duck_ramp_ms": 20,
-    "fade_out_ms": 10
-  },
-  "chunker": {
-    "min_sentence": 8,
-    "min_sentence_cjk": 3,
-    "first_clause": 18,
-    "first_clause_cjk": 8,
-    "first_chunk_max_words": 8,
-    "first_chunk_min_runes": 36,
-    "max_unflushed": 160
-  },
-  "asr": {
-    "model": "nova-3",
-    "language": "en-US"
+    "enable_prefetch": true,
+    "p_prefetch": 0.6
   },
   "llm": {
-    "provider": "",
     "enable_thinking": false,
     "allow_compression": false
   },
-  "tts": {
-    "model": "sonic-3",
-    "version": "2026-08-14"
-  },
   "inference": {
     "socket_path": "/run/voice/infer.sock",
-    "timeout_ms": 0,
-    "model": "",
-    "model_version": ""
+    "timeout_ms": 0
   }
 }

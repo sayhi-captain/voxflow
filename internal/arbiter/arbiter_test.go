@@ -41,15 +41,23 @@ func TestFixedIdleNeverCommits(t *testing.T) {
 	}
 }
 
+func testLexicalConfig() LexicalConfig {
+	return LexicalConfig{
+		HesitationWords: []string{"yeah", "um", "嗯", "那个", "就是"},
+		TerminalPhrases: []string{"bye bye", "goodbye", "再见", "拜拜"},
+	}
+}
+
 func TestDynamicEndpointingAdjustsWindowByUtterance(t *testing.T) {
 	const (
 		base       = 12000 // 750 ms @ 16 kHz
 		hesitation = 19200 // 1200 ms
 		terminal   = 7200  // 450 ms
 	)
+	clf := NewLexicalClassifier(testLexicalConfig())
 
 	t.Run("hesitation_relaxes_to_1200ms", func(t *testing.T) {
-		d := NewDynamic(base, hesitation, terminal)
+		d := NewDynamicWithClassifier(base, hesitation, terminal, clf)
 		d.OnSpeechStart(0)
 		d.OnText("yeah, um")
 		d.OnSpeechEnd(16000)
@@ -62,7 +70,7 @@ func TestDynamicEndpointingAdjustsWindowByUtterance(t *testing.T) {
 	})
 
 	t.Run("terminal_tightens_to_450ms", func(t *testing.T) {
-		d := NewDynamic(base, hesitation, terminal)
+		d := NewDynamicWithClassifier(base, hesitation, terminal, clf)
 		d.OnSpeechStart(0)
 		d.OnText("Bye bye!")
 		d.OnSpeechEnd(16000)
@@ -75,7 +83,7 @@ func TestDynamicEndpointingAdjustsWindowByUtterance(t *testing.T) {
 	})
 
 	t.Run("terminal_suffix_matches_multi_clause_farewell", func(t *testing.T) {
-		d := NewDynamic(base, hesitation, terminal)
+		d := NewDynamicWithClassifier(base, hesitation, terminal, clf)
 		d.OnSpeechStart(0)
 		d.OnText("Okay. Bye bye.")
 		d.OnSpeechEnd(16000)
@@ -85,7 +93,7 @@ func TestDynamicEndpointingAdjustsWindowByUtterance(t *testing.T) {
 	})
 
 	t.Run("normal_utterance_uses_baseline_750ms", func(t *testing.T) {
-		d := NewDynamic(base, hesitation, terminal)
+		d := NewDynamicWithClassifier(base, hesitation, terminal, clf)
 		d.OnSpeechStart(0)
 		d.OnText("What is the weather in Tokyo")
 		d.OnSpeechEnd(16000)
@@ -99,7 +107,7 @@ func TestDynamicEndpointingAdjustsWindowByUtterance(t *testing.T) {
 }
 
 func TestLexicalClassifierChineseTokenization(t *testing.T) {
-	clf := NewLexicalClassifier(LexicalConfig{})
+	clf := NewLexicalClassifier(testLexicalConfig())
 
 	cases := []struct {
 		text string
@@ -281,7 +289,7 @@ func TestDynamicProbTerminalFastPath(t *testing.T) {
 			TerminalSamples: terminal,
 			PHi:             0.92,
 			PLo:             0.60,
-			Classifier:      NewLexicalClassifier(LexicalConfig{}),
+			Classifier:      NewLexicalClassifier(testLexicalConfig()),
 		})
 		d.OnSpeechStart(0)
 		d.OnText("Yeah. Bye bye.")
@@ -320,7 +328,7 @@ func TestDynamicProbTerminalFastPath(t *testing.T) {
 
 func TestSignalObserverSnapshots(t *testing.T) {
 	t.Run("dynamic_lexical", func(t *testing.T) {
-		d := NewDynamic(12000, 19200, 7200)
+		d := NewDynamicWithClassifier(12000, 19200, 7200, NewLexicalClassifier(testLexicalConfig()))
 		d.OnText("嗯那个")
 		sig := d.Signals()
 		if sig.TurnKind != "hesitation" || sig.WindowSamples != 19200 {

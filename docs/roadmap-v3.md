@@ -1,7 +1,7 @@
 # VoxFlow Architecture Roadmap v3 (P0 / P1 / P2)
 
-> **Status**: Active Roadmap (Post-Phase 2 / G1 & G2 Verified)  
-> **Scope**: Production latency optimization, interruptible tool calling, horizontal observability & telephony ingress, and quantitative deferral gates grounded in 2025–2026 full-duplex voice AI engineering practices.
+> **Status**: P0, P1, and Universal Multilingual Engine Refactoring Completed (G1 / G2 / G2-CS Verified)  
+> **Scope**: Zero-hardcoding multilingual full-duplex engine, low-latency speculative execution & word-aligned truncation, interruptible tool calling, binary UDS inference & horizontal observability, telephony ingress, and deferred infra triggers.
 
 ---
 
@@ -11,9 +11,9 @@ VoxFlow has completed its core full-duplex verification kernel (Phases 0–2 and
 
 | Capability | Current Verified State |
 | :--- | :--- |
-| **Acoustic & Semantic EOU (G1)** | In-process Silero VAD v5 (CGO ONNX) + Smart Turn v3.2 int8 ONNX + LiveKit Turn Detector `v0.4.1-intl` hybrid fusion (`dynamic_prob` + `SessionAdapter`). **G1 PASS**: PIR `-67.9%` vs. `fixed-500ms`, Response Gap P50 `-64.0 ms`. |
-| **Full-Duplex Barge-in (G2)** | Two-stage `Speaking -> InterruptPending (duck) -> Speaking (resume) / Listening (flush)` with `EchoGate`, bilingual escape keywords, `/v1/classify_backchannel`, `PlayoutAck` spoken-text context truncation, and Pion WebRTC (Opus 20 ms + AEC3). **G2 PASS**: Recall `100%`, FBR `0.0%`, Time-to-Stop `P50 136 ms / P95 200 ms`, False-Interrupt Resume `100%`. |
-| **Zero-Dependency Go Kernel** | Go 1.24 stdlib-only core (`go.mod` free of third-party deps), deterministic virtual-clock replay harness (`internal/replay`), structured `log/slog` telemetry. |
+| **Acoustic & Semantic EOU (G1)** | In-process Silero VAD v5 (CGO ONNX) + Smart Turn v3.2 int8 ONNX (23 langs) + LiveKit Turn Detector `v0.4.1-intl` (14 langs) with **ASR-confidence & language-support dynamic fusion** over **zero-Base64 binary UDS** (`/v1/predict_turn_bin`) + language-agnostic `SessionAdapter`. **G1 PASS**: PIR `-67.9%` vs. `fixed-500ms`, Response Gap P50 `-64.0 ms`. |
+| **Full-Duplex Barge-in (G2 / G2-CS / G2-ML)** | Two-stage `Speaking -> InterruptPending (duck) -> Speaking (resume) / Listening (flush)` with **SNR-adaptive `EchoGate`**, zero-hardcoding `UniversalBackchannelClassifier` + pluggable **`ONNXBackchannelClassifier`** (`BACKCHANNEL_MODEL_DIR`), optional `EscapeMatcher` domain hook, **Cartesia word-level timestamp truncation** (`add_timestamps: true`), and Pion WebRTC (Opus 20 ms + AEC3). **G2, G2-CS & G2-ML (JA/KO/ES/FR/DE/AR/TH + code-switching) PASS**. |
+| **Low-Latency & Agentic Runtime (P0 + P1)** | Punctuation-insensitive side-effect-free speculative LLM prefetch (`prefetch.go`), `VOXFLOW_FILLER_DIR` pre-cached WAV fillers (`filler.go`), interruptible tool calling (`tools.go` + deterministic **G3 tool-cancel eval gate**), continuous `VOXFLOW_RESPONSIVENESS` `[0.0, 1.0]` control, unified declarative **`internal/lang`** Unicode script & BCP-47 package, zero-config auto-defaults (CPU-derived `MaxCalls`, Silero/Text-EOU/Backchannel model auto-discovery, median EOU threshold fallback), multi-process `inference-worker` + **live end-to-end Prometheus `/metrics`** (`PromRegistry.ObserveEvent` + `ToolCallStarted`), and 8 kHz G.711 / Twilio Media Streams adapter. |
 
 ### Why Roadmap v3?
 
@@ -151,10 +151,10 @@ stateDiagram-v2
   - For `INFER_WORKERS > 1`, launch worker processes via `multiprocessing` (`SO_REUSEPORT` for TCP or parent-managed UDS socket pool) with automatic per-worker ONNX intra-op thread budgeting (`cpu_cores / INFER_WORKERS`).
   - Expose `/metrics` in standard Prometheus text exposition format: request totals by endpoint/status, inference duration histograms/sums/counts, queue wait ms, and active in-flight gauge.
 - **Zero-Dependency Go Prometheus Registry (`internal/telemetry/prom.go`)**:
-  - Thread-safe, stdlib-only Prometheus text exposition handler (preserving zero external Go deps) exposing:
+  - Thread-safe, stdlib-only Prometheus text exposition handler (preserving zero external Go deps) wired end-to-end into `live.Server` (WS + WebRTC call gauges and `ObserveEvent` via `recorder` / `transportRecorder`, plus `ToolCallStarted` in `tools.go`), exposing:
     - Gauges: `voxflow_active_calls`
     - Counters: `voxflow_turns_committed_total`, `voxflow_speculative_hits_total`, `voxflow_barge_in_total`, `voxflow_tool_calls_total`
-    - Histograms: `s1_endpoint_ms`, `s4_llm_ttft_ms`, `s5_tts_ttfb_ms`
+    - Histograms: `voxflow_s1_endpoint_ms`, `voxflow_s4_llm_ttft_ms`, `voxflow_s5_tts_ttfb_ms`
 
 ### 4.3 Server-Side 8 kHz G.711 Telephony & Twilio Media Streams
 
@@ -178,8 +178,8 @@ To keep architecture lean and avoid premature operational overhead, the followin
 | :--- | :--- | :--- | :--- |
 | **Server-Side NS / BVC** (Noise Suppression / Background Voice Cancellation) | Browser WebRTC (`echoCancellation`, `noiseSuppression`, `autoGainControl` via Chrome AEC3) plus `EchoGate` online noise-floor estimation already achieve `0%` FBR in clean/headset conditions. Adding server-side NS on browser audio causes double-processing artifacts and burns 5–15 ms CPU per frame. | PSTN/Twilio deployment where >15% of calls occur in noisy/open-office environments, OR background side-talk drives real-world FBR > `10%`. | Pluggable server-side `AudioPreprocessor` seam before VAD/ASR (e.g., Krisp SDK / DeepFilterNet / RNNoise) enabled **only** for `telephony` / `aec_enabled=false` sessions. |
 | **GPU / Triton Dynamic Batching** | Multi-process CPU INT8 ONNX (`Smart Turn v3.2` ~57 ms P50 + `LiveKit Turn Detector` ~150 ms) handles up to ~30–50 concurrent calls on a standard 8–16 vCPU host within the `150–250 ms` budget without GPU provisioning costs. | Sustained concurrency **>= 50 concurrent calls** per node OR `inference-worker` queue wait `P95 > 40 ms` / degradation rate `> 1%`. | Deploy NVIDIA Triton Inference Server with dynamic batching (`max_queue_delay_microseconds: 5000`) for Smart Turn + Text EOU behind the existing `TurnPredictor` UDS/gRPC interface. |
-| **ONNX Multilingual Backchannel Classifier** | Zero-latency bilingual (ZH/EN) heuristic + escape keywords + acoustic duration rules run in `< 2 ms` CPU and pass G2 (`Recall 100%`, `FBR 0%`) including ZH/EN code-switching. A distilled transformer adds 15–30 ms latency and model packaging overhead. | Expansion to **3+ active languages** (e.g., JA/ES/FR/AR) OR real-world production FBR **> 5–10%** on recorded human calls despite lexical/acoustic tuning. | Distilled `mDeBERTa-v3-xs` or `MiniLM` INT8 ONNX model (`< 25 ms` CPU) taking `(agent_text, user_text, speech_ms)` behind existing `POST /v1/classify_backchannel` (`INFER_BC_BACKEND` hot-swap). |
-| **E2E Task Completion Eval Gate (G3)** | G1 (EOU pause handling) and G2 (full-duplex barge-in) validate conversational turn-taking mechanics. End-to-end agentic task evaluation depends on P1 Tool Calling landing first. | Completion of P1 Interruptible Tool Calling and first production tool-using workflow. | Automated multi-turn simulated-user harness (`eval/g3`) scoring **Task Success Rate**, **Tool Argument Accuracy**, **Interrupted-Tool Cleanliness** (zero stale side effects), and **E2E Turn Latency SLA** via deterministic assertions + LLM-as-a-judge. |
+| **ONNX Multilingual Backchannel Classifier** | **Implemented** (`ONNXBackchannelClassifier` behind `BACKCHANNEL_MODEL_DIR` + zero-hardcoding `UniversalBackchannelClassifier` fallback; all hardcoded ZH/EN word lists removed). | Mount distilled multilingual INT8 ONNX weights (`mDeBERTa-v3-xs` / `MiniLM`) into `BACKCHANNEL_MODEL_DIR` when semantic single-word disambiguation is needed in production. | Hot-swappable via `BACKCHANNEL_MODEL_DIR` behind `POST /v1/classify_backchannel`. |
+| **E2E Task Completion Eval Gate (G3)** | **Deterministic core implemented** (`eval/calibrate/g3_tool_eval_test.go`: multi-turn tool completion, argument integrity, Prometheus accounting, and mid-tool-call barge-in cancellation cleanliness). | First production LLM-as-a-judge simulated-user benchmark suite. | Extend with multi-turn simulated-user harness scoring free-form task success via LLM-as-a-judge. |
 
 ---
 
@@ -203,4 +203,5 @@ To keep architecture lean and avoid premature operational overhead, the followin
 | **G1** | EN+ZH Pause / EOU (`livekit/eot-bench-data`) | Relative PIR reduction `>= 50%` vs `fixed-500ms`; Gap P50 delta `<= +100 ms` | `voxflow-replay` + `voxflow-calibrate` |
 | **G2** | EN+ZH Full-Duplex Barge-in | Recall `>= 90%`, FBR `<= 10%` (`>= 60%` rel. reduction), Stop P50 `<= 200 ms` / P95 `<= 300 ms`, Resume `>= 85%` | `go test -race ./eval/calibrate/...` |
 | **G2-CS** | **ZH & ZH/EN Code-Switching Duplex + Chunker** | Same G2 thresholds on mixed ZH/EN interruptions, backchannels, embedded escape keywords + zero-loss chunker latency checks | `eval/calibrate/g2_codeswitch_test.go` |
-| **G3 (P2)** | E2E Agentic Task & Tool-Cancel | Task completion `>= 90%`, zero stale tool side effects after barge-in, SLA compliance | Planned post-P1 (`eval/g3`) |
+| **G2-ML** | **Multilingual Duplex + Chunker (8+ langs)** | Same G2 thresholds across JA, KO, ES, FR, DE, AR, TH, and cross-lingual code-switching (JA/EN, ES/EN, AR/EN) + zero-loss chunker checks (incl. HI Devanagari `।`) | `eval/calibrate/g2_multilingual_test.go` |
+| **G3** | **Deterministic Agentic Tool & Barge-in Cancel** | Multi-turn tool completion, argument integrity, Prometheus counter accounting, and zero stale tool entries after mid-call barge-in | `eval/calibrate/g3_tool_eval_test.go` |

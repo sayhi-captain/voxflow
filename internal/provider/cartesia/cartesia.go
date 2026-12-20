@@ -28,6 +28,7 @@ import (
 	"sync"
 
 	"github.com/sayhi-captain/voxflow/internal/clock"
+	"github.com/sayhi-captain/voxflow/internal/lang"
 	"github.com/sayhi-captain/voxflow/internal/provider"
 	"github.com/sayhi-captain/voxflow/internal/ws"
 )
@@ -82,6 +83,7 @@ func New(cfg Config) (*TTS, error) {
 
 type genCtx struct {
 	id    string
+	lang  string // ISO 639-1 language code for Cartesia (empty when omitted)
 	t     *TTS
 	sink  func(provider.TTSAudio)
 	first bool
@@ -99,25 +101,38 @@ type genRequest struct {
 	ModelID          string       `json:"model_id"`
 	Transcript       string       `json:"transcript"`
 	Voice            string       `json:"voice"`
+	Language         string       `json:"language,omitempty"`
 	OutputFormat     outputFormat `json:"output_format"`
 	ContextID        string       `json:"context_id"`
 	Continue         bool         `json:"continue"`
+	AddTimestamps    bool         `json:"add_timestamps,omitempty"`
 	MaxBufferDelayMs int          `json:"max_buffer_delay_ms,omitempty"`
 }
+
+// cartesiaLanguage maps a BCP-47 tag (e.g. "zh-CN", "en-US") to Cartesia's
+// 2-letter ISO 639-1 code, returning "" for empty or "multi" so the field is omitted.
+func cartesiaLanguage(l string) string { return lang.BaseTag(l) }
 
 type cancelRequest struct {
 	ContextID string `json:"context_id"`
 	Cancel    bool   `json:"cancel"`
 }
 
+type wordTimestampsPayload struct {
+	Words []string  `json:"words"`
+	Start []float64 `json:"start"`
+	End   []float64 `json:"end"`
+}
+
 type serverMsg struct {
-	Type       string `json:"type"`
-	ContextID  string `json:"context_id"`
-	Data       string `json:"data"`
-	Done       bool   `json:"done"`
-	StatusCode int    `json:"status_code"`
-	Title      string `json:"title"`
-	Message    string `json:"message"`
+	Type           string                 `json:"type"`
+	ContextID      string                 `json:"context_id"`
+	Data           string                 `json:"data"`
+	Done           bool                   `json:"done"`
+	StatusCode     int                    `json:"status_code"`
+	Title          string                 `json:"title"`
+	Message        string                 `json:"message"`
+	WordTimestamps *wordTimestampsPayload `json:"word_timestamps,omitempty"`
 }
 
 func newContextID() string {
@@ -169,12 +184,12 @@ func (t *TTS) Warm(ctx context.Context) error {
 
 // Open starts a generation context. Text is supplied via the returned
 // TTSInput; audio is delivered to sink until Final/Err or ctx is cancelled.
-func (t *TTS) Open(ctx context.Context, _ provider.TTSRequest, sink func(provider.TTSAudio)) (provider.TTSInput, error) {
+func (t *TTS) Open(ctx context.Context, req provider.TTSRequest, sink func(provider.TTSAudio)) (provider.TTSInput, error) {
 	conn, _, err := t.ensureConn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	g := &genCtx{id: newContextID(), t: t, sink: sink, first: true}
+	g := &genCtx{id: newContextID(), lang: cartesiaLanguage(req.Language), t: t, sink: sink, first: true}
 	t.mu.Lock()
 	t.ctxs[g.id] = g
 	t.mu.Unlock()
@@ -213,8 +228,11 @@ func (in *input) Push(text string, last bool) error {
 	}
 	b, err := json.Marshal(genRequest{
 		ModelID: in.g.t.cfg.Model, Transcript: text, Voice: in.g.t.cfg.VoiceID,
-		OutputFormat: outputFormat{Container: "raw", Encoding: "pcm_s16le", SampleRate: clock.SampleRate},
-		ContextID:    in.g.id, Continue: !last,
+		Language:         in.g.lang,
+		OutputFormat:     outputFormat{Container: "raw", Encoding: "pcm_s16le", SampleRate: clock.SampleRate},
+		ContextID:        in.g.id,
+		Continue:         !last,
+		AddTimestamps:    true,
 		MaxBufferDelayMs: in.g.t.cfg.MaxBufferDelayMs,
 	})
 	if err != nil {
@@ -271,6 +289,27 @@ func (t *TTS) readLoop(conn *ws.Conn, gen uint64) {
 			a := provider.TTSAudio{First: g.first, PCM: pcm}
 			g.first = false
 			t.deliver(g, a, false)
+		case "timestamps":
+			if m.WordTimestamps != nil && len(m.WordTimestamps.Words) > 0 {
+				n := len(m.WordTimestamps.Words)
+				if len(m.WordTimestamps.Start) < n {
+					n = len(m.WordTimestamps.Start)
+				}
+				if len(m.WordTimestamps.End) < n {
+					n = len(m.WordTimestamps.End)
+				}
+				if n > 0 {
+					ts := make([]provider.WordTimestamp, n)
+					for i := 0; i < n; i++ {
+						ts[i] = provider.WordTimestamp{
+							Word:     m.WordTimestamps.Words[i],
+							StartSec: m.WordTimestamps.Start[i],
+							EndSec:   m.WordTimestamps.End[i],
+						}
+					}
+					t.deliver(g, provider.TTSAudio{WordTimestamps: ts}, false)
+				}
+			}
 		case "done":
 			t.deliver(g, provider.TTSAudio{Final: true}, true)
 		case "error":

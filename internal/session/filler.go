@@ -2,10 +2,14 @@ package session
 
 import (
 	"log/slog"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/sayhi-captain/voxflow/internal/audio"
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/state"
 )
@@ -39,6 +43,37 @@ func NewFillerManager(clipsByLang map[string][]FillerClip) *FillerManager {
 		}
 	}
 	return m
+}
+
+// LoadFillerDir loads 16 kHz mono WAV filler clips from dir into a
+// FillerManager. Filenames are mapped to language keys by their prefix before
+// the first '_' or '.' (e.g. "zh-CN_check.wav" -> "zh-cn", "default_hmm.wav" -> "default").
+func LoadFillerDir(dir string) (*FillerManager, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && strings.EqualFold(filepath.Ext(e.Name()), ".wav") {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	m := NewFillerManager(nil)
+	for _, name := range names {
+		pcm, err := audio.LoadWAV16k(filepath.Join(dir, name))
+		if err != nil {
+			return nil, err
+		}
+		stem := strings.TrimSuffix(name, filepath.Ext(name))
+		lang := stem
+		if idx := strings.IndexByte(stem, '_'); idx > 0 {
+			lang = stem[:idx]
+		}
+		m.Add(lang, FillerClip{Name: stem, PCM: pcm})
+	}
+	return m, nil
 }
 
 // Add registers a pre-synthesized PCM16 filler clip for lang (e.g. "en-US",
@@ -131,14 +166,6 @@ func (m *FillerManager) resolveKeyLocked(lang string) (string, bool) {
 	if len(m.byLang["default"]) > 0 {
 		return "default", true
 	}
-	if norm == "" || norm == "multi" {
-		if len(m.byLang["en-us"]) > 0 {
-			return "en-us", true
-		}
-		if len(m.byLang["en"]) > 0 {
-			return "en", true
-		}
-	}
 	return "", false
 }
 
@@ -185,7 +212,8 @@ func (s *Session) onFillerTimer(gen uint64) {
 	if s.firstFrame || s.ttsAudioSeen || len(s.pcm) > 0 || s.m.State() != state.Thinking {
 		return
 	}
-	clip, ok := s.d.Fillers.Pick(s.lang)
+	lang := s.effectiveLanguageLocked()
+	clip, ok := s.d.Fillers.Pick(lang)
 	if !ok || len(clip.PCM) == 0 {
 		return
 	}
@@ -194,7 +222,7 @@ func (s *Session) onFillerTimer(gen uint64) {
 	if s.genLog != nil {
 		s.genLog.LogAttrs(s.genCtx, slog.LevelInfo, "filler_played",
 			slog.String("clip", clip.Name),
-			slog.String("language", s.lang),
+			slog.String("language", lang),
 			slog.Int("delay_ms", s.d.FillerDelayMs),
 			slog.Int("samples", len(clip.PCM)),
 			slog.Float64("duration_ms", round1(clock.SamplesToMs(int64(len(clip.PCM))))),

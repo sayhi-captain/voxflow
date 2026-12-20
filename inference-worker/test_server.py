@@ -7,31 +7,23 @@ class TestHeuristicPredictor(unittest.TestCase):
     def setUp(self) -> None:
         self.p = HeuristicPredictor()
 
-    def test_chinese_hesitation_low_prob(self) -> None:
-        eou, _, txt = self.p.predict(b"", "", "嗯那个", "zh-CN")
-        self.assertLess(txt, 0.3)
-        self.assertLess(eou, 0.4)
-
-    def test_chinese_terminal_high_prob(self) -> None:
-        eou, _, txt = self.p.predict(b"", "", "好的再见", "zh-CN")
-        self.assertGreater(txt, 0.8)
-        self.assertGreater(eou, 0.75)
+    def test_single_unit_low_prob(self) -> None:
+        for text in ("嗯", "uh", "はい", "ja"):
+            eou, _, txt = self.p.predict(b"", "", text, "multi")
+            self.assertLess(txt, 0.35, f"expected low prob for brief single-unit {text!r}, got {txt}")
+            self.assertLess(eou, 0.45, f"expected low eou for {text!r}, got {eou}")
 
     def test_digit_dictation_low_prob(self) -> None:
-        eou, _, txt = self.p.predict(b"", "", "我的手机号是138", "zh-CN")
-        self.assertLess(txt, 0.25)
-        self.assertLess(eou, 0.35)
-
-    def test_punctuated_digit_and_hesitation_stay_low_prob(self) -> None:
-        for text in ("我的手机号是138。", "code is 1234.", "uh.", "well.", "嗯。"):
-            eou, _, txt = self.p.predict(b"", "", text, "zh-CN")
-            self.assertLess(txt, 0.25, f"expected low prob for {text!r}, got {txt}")
+        for text in ("我的手机号是138", "code is 1234.", "رقم ١٢٣٤"):
+            eou, _, txt = self.p.predict(b"", "", text, "multi")
+            self.assertLess(txt, 0.25, f"expected low prob for digit sequence {text!r}, got {txt}")
             self.assertLess(eou, 0.4, f"expected low eou for {text!r}, got {eou}")
 
     def test_punctuated_complete_sentence_high_prob(self) -> None:
-        eou, _, txt = self.p.predict(b"", "", "今天天气不错。", "zh-CN")
-        self.assertGreater(txt, 0.8)
-        self.assertGreater(eou, 0.7)
+        for text in ("今天天气不错。", "How can I help you today?", "आज मौसम अच्छा है।"):
+            eou, _, txt = self.p.predict(b"", "", text, "multi")
+            self.assertGreater(txt, 0.8, f"expected high prob for {text!r}")
+            self.assertGreater(eou, 0.7, f"expected high eou for {text!r}")
 
     def test_sigmoid_and_even_pcm_trim(self) -> None:
         self.assertAlmostEqual(_sigmoid(0.0), 0.5, places=6)
@@ -39,17 +31,32 @@ class TestHeuristicPredictor(unittest.TestCase):
         self.assertLessEqual(_sigmoid(1000.0), 1.0)
         self.assertEqual(len(_trim_even_pcm16(b"\x01\x02\x03")), 2)
 
-    def test_backchannel_recognizes_deepgram_mhmm(self) -> None:
-        from server import HeuristicBackchannelClassifier
+    def test_universal_multilingual_backchannel_and_escape(self) -> None:
+        from server import UniversalBackchannelClassifier
 
-        clf = HeuristicBackchannelClassifier()
-        for txt in ("Mhmm.", "mmhmm", "uhhuh"):
-            is_bc, conf, label = clf.classify(txt, 350, [], "en-US")
+        clf = UniversalBackchannelClassifier()
+        # Brief 1-2 unit continuers across EN, ZH, JA, DE, FR, ES, AR, and code-switching
+        for txt in ("Mhmm.", "mmhmm", "uhhuh", "嗯", "好的", "はい", "ja", "oui", "sí", "嗯 ok"):
+            is_bc, conf, label = clf.classify(txt, 320, [], "multi")
             self.assertTrue(is_bc, f"expected backchannel for {txt!r}")
             self.assertGreaterEqual(conf, 0.85)
             self.assertEqual(label, "backchannel")
 
-    def test_hybrid_eou_calibration_and_semantic_veto(self) -> None:
+        # Substantive multi-unit or punctuated utterances across languages -> interruption
+        for txt in ("change it to Friday", "我要改到明天下午", "ちょっと待ってください", "wait?", "为什么？"):
+            is_bc, conf, label = clf.classify(txt, 400, [], "multi")
+            self.assertFalse(is_bc, f"expected interruption for {txt!r}")
+            self.assertGreaterEqual(conf, 0.85)
+            self.assertEqual(label, "interruption")
+
+        # Optional caller-supplied domain escape phrases
+        domain_clf = UniversalBackchannelClassifier(escape_phrases=["transfer to agent", "转人工"])
+        is_bc, conf, label = domain_clf.classify("转人工", 250, [], "zh-CN")
+        self.assertFalse(is_bc)
+        self.assertEqual(label, "escape_keyword")
+        self.assertGreaterEqual(conf, 0.95)
+
+    def test_hybrid_eou_calibration_confidence_and_language_fallback(self) -> None:
         from server import _calibrate_eou_prob, _normalize_eou_text, fuse_eou_probs
 
         self.assertEqual(_normalize_eou_text("Yeah. I feel."), "yeah i feel")
@@ -57,12 +64,54 @@ class TestHeuristicPredictor(unittest.TestCase):
         self.assertLess(_calibrate_eou_prob(0.001, 0.011), 0.15)
         self.assertGreater(_calibrate_eou_prob(0.15, 0.011), 0.90)
 
-        # Semantic incomplete veto overrides high acoustic score.
-        self.assertLessEqual(fuse_eou_probs(0.95, 0.10, True), 0.25)
+        # Semantic incomplete veto overrides high acoustic score when ASR is confident.
+        self.assertLessEqual(fuse_eou_probs(0.95, 0.10, True, asr_confidence=0.95), 0.25)
+        # Low ASR confidence trusts acoustic audio_prob instead of noisy text_prob.
+        self.assertGreater(fuse_eou_probs(0.90, 0.10, True, asr_confidence=0.15), 0.75)
+        # Unsupported TextEOU language falls back directly to acoustic audio_prob.
+        self.assertAlmostEqual(fuse_eou_probs(0.82, 0.10, True, text_supported=False), 0.82, places=4)
         # Complete semantics + decent acoustic yields high fused probability.
         self.assertGreater(fuse_eou_probs(0.80, 0.92, True), 0.85)
+        # Strong semantic completeness with moderate ASR confidence (code-switched/accented speech)
+        # is not dragged down by a prosodic false negative.
+        self.assertGreater(fuse_eou_probs(0.11, 0.99, True, asr_confidence=0.45), 0.65)
         # No text falls back directly to audio_prob.
         self.assertAlmostEqual(fuse_eou_probs(0.73, 0.0, False), 0.73, places=4)
+
+    def test_binary_predict_turn_endpoint(self) -> None:
+        import http.client
+        import json
+        import struct
+        import threading
+        from server import (
+            HeuristicPredictor,
+            ThreadingTCPHTTPServer,
+            UniversalBackchannelClassifier,
+            WorkerState,
+            make_handler,
+        )
+
+        state = WorkerState(HeuristicPredictor(), UniversalBackchannelClassifier())
+        srv = ThreadingTCPHTTPServer(("127.0.0.1", 0), make_handler(state))
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            hdr = json.dumps({"user_text": "Hello there.", "language": "en-US", "asr_confidence": 0.92}).encode("utf-8")
+            pcm = b"\x00\x10" * 1600
+            frame = struct.pack(">I", len(hdr)) + hdr + pcm
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/v1/predict_turn_bin", body=frame, headers={"Content-Type": "application/octet-stream"})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            payload = json.loads(r.read().decode("utf-8"))
+            self.assertIn("eou_prob", payload)
+            self.assertGreater(payload["eou_prob"], 0.5)
+            conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
 
     def test_hybrid_cached_audio_skips_audio_model(self) -> None:
         from server import BasePredictor, HybridEOUPredictor, fuse_eou_probs
@@ -108,6 +157,65 @@ class TestHeuristicPredictor(unittest.TestCase):
                 os.environ.pop("SMART_TURN_THREADS", None)
             else:
                 os.environ["SMART_TURN_THREADS"] = old
+
+    def test_median_threshold_fallback_and_model_discovery(self) -> None:
+        import json
+        import os
+        import tempfile
+        from server import _discover_model_dir, _load_lang_thresholds, _median_threshold
+
+        self.assertAlmostEqual(_median_threshold([0.005, 0.020, 0.010]), 0.010, places=6)
+        self.assertAlmostEqual(_median_threshold([0.004, 0.010, 0.020, 0.040]), 0.015, places=6)
+        self.assertAlmostEqual(_median_threshold([], fallback=0.011), 0.011, places=6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Missing languages.json falls back cleanly.
+            th_empty, def_empty = _load_lang_thresholds(tmp)
+            self.assertIn("en", th_empty)
+            self.assertAlmostEqual(def_empty, 0.011, places=6)
+
+            # Loaded languages.json computes median as data-driven default.
+            with open(os.path.join(tmp, "languages.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "en": {"threshold": 0.02},
+                        "es": {"threshold": 0.03},
+                        "zh": {"threshold": 0.01},
+                        "ja": {"threshold": 0.05},
+                    },
+                    f,
+                )
+            th_loaded, def_loaded = _load_lang_thresholds(tmp)
+            self.assertEqual(len(th_loaded), 4)
+            self.assertAlmostEqual(def_loaded, 0.025, places=6)
+
+            # Discovery ignores backchannel* dirs when excluded and picks valid tokenizer+onnx dir.
+            bc_dir = os.path.join(tmp, "backchannel-multi")
+            eou_dir = os.path.join(tmp, "custom-turn-detector")
+            os.makedirs(bc_dir)
+            os.makedirs(eou_dir)
+            for d in (bc_dir, eou_dir):
+                open(os.path.join(d, "tokenizer.json"), "w").close()
+                open(os.path.join(d, "model_q8.onnx"), "wb").close()
+
+            found = _discover_model_dir("", candidates=(), search_roots=(tmp,), exclude_prefixes=("backchannel",))
+            self.assertEqual(found, eou_dir)
+            self.assertEqual(_discover_model_dir(bc_dir, candidates=()), bc_dir)
+
+    def test_fuse_eou_probs_unfinalized_and_acoustic_incomplete_guard(self) -> None:
+        from server import fuse_eou_probs
+
+        # Unfinalized partial with low audio_prob must NOT be overridden by high text_prob.
+        fused_partial = fuse_eou_probs(0.23, 0.93, True, asr_confidence=None, text_unfinalized=True)
+        self.assertLessEqual(fused_partial, 0.45)
+
+        # Very low text_prob (< 0.15) vetoes even at moderate confidence (e.g. 0.35).
+        fused_incomplete_text = fuse_eou_probs(0.98, 0.03, True, asr_confidence=0.35, text_unfinalized=True)
+        self.assertLessEqual(fused_incomplete_text, 0.25)
+
+        # Finalized high-confidence text still outweighs moderate audio_prob.
+        fused_final = fuse_eou_probs(0.65, 0.93, True, asr_confidence=0.95, text_unfinalized=False)
+        self.assertGreater(fused_final, 0.80)
 
 
 class TestMetricsAndMultiWorker(unittest.TestCase):

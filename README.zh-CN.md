@@ -15,7 +15,8 @@
 | **Phase 1** | 停顿处理垂直闭环：进程内 Silero VAD v5（CGO + ONNX Runtime）、Python `inference-worker`（Smart Turn v3.2 int8 ONNX，UDS 通信）、`dynamic_prob` 判停（`W(p)`、`w_max_digit_ms`、可插拔 `TurnClassifier` 告别词快路径）、`eval/calibrate` 与中英全量 `livekit/eot-bench-data` G1 校准 | **已完成（G1 PASS：PIR -67.9%，Gap P50 -64.0 ms）** |
 | **Phase 2** | 全双工打断仲裁（两阶段软暂停 `duck`/`resume`/`flush`、`EchoGate`、逃生词快路径、`/v1/classify_backchannel`）、上下文按播报进度截断、Pion WebRTC（Opus 20ms + 浏览器原生 AEC3 + 平滑音量渐变）、双工回放与 G2 校准（`voxflow-replay -barge-strategy` + `voxflow-calibrate -gate g2`） | **已完成（G2 PASS：Recall 100%，FBR 0.0%，Stop P50 136 ms / P95 200 ms）** |
 | **Phase 3** | 低延迟 P0 闭环：安全推测执行（`EnablePrefetch` / `PPrefetch`，零副作用预取流无工具调用）、预缓存 PCM 填充语（`FillerManager` / `FillerDelayMs`）、Cartesia `max_buffer_delay_ms` 调优、中英混说双工打断（`g2_codeswitch_test.go`）与 G2-CS 校准 | **P0 已完成（G2-CS PASS）；P2 规划见 [`docs/roadmap-v3.md`](./docs/roadmap-v3.md)** |
-| **Phase 4** | 多语言文本 EOU 融合（`text_prob`，LiveKit Turn Detector `v0.4.1-intl` + Smart Turn 并行融合）、会话内在线自适应（`SessionAdapter`）、P1 可打断工具调用（Function Calling）、多进程 `inference-worker`（`INFER_WORKERS`）+ Prometheus `/metrics`、8 kHz G.711 电话重采样与 Twilio Media Streams 适配器 | **P1 已完成**（P2 云原生多租户与全链路压测规划见 [`docs/roadmap-v3.md`](./docs/roadmap-v3.md)） |
+| **Phase 4** | 多语言文本 EOU 动态融合（`text_prob`，LiveKit Turn Detector `v0.4.1-intl` + Smart Turn 按 ASR 置信度与语种支持度动态加权）、语言无关会话内在线自适应（`SessionAdapter`）、P1 可打断工具调用（Function Calling）、多进程 `inference-worker`（`INFER_WORKERS`）+ Prometheus `/metrics`、8 kHz G.711 电话重采样与 Twilio Media Streams 适配器 | **已完成** |
+| **Phase 5** | 去硬编码与通用多语言全双工引擎重构：全面移除 Go/Python 双端硬编码中英词表，落地语言无关声学/结构打断分类器与可插拔多语言 ONNX 分类模型（`BACKCHANNEL_MODEL_DIR`）、SNR 自适应 `EchoGate`、连续 `VOXFLOW_RESPONSIVENESS` `[0.0, 1.0]` 控制、全 Unicode 脚本语言识别与通用流式分句、标点不敏感推测预取、Cartesia 词级时间戳精确截断（`add_timestamps`）、`VOXFLOW_FILLER_DIR` 实时加载与零 Base64 二进制 UDS 推理协议（`/v1/predict_turn_bin`） | **已完成** |
 
 ## 整体架构
 
@@ -38,22 +39,22 @@ flowchart LR
         TTS["流式 TTS 适配器 (Cartesia Sonic-3)"]
     end
 
-    subgraph Worker["inference-worker (Python Sidecar，UDS 通信)"]
-        ST["Smart Turn v3.2 CPU int8 ONNX (audio_prob)"]
-        TextEOU["LiveKit Turn Detector v0.4.1-intl INT8 ONNX (text_prob)"]
-        BC["ClassifyBackchannel (中英双语附和词/打断分类)"]
+    subgraph Worker["inference-worker (Python Sidecar，二进制 UDS 通信)"]
+        ST["Smart Turn v3.2 CPU int8 ONNX (audio_prob，23 语种)"]
+        TextEOU["LiveKit Turn Detector v0.4.1-intl INT8 ONNX (text_prob，14 语种)"]
+        BC["ClassifyBackchannel (语言无关声学/结构 或 多语言 ONNX 模型)"]
     end
 
     Mic --> Reframe
     Reframe --> VAD
     Reframe --> ASR
     VAD -->|"VADSpeechStart / VADSpeechEnd"| Session
-    ASR -->|"Partial / Final 转录文本"| Session
-    Session -->|"PredictTurn (UDS /run/voice/infer.sock，并行推理)"| ST
-    ST -->|"eou_prob (audio_prob + text_prob 融合)"| Arbiter
-    TextEOU -->|"语义未完否决 / 加权融合"| ST
+    ASR -->|"Partial / Final + 置信度 + 语种"| Session
+    Session -->|"PredictTurnBin (二进制 UDS，零 Base64)"| ST
+    ST -->|"eou_prob (置信度与语种感知动态融合)"| Arbiter
+    TextEOU -->|"语义未完否决 / 动态加权融合"| ST
     Session --> Clf
-    Clf -->|"告别词收紧 / 报数字延长"| Arbiter
+    Clf -->|"通用数字序列 / 可选业务扩展口"| Arbiter
     Arbiter -->|"TurnCommitted"| Session
     Session --> LLM --> Chunker --> TTS --> Spk
 ```
@@ -128,7 +129,7 @@ make smoke      # Tier-A 冒烟测试
 make web-test   # 浏览器 PCM/重采样/缓冲逻辑单测
 ```
 
-需要 Go 1.24+，无任何第三方 Go 依赖（`go.mod` 仅使用标准库）。
+需要 Go 1.24+（核心编排与媒体管线仅依赖标准库，WebRTC 传输层使用 `github.com/pion/webrtc/v4`）。
 
 ### Docker 一键运行（Silero VAD v5 + Smart Turn v3.2 + LiveKit Turn Detector）
 
@@ -173,11 +174,10 @@ docker compose run --rm -v "$(pwd)/eval:/app/eval:ro" --entrypoint /bin/sh voxfl
 
 常用环境变量：
 
-- **交互风格预设**：`VOXFLOW_PROFILE`（`balanced` 默认 | `snappy` | `patient`）—— 一个高层开关即可统一配置端点判停与打断基线；通话中由 `SessionAdapter` 和 `EchoGate` 在线底噪估计进一步按说话人与声学环境自适应。
-- **服务商**：`DEEPGRAM_API_KEY`、`DEEPGRAM_MODEL`（`nova-3`）、`DEEPGRAM_LANGUAGE`（`en-US`）、`OPENAI_API_KEY`、`OPENAI_MODEL`、`OPENAI_BASE_URL`、`OPENAI_PROVIDER`、`OPENAI_ENABLE_THINKING`、`CARTESIA_API_KEY`、`CARTESIA_VOICE_ID`、`CARTESIA_MODEL`（`sonic-3`）、`CARTESIA_MAX_BUFFER_DELAY_MS`（默认 `0` 即透传默认缓冲，调低如 `200` 可进一步压低首包延迟）
-- **VAD**：`VOXFLOW_ENABLE_SILERO_ONNX`（`0` | `1`）、`VOXFLOW_VAD_STRATEGY`（`energy` | `silero`）、`VOXFLOW_SILERO_MODEL_PATH`、`VOXFLOW_VAD_MIN_SILENCE_MS`（默认 `224`，Silero 建议 `128`）
-- **端点、打断与低延迟优化**：`VOXFLOW_ENDPOINT_STRATEGY`（`dynamic_prob` | `dynamic_lexical` | `fixed`）、`VOXFLOW_BARGE_IN_STRATEGY`（`two_stage` | `vad_only` | `disabled`）、`VOXFLOW_ENABLE_PREFETCH`（`0` 默认 | `1` 开启无副作用推测预取）、`VOXFLOW_P_PREFETCH`（默认 `0.75`）、`VOXFLOW_FILLER_DELAY_MS`（默认 `0` 禁用，如设 `450` 在首包前无缝插入预缓存填充语）、`VOXFLOW_WEBRTC_PORT`、`VOXFLOW_WEBRTC_NAT_1TO1_IP` *（高级场景仍可通过 `VOXFLOW_P_HI` / `VOXFLOW_P_LO` / `VOXFLOW_W_MIN_MS` / `VOXFLOW_W_MAX_MS` / `VOXFLOW_BARGE_*` 精细覆盖）*
-- **推理 Worker**：`VOXFLOW_INSTALL_ONNX`（`0` | `1`）、`INFER_BACKEND`（`heuristic` | `smart_turn_onnx` | `auto`）、`INFER_WORKERS`（默认 `1`，设为 `>1` 启用多进程 UDS 池化扩缩容）、`SMART_TURN_MODEL_PATH`、`TEXT_EOU_MODEL_DIR`（如 `/models/turn-detector-v0.4.1-intl`）、`VOXFLOW_INFER_SOCKET` *（`SMART_TURN_THREADS`、`TEXT_EOU_THREADS`、`VOXFLOW_INFER_TIMEOUT_MS` 留空时将按容器 CPU 配额与启动预热耗时自动标定）*
+- **连续响应度控制**：`VOXFLOW_RESPONSIVENESS`（`0.0` 最耐心 ～ `1.0` 最敏捷，默认 `0.5`）—— 单一连续参数平滑插值端点判停与打断基线；通话中由语言无关的 `SessionAdapter` 和 SNR 自适应 `EchoGate` 在线动态微调。
+- **服务商（注册表驱动）**：`VOXFLOW_ASR_PROVIDER`（`auto` | `gladia` | `deepgram`）、`GLADIA_API_KEY`、`DEEPGRAM_API_KEY`、`VOXFLOW_LANGUAGE`（`multi` 或任意 BCP-47 标签）、`OPENAI_API_KEY`、`OPENAI_MODEL`、`OPENAI_BASE_URL`、`OPENAI_PROVIDER`、`OPENAI_ENABLE_THINKING`、`VOXFLOW_TTS_PROVIDER`（`auto` | `cartesia` | `openai`）、`CARTESIA_API_KEY`、`CARTESIA_VOICE_ID`、`CARTESIA_MAX_BUFFER_DELAY_MS`
+- **自动探测的 VAD / 端点 / 打断**：VAD（有模型且编译了 ONNX 运行时用 `silero`，否则自动退回 `energy`）、端点判停（检测到推理 worker socket 用 `dynamic_prob`，否则用 `dynamic_lexical`）和打断（固定 `two_stage`）均自动选择，不再对外暴露策略枚举。可选微调：`VOXFLOW_ENABLE_SILERO_ONNX`（`0` | `1`）、`VOXFLOW_SILERO_MODEL_PATH`、`VOXFLOW_VAD_MIN_SILENCE_MS`、`VOXFLOW_ENABLE_PREFETCH`（`0` | `1`）、`VOXFLOW_P_PREFETCH`（默认 `0.60`）、`VOXFLOW_FILLER_DIR`、`VOXFLOW_FILLER_DELAY_MS`（默认 `0` 禁用）、`VOXFLOW_WEBRTC_PORT`、`VOXFLOW_WEBRTC_NAT_1TO1_IP`
+- **推理 Worker**：`VOXFLOW_INSTALL_ONNX`（`0` | `1`）、`INFER_BACKEND`（`auto` | `smart_turn_onnx` | `heuristic`）、`INFER_WORKERS`（默认 `1`，设为 `>1` 启用多进程 UDS 池化）、`SMART_TURN_MODEL_PATH`、`TEXT_EOU_MODEL_DIR`、`BACKCHANNEL_MODEL_DIR`（可选多语言 ONNX 打断/附和词分类模型目录）、`INFER_ESCAPE_PHRASES`（可选业务级逗号分隔逃生短语）、`VOXFLOW_INFER_SOCKET`
 - **服务与日志**：`TZ`、`VOXFLOW_ADDR`、`VOXFLOW_PORT`、`VOXFLOW_MAX_CALLS`、`VOXFLOW_MAX_CALL_MINUTES`、`VOXFLOW_TOKEN`、`VOXFLOW_LOG_LEVEL`、`VOXFLOW_LOG_FORMAT`
 
 ### 可观测性（`log/slog`）

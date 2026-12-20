@@ -31,28 +31,71 @@ import struct
 import sys
 import threading
 import time
+import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
 
-HESITATION_ZH = ("嗯", "呃", "额", "那个", "就是", "然后", "这个", "就是说", "等等", "我想想")
-HESITATION_EN = ("um", "uh", "uhh", "umm", "hmm", "erm", "well", "so", "like", "wait", "actually", "and", "but", "or")
-TERMINAL_ZH = ("再见", "拜拜", "谢谢", "好的", "明白了", "没问题", "知道了", "就这样")
-TERMINAL_EN = ("bye", "goodbye", "thanks", "thank you", "that's all", "got it", "sounds good")
-BACKCHANNEL_ZH = frozenset({
-    "嗯", "嗯嗯", "嗯哼", "哦", "哦哦", "噢", "好", "好的", "行", "对", "对对", "对的",
-    "是的", "是", "明白", "明白了", "了解", "知道了", "收到", "没问题", "可以", "好好好", "哈哈", "呵呵",
-})
-BACKCHANNEL_EN = frozenset({
-    "uh-huh", "uh huh", "uhhuh", "mm-hmm", "mm hmm", "mmhmm", "mhmm", "mhm", "hmm", "hm", "aha", "uh",
-    "yeah", "yea", "yep", "yes", "ok", "okay", "right", "sure", "got it", "i see",
-    "alright", "all right", "cool", "nice", "great", "makes sense", "true", "wow",
-})
-ESCAPE_ZH = ("等一下", "等等", "等会", "停", "停一下", "别说了", "不对", "不是", "错了", "重新说", "转人工", "先别说")
-ESCAPE_EN = ("wait", "stop", "hold on", "hang on", "no", "actually", "cancel", "excuse me", "never mind", "shut up")
-PUNCT_STRIP_RE = re.compile(r"[\s.,!?;:。，！？；：、…~～\"'()（）]+")
-DIGIT_PROMPT_RE = re.compile(r"(手机号|电话|验证码|尾号|卡号|订单号|工号|number|code|digit|phone)", re.IGNORECASE)
-TRAILING_DIGIT_RE = re.compile(r"([0-9零一二三四五六七八九幺两]\s*){2,}$")
+PUNCT_STRIP_RE = re.compile(r"[\s.,!?;:。，！？；：、…~～\"'()（）؟।॥،؛]+")
 MAX_BODY_BYTES = 2 * 1024 * 1024
+
+
+def _is_compact_script_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        0x4E00 <= cp <= 0x9FFF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x3040 <= cp <= 0x30FF
+        or 0xAC00 <= cp <= 0xD7AF
+        or 0x0E00 <= cp <= 0x0E7F
+    )
+
+
+def _has_trailing_digits(text: str) -> bool:
+    digits = 0
+    for ch in reversed(text.strip()):
+        if ch.isspace() or unicodedata.category(ch).startswith("P"):
+            continue
+        if ch.isdigit():
+            digits += 1
+            if digits >= 2:
+                return True
+        else:
+            break
+    return False
+
+
+def _measure_utterance_units(text: str) -> Tuple[int, int, int]:
+    """Language-agnostic phonetic/lexical complexity estimator across any Unicode script."""
+    out: List[str] = []
+    last_space = True
+    last_compact = False
+    for ch in text.strip().lower():
+        cat = unicodedata.category(ch)
+        if cat[0] in ("L", "N") or ch in ("-", "'"):
+            comp = _is_compact_script_char(ch)
+            if not last_space and comp != last_compact:
+                out.append(" ")
+            out.append(ch)
+            last_space = False
+            last_compact = comp
+        elif not last_space:
+            out.append(" ")
+            last_space = True
+    spaced = "".join(out).strip()
+    units = 0
+    compact_runes = 0
+    total_runes = 0
+    for field in spaced.split():
+        n = len(field)
+        if n == 0:
+            continue
+        total_runes += n
+        if _is_compact_script_char(field[0]):
+            compact_runes += n
+            units += (n + 1) // 2
+        else:
+            units += 2 if n > 8 else 1
+    return units, compact_runes, total_runes
 
 
 class BasePredictor:
@@ -60,7 +103,7 @@ class BasePredictor:
     version: str = "0.0.0"
     sha256: str = ""
     license_note: str = "internal"
-    languages: List[str] = ["zh-CN", "en-US"]
+    languages: List[str] = ["multi"]
 
     def predict(
         self,
@@ -68,15 +111,17 @@ class BasePredictor:
         agent_text: str,
         user_text: str,
         language: str,
+        asr_confidence: Optional[float] = None,
+        text_unfinalized: bool = False,
     ) -> Tuple[float, float, float]:
         raise NotImplementedError
 
 
 class HeuristicPredictor(BasePredictor):
-    """Lightweight bilingual + acoustic EOU estimator for Slice 1.1 bring-up."""
+    """Language-agnostic acoustic + structural EOU fallback when no ONNX model is mounted."""
 
-    name = "voxflow-eou-heuristic"
-    version = "heuristic-v1"
+    name = "voxflow-eou-universal"
+    version = "universal-v2"
     license_note = "Apache-2.0 (internal)"
 
     def predict(
@@ -85,12 +130,16 @@ class HeuristicPredictor(BasePredictor):
         agent_text: str,
         user_text: str,
         language: str,
+        asr_confidence: Optional[float] = None,
+        text_unfinalized: bool = False,
     ) -> Tuple[float, float, float]:
         audio_prob = self._score_audio(pcm16)
         text_prob = self._score_text(user_text)
         if user_text.strip():
-            # Combine text and audio cues when transcript is available.
-            eou_prob = 0.7 * text_prob + 0.3 * audio_prob
+            w_text = 0.65
+            if asr_confidence is not None:
+                w_text *= max(0.0, min(1.0, float(asr_confidence)))
+            eou_prob = w_text * text_prob + (1.0 - w_text) * audio_prob
         else:
             eou_prob = audio_prob
         eou_prob = max(0.01, min(0.99, eou_prob))
@@ -100,7 +149,6 @@ class HeuristicPredictor(BasePredictor):
         n_samples = len(pcm16) // 2
         if n_samples < 320:
             return 0.5
-        # Inspect speech duration and trailing energy decay (last 160 ms vs prior 320 ms).
         samples = struct.unpack(f"<{n_samples}h", pcm16[: n_samples * 2])
         tail_n = min(n_samples, 2560)  # 160 ms
         body_start = max(0, n_samples - 7680)  # prior 320 ms
@@ -114,7 +162,6 @@ class HeuristicPredictor(BasePredictor):
         tail_rms = rms(samples[-tail_n:])
         body_rms = rms(samples[body_start:body_end])
         dur_s = n_samples / 16000.0
-        # Longer utterance with clean energy decay leans toward complete turn.
         decay_bonus = 0.15 if (body_rms > 0.01 and tail_rms < body_rms * 0.4) else -0.05
         dur_score = 0.45 + min(0.25, dur_s * 0.08) + decay_bonus
         return max(0.05, min(0.95, dur_score))
@@ -123,18 +170,16 @@ class HeuristicPredictor(BasePredictor):
         t = text.strip()
         if not t:
             return 0.5
-        lower = t.lower().rstrip(".!?。！？,， ")
-        if any(lower.endswith(w) for w in TERMINAL_ZH) or any(lower.endswith(w) for w in TERMINAL_EN):
-            return 0.92
-        if DIGIT_PROMPT_RE.search(t) or TRAILING_DIGIT_RE.search(lower):
+        if _has_trailing_digits(t):
             return 0.15
-        if any(lower == h or lower.endswith(h) for h in HESITATION_ZH):
-            return 0.18
-        words = lower.split()
-        if words and words[-1] in HESITATION_EN:
-            return 0.20
-        if t.endswith(("?", "？", "。", ".", "!", "！")):
+        if t.endswith(("?", "？", "؟", "!", "！", "。", ".", "।", "॥")):
+            units, compact_runes, total_runes = _measure_utterance_units(t)
+            if units <= 1 and compact_runes <= 1 and total_runes <= 3:
+                return 0.35
             return 0.85
+        units, _, _ = _measure_utterance_units(t)
+        if units <= 1:
+            return 0.25
         return 0.55
 
 
@@ -327,6 +372,8 @@ class SmartTurnONNXPredictor(BasePredictor):
         agent_text: str,
         user_text: str,
         language: str,
+        asr_confidence: Optional[float] = None,
+        text_unfinalized: bool = False,
     ) -> Tuple[float, float, float]:
         np = self._np
         aligned = _trim_even_pcm16(pcm16)
@@ -367,14 +414,103 @@ def _calibrate_eou_prob(raw_p: float, threshold: float, slope: float = 1.2) -> f
     return _sigmoid(slope * math.log(p / th))
 
 
-def fuse_eou_probs(audio_prob: float, text_prob: float, has_text: bool) -> float:
-    """Combine acoustic and semantic EOU probabilities with semantic-incomplete veto."""
-    if not has_text:
+def fuse_eou_probs(
+    audio_prob: float,
+    text_prob: float,
+    has_text: bool,
+    asr_confidence: Optional[float] = None,
+    text_supported: bool = True,
+    text_unfinalized: bool = False,
+) -> float:
+    """Combine acoustic and semantic EOU probabilities with language-support,
+    transcript finality, and ASR-confidence weighting plus symmetric incomplete guards."""
+    if not has_text or not text_supported:
         return max(0.01, min(0.99, audio_prob))
-    fused = 0.65 * text_prob + 0.35 * audio_prob
-    if text_prob < 0.25:
+    if asr_confidence is None:
+        conf = 0.55 if text_unfinalized else 1.0
+    else:
+        conf = max(0.0, min(1.0, float(asr_confidence)))
+        if text_unfinalized:
+            conf = min(conf, 0.55)
+    if conf < 0.35:
+        w_text = 0.20 * (conf / 0.35)
+    else:
+        w_text = 0.65 * conf
+    if not text_unfinalized and text_prob >= 0.90 and conf >= 0.40:
+        w_text = max(w_text, 0.65)
+    fused = w_text * text_prob + (1.0 - w_text) * audio_prob
+    if (conf >= 0.50 and text_prob < 0.25) or (conf >= 0.30 and text_prob < 0.15):
         fused = min(fused, 0.25)
+    # Symmetric acoustic-incomplete guard: when raw audio strongly indicates
+    # mid-sentence prosody and streaming ASR has not finalized the utterance,
+    # prevent a prematurely punctuated partial from forcing an early commit.
+    if text_unfinalized and audio_prob < 0.30:
+        fused = min(fused, 0.45)
     return max(0.01, min(0.99, fused))
+
+
+def _median_threshold(values: List[float], fallback: float = 0.011) -> float:
+    """Return the median of loaded per-language thresholds, or fallback if empty."""
+    cleaned = sorted(float(v) for v in values if isinstance(v, (int, float)) and math.isfinite(v) and v > 0)
+    if not cleaned:
+        return fallback
+    mid = len(cleaned) // 2
+    if len(cleaned) % 2 == 1:
+        return cleaned[mid]
+    return 0.5 * (cleaned[mid - 1] + cleaned[mid])
+
+
+def _load_lang_thresholds(model_dir: str, fallback: float = 0.011) -> Tuple[Dict[str, float], float]:
+    """Load per-language thresholds from languages.json and derive a data-driven median fallback."""
+    thresholds: Dict[str, float] = {}
+    lang_path = os.path.join(model_dir, "languages.json")
+    if os.path.isfile(lang_path):
+        with open(lang_path, "r", encoding="utf-8") as f:
+            langs = json.load(f)
+        for k, v in langs.items():
+            if isinstance(v, dict) and isinstance(v.get("threshold"), (int, float)):
+                thresholds[k.lower()] = float(v["threshold"])
+    if not thresholds:
+        thresholds = {"en": 0.011, "zh": 0.0066}
+        return thresholds, fallback
+    return thresholds, _median_threshold(list(thresholds.values()), fallback=fallback)
+
+
+def _is_tokenizer_onnx_dir(path: str) -> bool:
+    if not path or not os.path.isdir(path):
+        return False
+    if not os.path.isfile(os.path.join(path, "tokenizer.json")):
+        return False
+    return any(
+        os.path.isfile(os.path.join(path, name))
+        for name in ("model_q8.onnx", "model_quantized.onnx", "model.onnx")
+    )
+
+
+def _discover_model_dir(
+    explicit: str,
+    candidates: Tuple[str, ...],
+    search_roots: Tuple[str, ...] = (),
+    exclude_prefixes: Tuple[str, ...] = (),
+) -> str:
+    """Resolve an ONNX tokenizer model directory from env or standard local locations."""
+    explicit = (explicit or "").strip()
+    if explicit:
+        return explicit if os.path.isdir(explicit) else ""
+    for cand in candidates:
+        if _is_tokenizer_onnx_dir(cand):
+            return cand
+    for root in search_roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for entry in sorted(os.listdir(root)):
+            low = entry.lower()
+            if any(low.startswith(pref) for pref in exclude_prefixes):
+                continue
+            sub = os.path.join(root, entry)
+            if _is_tokenizer_onnx_dir(sub):
+                return sub
+    return ""
 
 
 class TextEOUONNXPredictor(BasePredictor):
@@ -419,14 +555,8 @@ class TextEOUONNXPredictor(BasePredictor):
         if im_end_id is not None:
             self._eos_id = int(im_end_id)
 
-        self._lang_thresholds: Dict[str, float] = {"en": 0.011, "zh": 0.0066}
-        lang_path = os.path.join(model_dir, "languages.json")
-        if os.path.isfile(lang_path):
-            with open(lang_path, "r", encoding="utf-8") as f:
-                langs = json.load(f)
-            for k, v in langs.items():
-                if isinstance(v, dict) and isinstance(v.get("threshold"), (int, float)):
-                    self._lang_thresholds[k.lower()] = float(v["threshold"])
+        self._lang_thresholds, self._default_threshold = _load_lang_thresholds(model_dir)
+        self.languages = sorted(self._lang_thresholds.keys())
 
         sess_opts = ort.SessionOptions()
         sess_opts.intra_op_num_threads = _resolve_threads("TEXT_EOU_THREADS", parallel_models=parallel_models)
@@ -441,9 +571,18 @@ class TextEOUONNXPredictor(BasePredictor):
         except Exception:
             pass
 
+    def supports_language(self, language: str) -> bool:
+        raw = (language or "").strip().lower()
+        if not raw or raw == "multi" or "," in raw:
+            return True
+        base = raw.split("-")[0]
+        return base in self._lang_thresholds
+
     def _threshold_for(self, language: str) -> float:
-        base = (language or "en").split("-")[0].lower()
-        return self._lang_thresholds.get(base, 0.011)
+        base = (language or "").split("-")[0].strip().lower()
+        if not base or base == "multi":
+            return self._default_threshold
+        return self._lang_thresholds.get(base, self._default_threshold)
 
     def predict_text(self, agent_text: str, user_text: str, language: str) -> float:
         np = self._np
@@ -504,6 +643,8 @@ class HybridEOUPredictor(BasePredictor):
         self._pool = ThreadPoolExecutor(max_workers=2)
         self.version = f"{audio_pred.version}+{text_pred.version}"
         self.sha256 = audio_pred.sha256
+        if getattr(text_pred, "languages", None):
+            self.languages = list(text_pred.languages)
         self.last_audio_infer_ms: int = 0
         self.last_text_infer_ms: int = 0
 
@@ -513,19 +654,22 @@ class HybridEOUPredictor(BasePredictor):
         agent_text: str,
         user_text: str,
         language: str,
+        asr_confidence: Optional[float] = None,
+        text_unfinalized: bool = False,
     ) -> Tuple[float, float, float]:
         self.last_audio_infer_ms = 0
         self.last_text_infer_ms = 0
         has_text = bool((user_text or "").strip())
-        if not has_text:
+        text_supported = self._text.supports_language(language) if hasattr(self._text, "supports_language") else True
+        if not has_text or not text_supported:
             t0 = time.monotonic()
-            res = self._audio.predict(pcm16, agent_text, user_text, language)
+            res = self._audio.predict(pcm16, agent_text, user_text, language, asr_confidence)
             self.last_audio_infer_ms = int((time.monotonic() - t0) * 1000)
             return res
 
         def _run_audio() -> Tuple[float, int]:
             t0 = time.monotonic()
-            _, ap, _ = self._audio.predict(pcm16, agent_text, user_text, language)
+            _, ap, _ = self._audio.predict(pcm16, agent_text, user_text, language, asr_confidence)
             return ap, int((time.monotonic() - t0) * 1000)
 
         def _run_text() -> Tuple[float, int]:
@@ -543,7 +687,14 @@ class HybridEOUPredictor(BasePredictor):
             self.last_text_infer_ms = text_ms
         except Exception:
             return audio_prob, audio_prob, 0.0
-        eou_prob = fuse_eou_probs(audio_prob, text_prob, True)
+        eou_prob = fuse_eou_probs(
+            audio_prob,
+            text_prob,
+            True,
+            asr_confidence=asr_confidence,
+            text_supported=text_supported,
+            text_unfinalized=text_unfinalized,
+        )
         return eou_prob, audio_prob, text_prob
 
     def predict_with_cached_audio(
@@ -552,13 +703,16 @@ class HybridEOUPredictor(BasePredictor):
         agent_text: str,
         user_text: str,
         language: str,
+        asr_confidence: Optional[float] = None,
+        text_unfinalized: bool = False,
     ) -> Tuple[float, float, float]:
         """Run semantic Text EOU only and fuse with a cached acoustic probability."""
         self.last_audio_infer_ms = 0
         self.last_text_infer_ms = 0
         ap = max(0.0, min(1.0, float(cached_audio_prob)))
         has_text = bool((user_text or "").strip())
-        if not has_text:
+        text_supported = self._text.supports_language(language) if hasattr(self._text, "supports_language") else True
+        if not has_text or not text_supported:
             return fuse_eou_probs(ap, 0.0, False), ap, 0.0
         t0 = time.monotonic()
         try:
@@ -566,7 +720,14 @@ class HybridEOUPredictor(BasePredictor):
             self.last_text_infer_ms = int((time.monotonic() - t0) * 1000)
         except Exception:
             return fuse_eou_probs(ap, 0.0, False), ap, 0.0
-        eou_prob = fuse_eou_probs(ap, text_prob, True)
+        eou_prob = fuse_eou_probs(
+            ap,
+            text_prob,
+            True,
+            asr_confidence=asr_confidence,
+            text_supported=text_supported,
+            text_unfinalized=text_unfinalized,
+        )
         return eou_prob, ap, text_prob
 
 
@@ -575,7 +736,7 @@ class BaseBackchannelClassifier:
     version: str = "0.0.0"
     sha256: str = ""
     license_note: str = "Apache-2.0 (internal)"
-    languages: List[str] = ["zh-CN", "en-US"]
+    languages: List[str] = ["multi"]
 
     def classify(
         self,
@@ -583,15 +744,27 @@ class BaseBackchannelClassifier:
         speech_ms: int,
         acoustic_features: List[float],
         language: str,
+        agent_text: str = "",
     ) -> Tuple[bool, float, str]:
         raise NotImplementedError
 
 
-class HeuristicBackchannelClassifier(BaseBackchannelClassifier):
-    """Phase 2a zero-weight bilingual (ZH/EN) + acoustic backchannel classifier."""
+class UniversalBackchannelClassifier(BaseBackchannelClassifier):
+    """Language-agnostic acoustic + Unicode structural backchannel classifier.
 
-    name = "voxflow-bc-heuristic"
-    version = "bc-heuristic-v1"
+    Uses zero hardcoded language dictionaries; supports optional domain-specific
+    escape phrases injected via INFER_ESCAPE_PHRASES.
+    """
+
+    name = "voxflow-bc-universal"
+    version = "bc-universal-v2"
+
+    def __init__(self, escape_phrases: Optional[List[str]] = None) -> None:
+        raw_phrases = escape_phrases
+        if raw_phrases is None:
+            env_raw = os.environ.get("INFER_ESCAPE_PHRASES", "").strip()
+            raw_phrases = [p.strip().lower() for p in env_raw.split(",") if p.strip()] if env_raw else []
+        self._escape_phrases = tuple(p.lower() for p in raw_phrases if p)
 
     def classify(
         self,
@@ -599,31 +772,16 @@ class HeuristicBackchannelClassifier(BaseBackchannelClassifier):
         speech_ms: int,
         acoustic_features: List[float],
         language: str,
+        agent_text: str = "",
     ) -> Tuple[bool, float, str]:
         raw = (text or "").strip()
-        norm = PUNCT_STRIP_RE.sub(" ", raw.lower()).strip()
         compact = PUNCT_STRIP_RE.sub("", raw.lower())
 
-        if compact:
-            for kw in ESCAPE_ZH:
-                if kw in compact:
+        if compact and self._escape_phrases:
+            norm = PUNCT_STRIP_RE.sub(" ", raw.lower()).strip()
+            for phrase in self._escape_phrases:
+                if phrase in norm or phrase in compact:
                     return False, 0.97, "escape_keyword"
-            words = norm.split()
-            for kw in ESCAPE_EN:
-                if " " in kw:
-                    if kw in norm:
-                        return False, 0.97, "escape_keyword"
-                elif kw in words:
-                    return False, 0.95, "escape_keyword"
-
-        if compact:
-            if compact in BACKCHANNEL_ZH or norm in BACKCHANNEL_EN:
-                if speech_ms <= 900:
-                    return True, 0.93, "backchannel"
-                return True, 0.72, "backchannel"
-            words = norm.split()
-            if 1 <= len(words) <= 3 and all(w in BACKCHANNEL_EN for w in words) and speech_ms <= 900:
-                return True, 0.88, "backchannel"
 
         if not compact:
             if speech_ms <= 350:
@@ -632,15 +790,116 @@ class HeuristicBackchannelClassifier(BaseBackchannelClassifier):
                 return True, 0.65, "short_vocal"
             return False, 0.78, "interruption"
 
-        if speech_ms >= 650 or len(norm.split()) >= 3 or len(compact) >= 5:
-            return False, 0.90, "interruption"
-        return False, 0.75, "interruption"
+        if raw.endswith(("?", "？", "؟", "!", "！")):
+            return False, 0.92, "interruption"
+
+        units, compact_runes, total_runes = _measure_utterance_units(raw)
+        is_brief = compact_runes <= 4 and total_runes <= 10 and (units <= 2 or (units <= 3 and speech_ms <= 400))
+        if is_brief and speech_ms <= 650:
+            if units == 1 and speech_ms <= 450:
+                conf = 0.92
+            elif speech_ms > 500:
+                conf = 0.80
+            else:
+                conf = 0.88
+            return True, conf, "backchannel"
+        if is_brief and speech_ms <= 850:
+            return True, 0.68, "backchannel"
+        return False, 0.90, "interruption"
+
+
+class ONNXBackchannelClassifier(BaseBackchannelClassifier):
+    """Multilingual ONNX sequence-classification backchannel/interruption model.
+
+    Loaded when BACKCHANNEL_MODEL_DIR contains model_q8.onnx / model.onnx and
+    tokenizer.json (e.g. distilled mDeBERTa-v3-xs or MiniLM).
+    """
+
+    name = "voxflow-bc-onnx"
+    license_note = "see model card"
+
+    def __init__(self, model_dir: str, parallel_models: int = 1) -> None:
+        import numpy as np  # type: ignore
+        import onnxruntime as ort  # type: ignore
+        from tokenizers import Tokenizer  # type: ignore
+
+        self._np = np
+        model_path = ""
+        for cand in ("model_q8.onnx", "model_quantized.onnx", "model.onnx"):
+            p = os.path.join(model_dir, cand)
+            if os.path.isfile(p):
+                model_path = p
+                break
+        if not model_path:
+            raise RuntimeError(f"No ONNX model found in BACKCHANNEL_MODEL_DIR: {model_dir!r}")
+        tok_path = os.path.join(model_dir, "tokenizer.json")
+        if not os.path.isfile(tok_path):
+            raise RuntimeError(f"tokenizer.json not found in BACKCHANNEL_MODEL_DIR: {model_dir!r}")
+        tok = Tokenizer.from_file(tok_path)
+        self._tokenizer = tok.compile() if hasattr(tok, "compile") else tok
+        sess_opts = ort.SessionOptions()
+        sess_opts.intra_op_num_threads = _resolve_threads("BACKCHANNEL_THREADS", parallel_models=parallel_models)
+        sess_opts.inter_op_num_threads = 1
+        self._sess = ort.InferenceSession(model_path, sess_options=sess_opts, providers=["CPUExecutionProvider"])
+        self._input_names = [inp.name for inp in self._sess.get_inputs()]
+        self.version = f"{os.path.basename(model_dir)}/{os.path.basename(model_path)}"
+        self._fallback = UniversalBackchannelClassifier()
+
+    def classify(
+        self,
+        text: str,
+        speech_ms: int,
+        acoustic_features: List[float],
+        language: str,
+        agent_text: str = "",
+    ) -> Tuple[bool, float, str]:
+        raw = (text or "").strip()
+        if not raw:
+            return self._fallback.classify(text, speech_ms, acoustic_features, language, agent_text)
+        np = self._np
+        pair = f"{agent_text[-120:]} [SEP] {raw}" if agent_text else raw
+        enc = self._tokenizer.encode(pair)
+        ids = enc.ids[:128]
+        if not ids:
+            return self._fallback.classify(text, speech_ms, acoustic_features, language, agent_text)
+        input_ids = np.array([ids], dtype=np.int64)
+        feeds: Dict[str, Any] = {"input_ids": input_ids}
+        if "attention_mask" in self._input_names:
+            feeds["attention_mask"] = np.ones_like(input_ids, dtype=np.int64)
+        if "token_type_ids" in self._input_names:
+            feeds["token_type_ids"] = np.zeros_like(input_ids, dtype=np.int64)
+        logits = np.squeeze(self._sess.run(None, feeds)[0])
+        if logits.ndim == 0:
+            bc_prob = _sigmoid(float(logits))
+        else:
+            vals = logits.astype(np.float64)
+            m = float(np.max(vals))
+            exps = np.exp(vals - m)
+            probs = exps / max(float(np.sum(exps)), 1e-12)
+            bc_prob = float(probs[1]) if probs.size >= 2 else float(probs[0])
+        if bc_prob >= 0.5:
+            return True, bc_prob, "backchannel"
+        return False, 1.0 - bc_prob, "interruption"
+
+
+HeuristicBackchannelClassifier = UniversalBackchannelClassifier
 
 
 def build_predictor() -> BasePredictor:
     backend = os.environ.get("INFER_BACKEND", "heuristic").strip().lower()
     model_path = os.environ.get("SMART_TURN_MODEL_PATH", "").strip()
-    text_dir = os.environ.get("TEXT_EOU_MODEL_DIR", "").strip()
+    explicit_text_dir = os.environ.get("TEXT_EOU_MODEL_DIR", "").strip()
+    if explicit_text_dir:
+        text_dir = explicit_text_dir if os.path.isdir(explicit_text_dir) else ""
+    elif backend == "auto":
+        text_dir = _discover_model_dir(
+            "",
+            candidates=("/models/turn-detector-v0.4.1-intl", "models/turn-detector-v0.4.1-intl"),
+            search_roots=("/models", "models"),
+            exclude_prefixes=("backchannel",),
+        )
+    else:
+        text_dir = ""
     has_text_model = bool(text_dir and os.path.isdir(text_dir))
     parallel_models = 2 if has_text_model else 1
 
@@ -659,7 +918,13 @@ def build_predictor() -> BasePredictor:
 
 
 def build_backchannel_classifier() -> BaseBackchannelClassifier:
-    return HeuristicBackchannelClassifier()
+    bc_dir = _discover_model_dir(
+        os.environ.get("BACKCHANNEL_MODEL_DIR", ""),
+        candidates=("/models/backchannel", "models/backchannel"),
+    )
+    if bc_dir and os.path.isdir(bc_dir):
+        return ONNXBackchannelClassifier(bc_dir)
+    return UniversalBackchannelClassifier()
 
 
 PROM_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
@@ -803,7 +1068,7 @@ class WorkerState:
         self.warmup_ms = 0
         try:
             t0 = time.monotonic()
-            self.predictor.predict(b"\x00" * (16000 * 2), "Hello, how can I help?", "Hello, nice to meet you.", "en-US")
+            self.predictor.predict(b"\x00" * (16000 * 2 * 4), "Hello, how can I help?", "Hello, nice to meet you.", "en-US")
             self.warmup_ms = max(1, int((time.monotonic() - t0) * 1000))
         except Exception:
             self.warmup_ms = 0
@@ -884,7 +1149,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not found"})
 
     def do_POST(self) -> None:
-        if self.path not in ("/v1/predict_turn", "/v1/classify_backchannel"):
+        if self.path not in ("/v1/predict_turn", "/v1/predict_turn_bin", "/v1/classify_backchannel"):
             self._send_json(404, {"error": "not found"})
             return
         endpoint = self.path
@@ -909,20 +1174,45 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         try:
             raw = self.rfile.read(length)
-            req = json.loads(raw.decode("utf-8"))
         except Exception as exc:
-            self._send_json(400, {"error": f"bad request: {exc}"}, endpoint=endpoint)
+            self._send_json(400, {"error": f"read request failed: {exc}"}, endpoint=endpoint)
             return
+
+        pcm = b""
+        if endpoint == "/v1/predict_turn_bin":
+            # Binary framing: [4-byte big-endian uint32 header_len][UTF-8 JSON header][raw PCM16 LE bytes]
+            if len(raw) < 4:
+                self._send_json(400, {"error": "binary frame too short"}, endpoint=endpoint)
+                return
+            hdr_len = struct.unpack(">I", raw[:4])[0]
+            if 4 + hdr_len > len(raw):
+                self._send_json(400, {"error": "invalid binary header length"}, endpoint=endpoint)
+                return
+            try:
+                req = json.loads(raw[4 : 4 + hdr_len].decode("utf-8"))
+            except Exception as exc:
+                self._send_json(400, {"error": f"bad binary header json: {exc}"}, endpoint=endpoint)
+                return
+            pcm = raw[4 + hdr_len :]
+        else:
+            try:
+                req = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                self._send_json(400, {"error": f"bad request: {exc}"}, endpoint=endpoint)
+                return
 
         if endpoint == "/v1/classify_backchannel":
             text = req.get("text") or ""
+            agent_text = req.get("agent_text") or ""
             speech_ms = int(req.get("speech_ms") or 0)
             features = req.get("acoustic_features") or []
             language = req.get("language") or ""
             t_start = time.monotonic()
             queue_wait_ms = (t_start - t_recv) * 1000.0
             try:
-                is_bc, conf, label = self.state.bc_classifier.classify(text, speech_ms, features, language)
+                is_bc, conf, label = self.state.bc_classifier.classify(
+                    text, speech_ms, features, language, agent_text
+                )
             except Exception as exc:
                 self._send_json(500, {"error": f"backchannel classification failed: {exc}"}, endpoint=endpoint)
                 return
@@ -942,16 +1232,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        pcm_b64 = req.get("pcm16_16k") or ""
-        try:
-            pcm = base64.b64decode(pcm_b64) if pcm_b64 else b""
-        except Exception as exc:
-            self._send_json(400, {"error": f"bad pcm16_16k base64: {exc}"}, endpoint=endpoint)
-            return
+        if endpoint == "/v1/predict_turn":
+            pcm_b64 = req.get("pcm16_16k") or ""
+            try:
+                pcm = base64.b64decode(pcm_b64) if pcm_b64 else b""
+            except Exception as exc:
+                self._send_json(400, {"error": f"bad pcm16_16k base64: {exc}"}, endpoint=endpoint)
+                return
 
         agent_text = req.get("agent_text") or ""
         user_text = req.get("user_text") or ""
         language = req.get("language") or ""
+        raw_conf = req.get("asr_confidence")
+        asr_confidence: Optional[float] = None
+        if isinstance(raw_conf, (int, float)) and math.isfinite(raw_conf) and raw_conf > 0:
+            asr_confidence = max(0.0, min(1.0, float(raw_conf)))
+        text_unfinalized = bool(req.get("text_unfinalized"))
         raw_cached_audio = req.get("cached_audio_prob")
         cached_audio_prob: Optional[float] = None
         if isinstance(raw_cached_audio, (int, float)) and math.isfinite(raw_cached_audio):
@@ -964,11 +1260,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 if cached_audio_prob is not None and hasattr(self.state.predictor, "predict_with_cached_audio"):
                     eou_prob, audio_prob, text_prob = self.state.predictor.predict_with_cached_audio(
-                        cached_audio_prob, agent_text, user_text, language
+                        cached_audio_prob, agent_text, user_text, language, asr_confidence, text_unfinalized
+                    )
+                elif isinstance(self.state.predictor, HybridEOUPredictor):
+                    eou_prob, audio_prob, text_prob = self.state.predictor.predict(
+                        pcm, agent_text, user_text, language, asr_confidence, text_unfinalized
                     )
                 else:
                     eou_prob, audio_prob, text_prob = self.state.predictor.predict(
-                        pcm, agent_text, user_text, language
+                        pcm, agent_text, user_text, language, asr_confidence
                     )
             except Exception as exc:
                 self._send_json(500, {"error": f"inference failed: {exc}"}, endpoint=endpoint)

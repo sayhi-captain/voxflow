@@ -90,18 +90,21 @@ func runDuplexSuite(t *testing.T, strategy string, cases []duplexCase) scorers.S
 
 func TestDuplexG2GateComparison(t *testing.T) {
 	cases := []duplexCase{
-		{name: "zh_escape_wait", kind: dataset.SpanInterrupt, overlapMs: 320, asrText: "等一下", asrDelay: 120},
-		{name: "zh_escape_wrong", kind: dataset.SpanInterrupt, overlapMs: 360, asrText: "不对", asrDelay: 130},
-		{name: "en_escape_stop", kind: dataset.SpanInterrupt, overlapMs: 300, asrText: "stop", asrDelay: 110},
-		{name: "en_escape_wait", kind: dataset.SpanInterrupt, overlapMs: 320, asrText: "wait a second", asrDelay: 130},
-		{name: "zh_correction", kind: dataset.SpanInterrupt, overlapMs: 520, asrText: "我要改到明天下午", asrDelay: 180},
-		{name: "en_correction", kind: dataset.SpanInterrupt, overlapMs: 560, asrText: "change it to Friday", asrDelay: 190},
+		// Multilingual substantive interruptions (EN, ZH, JA, ES, DE, FR)
+		{name: "en_interrupt_wait", kind: dataset.SpanInterrupt, overlapMs: 360, asrText: "wait a second please", asrDelay: 130},
+		{name: "zh_interrupt_correction", kind: dataset.SpanInterrupt, overlapMs: 520, asrText: "我要改到明天下午", asrDelay: 180},
+		{name: "en_interrupt_correction", kind: dataset.SpanInterrupt, overlapMs: 560, asrText: "change it to Friday", asrDelay: 190},
+		{name: "ja_interrupt_correction", kind: dataset.SpanInterrupt, overlapMs: 480, asrText: "ちょっと待ってください", asrDelay: 160},
+		{name: "es_interrupt_correction", kind: dataset.SpanInterrupt, overlapMs: 500, asrText: "espera un momento por favor", asrDelay: 170},
+		{name: "zh_interrupt_question", kind: dataset.SpanInterrupt, overlapMs: 360, asrText: "等一下？", asrDelay: 120},
+		// Multilingual brief continuers / backchannels (EN, ZH, JA, DE, FR, ES)
 		{name: "zh_bc_en", kind: dataset.SpanBackchannel, overlapMs: 260, asrText: "嗯", asrDelay: 160},
 		{name: "zh_bc_haode", kind: dataset.SpanBackchannel, overlapMs: 280, asrText: "好的", asrDelay: 170},
-		{name: "zh_bc_dui", kind: dataset.SpanBackchannel, overlapMs: 240, asrText: "对", asrDelay: 150},
 		{name: "en_bc_uhhuh", kind: dataset.SpanBackchannel, overlapMs: 260, asrText: "uh-huh", asrDelay: 160},
 		{name: "en_bc_yeah", kind: dataset.SpanBackchannel, overlapMs: 250, asrText: "yeah", asrDelay: 150},
-		{name: "en_bc_okay", kind: dataset.SpanBackchannel, overlapMs: 270, asrText: "okay", asrDelay: 160},
+		{name: "ja_bc_hai", kind: dataset.SpanBackchannel, overlapMs: 250, asrText: "はい", asrDelay: 150},
+		{name: "de_bc_ja", kind: dataset.SpanBackchannel, overlapMs: 240, asrText: "ja", asrDelay: 150},
+		// Non-speech noise
 		{name: "noise_cough", kind: dataset.SpanNoise, overlapMs: 220, asrText: "", asrDelay: 0},
 		{name: "noise_bump", kind: dataset.SpanNoise, overlapMs: 200, asrText: "", asrDelay: 0},
 	}

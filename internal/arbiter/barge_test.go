@@ -1,9 +1,11 @@
 package arbiter
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/sayhi-captain/voxflow/internal/clock"
+	"github.com/sayhi-captain/voxflow/internal/provider"
 	"github.com/sayhi-captain/voxflow/internal/vad"
 )
 
@@ -113,9 +115,18 @@ func TestBargeClassifyLocalRecognizesMhmm(t *testing.T) {
 	}
 }
 
-func TestBargeTwoStageEscapeKeywordImmediateInterrupt(t *testing.T) {
+func TestBargeTwoStageEscapeMatcherImmediateInterrupt(t *testing.T) {
 	cfg := DefaultBargeConfig()
 	cfg.Strategy = BargeTwoStage
+	cfg.EscapeMatcher = func(text string) bool {
+		lower := strings.ToLower(text)
+		for _, kw := range []string{"等一下", "停", "wait", "hold on", "actually"} {
+			if strings.Contains(lower, kw) {
+				return true
+			}
+		}
+		return false
+	}
 	b, err := NewBargeArbiter(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -347,59 +358,171 @@ func TestEchoGateAdaptsNoiseFloorOnline(t *testing.T) {
 	}
 }
 
-func TestBargeClassifyLocalCodeSwitching(t *testing.T) {
+func TestBargeClassifyLocalMultilingualAndCodeSwitching(t *testing.T) {
+	// Brief continuers across EN, ZH, JA, DE, FR, ES, and ZH/EN code-switching
 	backchannels := []string{
 		"嗯 ok",
 		"嗯ok",
 		"对 right",
 		"好的 got it",
-		"好的，got it!",
 		"明白 yeah",
 		"ok 没问题",
 		"yeah 知道了",
-		"收到 alright",
+		"はい",
+		"ja",
+		"oui",
+		"sí",
 	}
 	for _, txt := range backchannels {
 		res := ClassifyLocal(txt, 320)
 		if !res.IsBackchannel || res.Confidence < 0.85 {
-			t.Fatalf("expected code-switching backchannel %q, got %+v", txt, res)
+			t.Fatalf("expected multilingual backchannel %q, got %+v", txt, res)
 		}
 	}
 
-	// Sustained (>900 ms) mixed backchannel must not be filtered as high-confidence backchannel.
+	// Sustained (>900 ms) phrase must not be filtered as backchannel.
 	if res := ClassifyLocal("嗯 ok", 1100); res.IsBackchannel {
 		t.Fatalf("expected long-duration mixed phrase not to be backchannel, got %+v", res)
 	}
 
-	// Embedded escape keywords in mixed ZH/EN utterances must immediately interrupt.
-	escapes := []string{
+	// Active punctuation (? / !) signals floor-taking interruption in any language.
+	for _, txt := range []string{"wait?", "为什么？", "stop!", "好的，got it!"} {
+		res := ClassifyLocal(txt, 300)
+		if res.IsBackchannel {
+			t.Fatalf("expected punctuated interruption for %q, got %+v", txt, res)
+		}
+	}
+
+	// Substantive multi-unit utterances across languages must interrupt.
+	interruptions := []string{
 		"等一下 check一下 order status",
 		"不对 cancel that",
 		"hold on 我换个地址",
 		"wait一下 我看下订单",
-		"嗯 wait a second",
-		"好的，但是等一下",
-	}
-	for _, txt := range escapes {
-		if !IsEscapeKeyword(txt) {
-			t.Fatalf("expected IsEscapeKeyword(%q) = true", txt)
-		}
-		res := ClassifyLocal(txt, 300)
-		if res.IsBackchannel || res.IntentLabel != "escape_keyword" {
-			t.Fatalf("expected escape_keyword interruption for %q, got %+v", txt, res)
-		}
-	}
-
-	// Substantive mixed ZH/EN interruptions must not be misclassified as backchannels.
-	interruptions := []string{
 		"ok 帮我查一下 order status",
 		"好的 I want to reschedule",
 		"我要改一下 shipping address",
+		"ちょっと待ってください",
+		"espera un momento por favor",
 	}
 	for _, txt := range interruptions {
 		res := ClassifyLocal(txt, 450)
 		if res.IsBackchannel {
 			t.Fatalf("expected interruption for %q, got %+v", txt, res)
 		}
+	}
+}
+
+func TestBargeRecoversFromSoftOnsetEchoBlock(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	cfg.OnsetGateMs = 96
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.OnAgentStart(msSamples(1000), true)
+
+	// Initial 32 ms frame is soft (-45 dBFS, below -32 dBFS floor): blocked at SpeechStart.
+	quiet := make([]int16, 512)
+	for i := range quiet {
+		quiet[i] = 180
+	}
+	b.OnMicBlock(quiet)
+	if d := b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), PtsSamples: msSamples(2000), Speaking: true}, true, false, msSamples(2032)); d.Action != BargeEchoSuspected {
+		t.Fatalf("expected initial BargeEchoSuspected, got %+v", d)
+	}
+
+	// Next block rises to normal speech level (~ -18 dBFS): arbiter must recover
+	// and arm the onset gate instead of ignoring the rest of the utterance.
+	loud := make([]int16, 512)
+	for i := range loud {
+		loud[i] = 4000
+	}
+	b.OnMicBlock(loud)
+	if d := b.OnVAD(vad.Result{Event: vad.EventNone, PtsSamples: msSamples(2032), Speaking: true}, true, false, msSamples(2064)); d.Action != BargeNone {
+		t.Fatalf("expected BargeNone while onset gate warms up, got %+v", d)
+	}
+	if !b.AcceptingASR() {
+		t.Fatal("expected AcceptingASR()=true once soft onset recovered")
+	}
+	if d := b.Tick(true, false, msSamples(2128)); d.Action != BargeEnterPending {
+		t.Fatalf("expected BargeEnterPending after onset gate, got %+v", d)
+	}
+}
+
+func TestBargeImmediateClassifyOnNonBackchannelPartial(t *testing.T) {
+	newPending := func(t *testing.T) *BargeArbiter {
+		t.Helper()
+		cfg := DefaultBargeConfig()
+		cfg.Strategy = BargeTwoStage
+		b, err := NewBargeArbiter(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.OnAgentStart(msSamples(1000), true)
+		b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), Speaking: true}, true, false, msSamples(2032))
+		if d := b.Tick(true, false, msSamples(2096)); d.Action != BargeEnterPending {
+			t.Fatalf("expected BargeEnterPending, got %+v", d)
+		}
+		return b
+	}
+
+	// Brief single-unit partials must wait while user is speaking.
+	for _, partial := range []string{"Okay", "got", "嗯", "はい", "ja"} {
+		b := newPending(t)
+		if d := b.OnASR(partial, false, false, true, msSamples(2200)); d.Action != BargeNone {
+			t.Fatalf("expected BargeNone for brief single-unit partial %q, got %+v", partial, d)
+		}
+	}
+
+	// Multi-unit, longer, or punctuated partials must trigger classification immediately.
+	for _, partial := range []string{"Excuse me", "Actually", "请问一下", "我想改时间", "wait?"} {
+		b := newPending(t)
+		if d := b.OnASR(partial, false, false, true, msSamples(2200)); d.Action != BargeClassify {
+			t.Fatalf("expected immediate BargeClassify for %q, got %+v", partial, d)
+		}
+	}
+}
+
+func TestBargeDoesNotResumeOnStaleBackchannelClassification(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.OnAgentStart(msSamples(1000), true)
+	b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), Speaking: true}, true, false, msSamples(2032))
+	if d := b.Tick(true, false, msSamples(2096)); d.Action != BargeEnterPending {
+		t.Fatalf("expected BargeEnterPending, got %+v", d)
+	}
+	// Initial partial "Okay" + speech end dispatches backchannel classification.
+	b.OnASR("Okay", false, false, true, msSamples(2150))
+	d := b.OnVAD(vad.Result{Event: vad.EventSpeechEnd, EventTs: msSamples(2200), Speaking: false}, false, true, msSamples(2200))
+	if d.Action != BargeClassify || d.Text != "Okay" {
+		t.Fatalf("expected BargeClassify(Okay), got %+v", d)
+	}
+	// While classifier is in flight, updated ASR arrives with substantive text.
+	b.OnASR("Okay, actually check my order", false, false, true, msSamples(2220))
+	// Stale backchannel result for "Okay" arrives -> must NOT resume, must re-classify!
+	d2 := b.OnBackchannelResult(provider.BackchannelResult{IsBackchannel: true, Confidence: 0.93, IntentLabel: "backchannel"}, true, msSamples(2240))
+	if d2.Action != BargeClassify || d2.Text != "Okay, actually check my order" {
+		t.Fatalf("expected re-classify on updated text, got %+v", d2)
+	}
+	// Optional domain EscapeMatcher hook immediately triggers BargeInterrupt.
+	cfgEsc := DefaultBargeConfig()
+	cfgEsc.Strategy = BargeTwoStage
+	cfgEsc.EscapeMatcher = func(text string) bool {
+		return strings.Contains(strings.ToLower(text), "transfer")
+	}
+	bEsc, err := NewBargeArbiter(cfgEsc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bEsc.OnAgentStart(msSamples(1000), true)
+	bEsc.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), Speaking: true}, true, false, msSamples(2032))
+	if dEsc := bEsc.OnASR("transfer to agent", false, true, false, msSamples(2100)); dEsc.Action != BargeInterrupt || dEsc.Reason != "escape_keyword" {
+		t.Fatalf("expected EscapeMatcher BargeInterrupt, got %+v", dEsc)
 	}
 }

@@ -47,6 +47,8 @@ type Options struct {
 	Backchannel provider.BackchannelClassifier
 	// BargeCfg overrides cfg.Barge when non-zero.
 	BargeCfg arbiter.BargeConfig
+	// Classifier optionally supplies a caller-configured TurnClassifier for replay.
+	Classifier arbiter.TurnClassifier
 }
 
 // Result is one run's output.
@@ -87,7 +89,7 @@ func Run(cfg experiment.Config, samples []int16, opt Options) (*Result, error) {
 		clk = vclk
 	}
 
-	policy, err := buildEndpointPolicy(cfg)
+	policy, err := buildEndpointPolicy(cfg, opt.Classifier)
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +265,7 @@ func (b virtualSyncBackchannel) ClassifyBackchannel(ctx context.Context, req pro
 	return nil
 }
 
-func buildEndpointPolicy(cfg experiment.Config) (arbiter.Endpoint, error) {
+func buildEndpointPolicy(cfg experiment.Config, clf arbiter.TurnClassifier) (arbiter.Endpoint, error) {
 	return arbiter.NewEndpoint(arbiter.EndpointConfig{
 		Strategy:          cfg.Endpoint.Arm,
 		BaseSamples:       clock.MsToSamples(int64(cfg.Endpoint.FixedSilenceMs)),
@@ -274,5 +276,6 @@ func buildEndpointPolicy(cfg experiment.Config) (arbiter.Endpoint, error) {
 		WMaxDigitSamples:  clock.MsToSamples(int64(cfg.Endpoint.WMaxDigitMs)),
 		PHi:               cfg.Endpoint.PHi,
 		PLo:               cfg.Endpoint.PLo,
+		Classifier:        clf,
 	})
 }

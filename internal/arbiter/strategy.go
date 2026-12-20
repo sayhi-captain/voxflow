@@ -3,7 +3,8 @@ package arbiter
 import (
 	"fmt"
 	"strings"
-	"unicode"
+
+	"github.com/sayhi-captain/voxflow/internal/lang"
 )
 
 // Endpoint strategy identifiers selected via configuration.
@@ -47,25 +48,15 @@ type LexicalConfig struct {
 	HesitationMaxWords int
 }
 
-// DefaultHesitationWords returns a fresh copy of the built-in hesitation words.
-func DefaultHesitationWords() []string {
-	return []string{
-		"yeah", "yes", "okay", "ok", "well", "so",
-		"um", "uh", "uhh", "umm", "hmm", "hm",
-		"erm", "like", "right", "wait", "actually",
-		"and", "but", "or",
-		"嗯", "呃", "那个", "就是", "然后",
-	}
-}
+// DefaultHesitationWords returns nil by default so core endpointing stays free
+// of hardcoded language word lists. Callers may supply custom domain/language
+// lists via LexicalConfig.
+func DefaultHesitationWords() []string { return nil }
 
-// DefaultTerminalPhrases returns a fresh copy of the built-in terminal phrases.
-func DefaultTerminalPhrases() []string {
-	return []string{
-		"bye", "bye bye", "goodbye", "good bye", "see you",
-		"thanks", "thank you",
-		"拜拜", "再见", "谢谢",
-	}
-}
+// DefaultTerminalPhrases returns nil by default so core endpointing stays free
+// of hardcoded language word lists. Callers may supply custom domain/language
+// lists via LexicalConfig.
+func DefaultTerminalPhrases() []string { return nil }
 
 // LexicalClassifier classifies turns using configurable local hesitation and
 // terminal phrase lists, with CJK-aware tokenization for Chinese utterances
@@ -80,17 +71,12 @@ type LexicalClassifier struct {
 
 var _ TurnClassifier = (*LexicalClassifier)(nil)
 
-// NewLexicalClassifier builds a LexicalClassifier from cfg, falling back to
-// built-in word lists when slices are empty.
+// NewLexicalClassifier builds a LexicalClassifier from caller-supplied cfg.
+// When word lists are empty, only script-universal punctuation cues (e.g. "?", "？", "؟")
+// are active.
 func NewLexicalClassifier(cfg LexicalConfig) *LexicalClassifier {
 	hesWords := cfg.HesitationWords
-	if len(hesWords) == 0 {
-		hesWords = DefaultHesitationWords()
-	}
 	termPhrases := cfg.TerminalPhrases
-	if len(termPhrases) == 0 {
-		termPhrases = DefaultTerminalPhrases()
-	}
 	maxWords := cfg.HesitationMaxWords
 	if maxWords <= 0 {
 		maxWords = 2
@@ -101,7 +87,7 @@ func NewLexicalClassifier(cfg LexicalConfig) *LexicalClassifier {
 		if n := normalizeText(w); n != "" {
 			if _, seen := hes[n]; !seen {
 				hes[n] = struct{}{}
-				if containsCJK(n) {
+				if containsCompactScript(n) {
 					cjkHes = append(cjkHes, n)
 				}
 			}
@@ -113,9 +99,7 @@ func NewLexicalClassifier(cfg LexicalConfig) *LexicalClassifier {
 		if n := normalizeText(p); n != "" {
 			if _, seen := term[n]; !seen {
 				term[n] = struct{}{}
-				if isFarewellSuffix(n) {
-					farewells = append(farewells, n)
-				}
+				farewells = append(farewells, n)
 			}
 		}
 	}
@@ -128,27 +112,13 @@ func NewLexicalClassifier(cfg LexicalConfig) *LexicalClassifier {
 	}
 }
 
-func isFarewellSuffix(norm string) bool {
-	switch norm {
-	case "bye", "bye bye", "goodbye", "good bye", "see you", "拜拜", "再见":
-		return true
-	default:
-		return false
-	}
-}
+func isCompactScript(r rune) bool { return lang.IsCompactScript(r) }
 
-func isCJK(r rune) bool {
-	return unicode.Is(unicode.Han, r)
-}
+func containsCompactScript(s string) bool { return lang.ContainsCompactScript(s) }
 
-func containsCJK(s string) bool {
-	for _, r := range s {
-		if isCJK(r) {
-			return true
-		}
-	}
-	return false
-}
+func isCJK(r rune) bool { return isCompactScript(r) }
+
+func containsCJK(s string) bool { return containsCompactScript(s) }
 
 // Classify implements TurnClassifier.
 func (c *LexicalClassifier) Classify(text string) (TurnKind, float64) {
@@ -172,9 +142,9 @@ func (c *LexicalClassifier) Classify(text string) (TurnKind, float64) {
 	if c.isHesitationUtterance(norm) {
 		return TurnHesitation, 0.9
 	}
-	// Explicit question mark on a non-hesitation utterance is a strong terminal
-	// cue that audio-only EOU models often score low due to rising intonation.
-	if strings.HasSuffix(trimmed, "?") || strings.HasSuffix(trimmed, "？") {
+	// Explicit universal question mark on a non-hesitation utterance is a strong
+	// terminal cue that audio-only EOU models often score low due to rising intonation.
+	if strings.HasSuffix(trimmed, "?") || strings.HasSuffix(trimmed, "？") || strings.HasSuffix(trimmed, "؟") {
 		return TurnTerminal, 0.85
 	}
 	return TurnNeutral, 0

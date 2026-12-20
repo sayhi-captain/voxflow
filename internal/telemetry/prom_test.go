@@ -155,3 +155,52 @@ func TestPromRegistryConcurrency(t *testing.T) {
 		t.Fatalf("S1EndpointMs count = %d, want %d", s1Count, want)
 	}
 }
+
+func TestPromRegistryObserveEvent(t *testing.T) {
+	var nilReg *PromRegistry
+	nilReg.ObserveEvent(Event{Type: TurnCommitted, LatencyMs: 120}) // must not panic
+
+	reg := NewPromRegistry()
+	reg.ObserveEvent(Event{
+		Type:      TurnCommitted,
+		LatencyMs: 240,
+		Payload:   map[string]any{"speculative_hit": true},
+	})
+	reg.ObserveEvent(Event{Type: TurnCommitted, LatencyMs: 180})
+	reg.ObserveEvent(Event{Type: SpeculationPromoted})
+	reg.ObserveEvent(Event{Type: UserInterrupted})
+	reg.ObserveEvent(Event{Type: ToolCallStarted})
+	reg.ObserveEvent(Event{Type: ToolCallStarted})
+	reg.ObserveEvent(Event{Type: LLMFirstToken, LatencyMs: 310})
+	reg.ObserveEvent(Event{
+		Type:      TTSFirstAudio,
+		LatencyMs: 950, // e2e_ms; histogram should prefer s5_tts_ttfb_ms
+		Payload:   map[string]any{"s5_tts_ttfb_ms": 115.5},
+	})
+	reg.ObserveEvent(Event{
+		Type:      TTSFirstAudio,
+		LatencyMs: 80, // fallback when payload lacks s5_tts_ttfb_ms
+	})
+
+	if got := reg.TurnsCommitted.Value(); got != 2 {
+		t.Fatalf("TurnsCommitted = %d, want 2", got)
+	}
+	if got := reg.SpeculativeHits.Value(); got != 2 {
+		t.Fatalf("SpeculativeHits = %d, want 2", got)
+	}
+	if got := reg.BargeIn.Value(); got != 1 {
+		t.Fatalf("BargeIn = %d, want 1", got)
+	}
+	if got := reg.ToolCalls.Value(); got != 2 {
+		t.Fatalf("ToolCalls = %d, want 2", got)
+	}
+	if _, _, c, s := reg.S1EndpointMs.Snapshot(); c != 2 || s != 420 {
+		t.Fatalf("S1EndpointMs = (count=%d, sum=%v), want (2, 420)", c, s)
+	}
+	if _, _, c, s := reg.S4LLMTTFTMs.Snapshot(); c != 1 || s != 310 {
+		t.Fatalf("S4LLMTTFTMs = (count=%d, sum=%v), want (1, 310)", c, s)
+	}
+	if _, _, c, s := reg.S5TTSTTFBMs.Snapshot(); c != 2 || s != 195.5 {
+		t.Fatalf("S5TTSTTFBMs = (count=%d, sum=%v), want (2, 195.5)", c, s)
+	}
+}

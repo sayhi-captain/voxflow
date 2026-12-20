@@ -2,6 +2,7 @@ package inference
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -28,14 +29,21 @@ func jsonResp(status int, body string) *http.Response {
 
 func TestClientPredictTurnSuccessAndPayload(t *testing.T) {
 	var gotReq wireTurnRequest
+	var gotPCMBytes int
 	hc := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Path != "/v1/predict_turn" {
-				t.Errorf("path = %s", r.URL.Path)
+			if r.URL.Path != "/v1/predict_turn_bin" {
+				t.Errorf("path = %s, want /v1/predict_turn_bin", r.URL.Path)
 			}
-			if err := json.NewDecoder(r.Body).Decode(&gotReq); err != nil {
-				t.Fatalf("decode req: %v", err)
+			raw, err := io.ReadAll(r.Body)
+			if err != nil || len(raw) < 4 {
+				return jsonResp(http.StatusBadRequest, `{"error":"short body"}`), nil
 			}
+			hdrLen := int(binary.BigEndian.Uint32(raw[:4]))
+			if err := json.Unmarshal(raw[4:4+hdrLen], &gotReq); err != nil {
+				return jsonResp(http.StatusBadRequest, `{"error":"bad header"}`), nil
+			}
+			gotPCMBytes = len(raw) - 4 - hdrLen
 			return jsonResp(http.StatusOK, `{"eou_prob":0.87,"audio_prob":0.82,"text_prob":0.91,"model_version":"smart-turn-v1","infer_ms":18,"queue_ms":2,"batch_size":1}`), nil
 		}),
 	}
@@ -52,11 +60,12 @@ func TestClientPredictTurnSuccessAndPayload(t *testing.T) {
 
 	ch := make(chan provider.TurnResult, 1)
 	err = c.PredictTurn(context.Background(), provider.TurnRequest{
-		Tags:      state.Tags{Session: 7, TurnID: 3},
-		PCM16:     []int16{100, -200, 300},
-		AgentText: "请问您需要什么帮助？",
-		UserText:  "我查一下订单",
-		Language:  "zh-CN",
+		Tags:          state.Tags{Session: 7, TurnID: 3},
+		PCM16:         []int16{100, -200, 300},
+		AgentText:     "请问您需要什么帮助？",
+		UserText:      "我查一下订单",
+		Language:      "zh-CN",
+		ASRConfidence: 0.94,
 	}, func(res provider.TurnResult) {
 		ch <- res
 	})
@@ -71,8 +80,35 @@ func TestClientPredictTurnSuccessAndPayload(t *testing.T) {
 	if res.EOUProb != 0.87 || res.ModelVersion != "smart-turn-v1" || res.InferMs != 18 || res.QueueMs != 2 {
 		t.Fatalf("res = %+v", res)
 	}
-	if gotReq.Ctx.SessionID != "7" || gotReq.Ctx.TurnID != 3 || gotReq.PCM16B64 == "" || gotReq.UserText != "我查一下订单" {
-		t.Fatalf("gotReq = %+v", gotReq)
+	if gotReq.Ctx.SessionID != "7" || gotReq.Ctx.TurnID != 3 || gotPCMBytes != 6 || gotReq.UserText != "我查一下订单" || gotReq.ASRConfidence != 0.94 {
+		t.Fatalf("gotReq = %+v gotPCMBytes=%d", gotReq, gotPCMBytes)
+	}
+}
+
+func TestClientPredictTurnBinaryFallbackToJSON(t *testing.T) {
+	var gotJSON wireTurnRequest
+	hc := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/v1/predict_turn_bin" {
+				return jsonResp(http.StatusNotFound, `{"error":"not found"}`), nil
+			}
+			if err := json.NewDecoder(r.Body).Decode(&gotJSON); err != nil {
+				return jsonResp(http.StatusBadRequest, `{"error":"bad json"}`), nil
+			}
+			return jsonResp(http.StatusOK, `{"eou_prob":0.75}`), nil
+		}),
+	}
+	c, err := NewClient(Config{Address: "127.0.0.1:9000", Timeout: 200 * time.Millisecond, HTTPClient: hc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := c.PredictTurnSync(context.Background(), provider.TurnRequest{
+		Tags:     state.Tags{Session: 1, TurnID: 2},
+		PCM16:    []int16{1, 2},
+		UserText: "hello",
+	})
+	if res.Err != nil || res.EOUProb != 0.75 || gotJSON.PCM16B64 == "" {
+		t.Fatalf("fallback failed: res=%+v gotJSON=%+v", res, gotJSON)
 	}
 }
 
@@ -166,7 +202,7 @@ func TestClientCalibrateTimeout(t *testing.T) {
 	if h.WarmupMs != 250 || h.CPUCores != 4 {
 		t.Fatalf("health = %+v", h)
 	}
-	if got != 750*time.Millisecond || c.Timeout() != 750*time.Millisecond {
-		t.Fatalf("calibrated timeout = %v, want 750ms", got)
+	if got != 1000*time.Millisecond || c.Timeout() != 1000*time.Millisecond {
+		t.Fatalf("calibrated timeout = %v, want 1s", got)
 	}
 }

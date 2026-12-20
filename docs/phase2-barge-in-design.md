@@ -119,19 +119,13 @@ flowchart LR
     - 记录 `bargeStartTs = r.EventTs`（声学真相时间戳）。
 
 - **Stage 2：多路并行终判（目标 `100–450 ms`）**
-  1. **关键词即时逃生（`<= 150 ms`）**：ASR Partial/Final 命中强打断/纠正词表（中文：`等一下/等等/停/不对/不是/重新说/转人工`；英文：`wait/stop/hold on/no/actually/cancel`），立即触发 `ResolvedInterrupt`。
-  2. **持续说话兜底（`DLongMs = 700 ms`）**：用户持续语音时长达到 `DLongMs`，或超过 `DVerifyMs`（`450 ms`）仍在持续说话，强制触发 `ResolvedInterrupt`。
+  1. **可选业务逃生钩子（`<= 150 ms`）**：支持通过 `BargeConfig.EscapeMatcher` 或 `INFER_ESCAPE_PHRASES` 按业务场景注入强打断规则（内核本身**不硬编码任何语种词表**），命中即立即触发 `ResolvedInterrupt`。
+  2. **持续说话兜底（`DLongMs`）**：用户持续语音时长达到 `DLongMs`（且由连续 `VOXFLOW_RESPONSIVENESS` 与语言无关 `SessionAdapter` 动态调节），强制触发 `ResolvedInterrupt`。
   3. **`ClassifyBackchannel` 异步分类（`<= 80 ms` 预算）**：
-     - 用户在 `DVerifyMs` 内出现短停顿或获得 ASR 文本时，通过 UDS 异步调用 `inference-worker` 的 `POST /v1/classify_backchannel`。
-     - 请求体对齐 `proto/inference.proto` 的 `BackchannelRequest`：`text`、`speech_ms`、`acoustic_features`（RMS/ZCR/峰值能量等）、`language`。
-     - 判为附和词（`is_backchannel == true` 且 `confidence >= bc_threshold`）：发射 `telemetry.BackchannelFiltered`，清空 `bargeFinals`/`bargeInterim`，执行 `ResolvedResume -> Speaking` 并下发 `resume`。
-     - 判为真实打断：执行 `ResolvedInterrupt -> Listening`。
+     - 用户在 `DVerifyMs` 内出现短停顿或获得多单元/带标点 ASR 文本时，通过 UDS 异步调用 `inference-worker` 的 `POST /v1/classify_backchannel`。
+     - 默认运行零权重、**完全语言无关的声学时长 + Unicode 结构复杂度分类器**（`UniversalBackchannelClassifier`）；配置 `BACKCHANNEL_MODEL_DIR` 后自动热切换为多语言 ONNX 序列分类模型（`ONNXBackchannelClassifier`）。
   4. **误打断超时恢复（False Interruption Recovery）**：
-     - 若 `InterruptPending` 期间用户语音已结束（如咳嗽/关门声），等待 `false_interrupt_resume_ms`（默认 `600 ms`）仍无有效 ASR 转写且无新 VAD 触发，自动 `ResolvedResume` 恢复播报。
-
-- **`inference-worker` 分类器演进**
-  - **Phase 2a（双语基线）**：在 `inference-worker/server.py` 新增 `/v1/classify_backchannel`，实现零权重中英双语附和词/强打断词 + 短促时长声学特征分类器，CPU 耗时 `< 2 ms`。
-  - **Phase 2b（模型化升级）**：引入轻量多语言 ONNX 分类模型（如 `mDeBERTa-v3-xs` / `MiniLM` 蒸馏微调，输入 `agent_text` + `user_text` + `speech_ms`），目标延迟 `< 25 ms`，通过 `INFER_BC_BACKEND` 配置热切换。
+     - 若 `InterruptPending` 期间用户语音已结束（如咳嗽/关门声），等待 `false_interrupt_resume_ms` 仍无有效 ASR 转写且无新 VAD 触发，自动 `ResolvedResume` 恢复播报。
 
 ### 4.3 全链路取消、淡出与客户端 Flush
 
@@ -164,7 +158,7 @@ flowchart LR
 ### 4.4 上下文精确截断（Spoken-Text Context Truncation）
 
 - **基础对齐（适配所有 TTS）**：在 `Session` 维护当前 `gen` 的 `chunkSpans []{text, startSample, endSample}`。打断发生时，取 `playedSamples = min(lastPlayoutAckSamples, sentSamples - clientBufferEstimateSamples)`，按样本落点截断 `s.reply`，在 `s.hist` 中写入 `"<已播文本>... [interrupted]"` 并通过 `OnText("agent", truncatedText)` 同步前端显示。
-- **词级对齐增强（Cartesia）**：启用 Cartesia WebSocket `add_timestamps: true` 获取词级起止时间，实现词粒度截断，消除长句按比例估算误差。
+- **词级对齐（Cartesia 已默认启用）**：`internal/provider/cartesia` 默认发送 `add_timestamps: true` 并解析 `word_timestamps` 帧透传至 `Session.wordSpans`；打断时优先按 `playedSamples` 与词级起止时间精确截断，其他未提供时间戳的 TTS 服务商自动平滑回退至采样比例估算。
 - **极短播报过滤**：若 `played_samples < 3200`（`< 200 ms`，用户尚未听到有效词），跳过写入半字 assistant 消息，避免污染对话历史。
 
 ### 4.5 传输层演进：WebSocket → Pion WebRTC

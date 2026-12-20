@@ -58,13 +58,19 @@ func TestFillerManagerLookupAndRoundRobin(t *testing.T) {
 		t.Fatalf("zh subtag pick = %+v, %v", cz2, ok)
 	}
 
-	// Empty / multi fallback to en-US.
-	cm, ok := fm.Pick("multi")
-	if !ok || !strings.HasPrefix(cm.Name, "en_") {
-		t.Fatalf("multi pick = %+v, %v", cm, ok)
+	// Empty / multi without explicit "default" bucket must NOT force English.
+	if _, ok := fm.Pick("multi"); ok {
+		t.Fatal("multi without default bucket should not force English fallback")
 	}
-	if _, ok := fm.Pick("fr-FR"); ok {
-		t.Fatal("unknown language without default should return false")
+	fm.Add("default", FillerClip{Name: "neutral_hum", PCM: pcm(160, 44)})
+	cm, ok := fm.Pick("multi")
+	if !ok || cm.Name != "neutral_hum" {
+		t.Fatalf("multi pick with default = %+v, %v", cm, ok)
+	}
+	// Unknown language falls back to neutral default bucket.
+	cf, ok := fm.Pick("fr-FR")
+	if !ok || cf.Name != "neutral_hum" {
+		t.Fatalf("fr-FR pick with default = %+v, %v", cf, ok)
 	}
 }
 
@@ -254,13 +260,13 @@ func TestFillerRespectsBargeInDuringPlayback(t *testing.T) {
 		t.Fatalf("state = %s, want Speaking", fr.s.Stats().State)
 	}
 
-	// User barges in with escape keyword during filler playback.
+	// User barges in with substantive interruption during filler playback.
 	now := fr.clk.NowSamples()
 	fr.s.OnMicBlock(pcm(512, 8000))
 	fr.s.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: now, PtsSamples: now})
 	fr.clk.AdvanceSamples(clock.MsToSamples(96))
 	fr.s.Tick()
-	fr.s.OnASR(provider.ASRResult{Text: "stop", Final: true})
+	fr.s.OnASR(provider.ASRResult{Text: "actually cancel that request", Final: true})
 
 	if fr.s.Stats().State != state.Listening {
 		t.Fatalf("state = %s, want Listening after barge-in during filler", fr.s.Stats().State)

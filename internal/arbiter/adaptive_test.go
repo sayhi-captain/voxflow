@@ -10,51 +10,47 @@ func TestSessionAdapterEndpointAdaptation(t *testing.T) {
 		t.Fatal("unexpected adjustment on short intra-turn pause")
 	}
 
-	// Long pause (700 ms >= 600 ms) expands WMaxMs by +200 ms.
+	// Long pause (700 ms >= 600 ms) expands WMaxMs proportionally (+15% = +150 ms).
 	adj, ok := a.OnSpeechResumed(700)
-	if !ok || adj.WMaxMs != 1200 {
-		t.Fatalf("OnSpeechResumed(700) = (%+v, %v), want WMaxMs=1200", adj, ok)
+	if !ok || adj.WMaxMs != 1150 {
+		t.Fatalf("OnSpeechResumed(700) = (%+v, %v), want WMaxMs=1150", adj, ok)
 	}
 
-	// Late continuation expands further by +250 ms.
+	// Late continuation expands further proportionally (+20% = +200 ms).
 	adj, ok = a.OnLateContinuation()
-	if !ok || adj.WMaxMs != 1450 {
-		t.Fatalf("OnLateContinuation = (%+v, %v), want WMaxMs=1450", adj, ok)
+	if !ok || adj.WMaxMs != 1350 {
+		t.Fatalf("OnLateContinuation = (%+v, %v), want WMaxMs=1350", adj, ok)
 	}
 
-	// 3 clean turns relax WMaxMs by -100 ms.
+	// 3 clean turns relax WMaxMs proportionally (-8% = -80 ms).
 	for i := 0; i < 2; i++ {
 		if _, ok := a.OnCleanCommit(); ok {
 			t.Fatalf("unexpected relax on clean turn %d", i+1)
 		}
 	}
 	adj, ok = a.OnCleanCommit()
-	if !ok || adj.WMaxMs != 1350 {
-		t.Fatalf("3rd clean commit = (%+v, %v), want WMaxMs=1350", adj, ok)
+	if !ok || adj.WMaxMs != 1270 {
+		t.Fatalf("3rd clean commit = (%+v, %v), want WMaxMs=1270", adj, ok)
 	}
 }
 
 func TestSessionAdapterBargeAdaptation(t *testing.T) {
 	a := NewSessionAdapter(1000, 500, 0.75)
 
-	// Substantive non-backchannel d_long interruptions (e.g. delayed ASR)
-	// should not trigger backchannel-threshold tightening.
-	if _, ok := a.OnBargeInterrupt("d_long", "Let's talk about diving"); ok {
-		t.Fatal("unexpected barge tuning on substantive d_long")
-	}
-	if _, ok := a.OnBargeInterrupt("d_long", "thirteen meters"); ok {
-		t.Fatal("unexpected barge tuning on repeated substantive d_long")
+	// Non-d_long interruptions (e.g. fast classifier_interrupt) do not tighten DLongMs.
+	if _, ok := a.OnBargeInterrupt("classifier_interrupt", "Let's talk about diving"); ok {
+		t.Fatal("unexpected barge tuning on fast classifier_interrupt")
 	}
 
-	// First discourse-marker d_long interrupt does not tune yet.
-	if _, ok := a.OnBargeInterrupt("d_long", "Yeah."); ok {
-		t.Fatal("unexpected barge tuning on first discourse-marker d_long")
+	// First d_long interrupt does not tune yet (language-agnostic).
+	if _, ok := a.OnBargeInterrupt("d_long", "はい、ちょっと待って"); ok {
+		t.Fatal("unexpected barge tuning on first d_long")
 	}
-	// Second consecutive discourse-marker d_long tightens DLongMs to 250 and
-	// BCThreshold to 0.90 (strictly below the 0.93 pure-backchannel ceiling).
-	adj, ok := a.OnBargeInterrupt("d_long", "Okay.")
-	if !ok || adj.DLongMs != 250 || adj.BCThreshold != 0.90 {
-		t.Fatalf("2nd d_long = (%+v, %v), want DLongMs=250 BCThreshold=0.90", adj, ok)
+	// Second consecutive d_long tightens DLongMs proportionally (55% = 275 ms)
+	// and raises BCThreshold (+0.12 = 0.87) regardless of language.
+	adj, ok := a.OnBargeInterrupt("d_long", "espera un momento")
+	if !ok || adj.DLongMs != 275 || adj.BCThreshold != 0.87 {
+		t.Fatalf("2nd d_long = (%+v, %v), want DLongMs=275 BCThreshold=0.87", adj, ok)
 	}
 
 	// Two consecutive backchannel resumes restore base thresholds.

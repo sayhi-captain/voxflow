@@ -1,5 +1,5 @@
-// Command server runs live voice calls over WebSocket with Deepgram (ASR),
-// OpenAI-compatible (LLM) and Cartesia (TTS).
+// Command server runs live voice calls over WebSocket and WebRTC using
+// auto-detected ASR/TTS providers (via asrreg/ttsreg) and an OpenAI-compatible LLM.
 //
 // Configuration layers: built-in defaults -> optional JSON file (-config or
 // VOXFLOW_CONFIG) -> environment variable overrides; see config.example.json
@@ -21,15 +21,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sayhi-captain/voxflow/internal/arbiter"
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/config"
 	"github.com/sayhi-captain/voxflow/internal/inference"
 	"github.com/sayhi-captain/voxflow/internal/live"
 	"github.com/sayhi-captain/voxflow/internal/pacer"
 	"github.com/sayhi-captain/voxflow/internal/provider"
-	"github.com/sayhi-captain/voxflow/internal/provider/cartesia"
-	"github.com/sayhi-captain/voxflow/internal/provider/deepgram"
+	"github.com/sayhi-captain/voxflow/internal/provider/asrreg"
 	"github.com/sayhi-captain/voxflow/internal/provider/openai"
+	"github.com/sayhi-captain/voxflow/internal/provider/ttsreg"
 	"github.com/sayhi-captain/voxflow/internal/rtc"
 	"github.com/sayhi-captain/voxflow/internal/session"
 	"github.com/sayhi-captain/voxflow/internal/telemetry"
@@ -112,15 +113,32 @@ func run() error {
 	pw := pacer.New()
 	go pw.Run(ctx, pc)
 
+	asrProvider := cfg.ASR.Provider
+	ttsProvider := cfg.TTS.Provider
 	caps := session.Capabilities{
-		VAD:      cfg.VAD.Strategy,
-		Endpoint: cfg.Endpoint.Strategy,
-		BargeIn:  cfg.BargeIn.Strategy,
+		VAD:      cfg.VADStrategy(),
+		Endpoint: cfg.EndpointStrategy(),
+		BargeIn:  arbiter.BargeTwoStage,
 		Intent:   "direct_llm",
-		ASR:      "deepgram/" + cfg.ASR.Model,
+		ASR:      asrProvider + "/" + cfg.ASR.Model,
 		LLM:      string(llm.Dialect()) + "/" + cfg.LLM.Model,
-		TTS:      "cartesia/" + cfg.TTS.Model,
+		TTS:      ttsProvider + "/" + cfg.TTS.Model,
 	}
+
+	var fillers *session.FillerManager
+	if dir := strings.TrimSpace(cfg.Session.FillerDir); dir != "" {
+		fm, fErr := session.LoadFillerDir(dir)
+		if fErr != nil {
+			return fmt.Errorf("load filler dir %q: %w", dir, fErr)
+		}
+		fillers = fm
+		log.LogAttrs(ctx, slog.LevelInfo, "fillers_loaded",
+			slog.String("dir", dir),
+			slog.Int("clips", fm.Len()),
+		)
+	}
+
+	prom := telemetry.NewPromRegistry()
 
 	srv, err := live.New(live.Config{
 		Experiment:              exp,
@@ -137,6 +155,7 @@ func run() error {
 		Capabilities:            caps,
 		ChunkerCfg:              cfg.ChunkerCfg(),
 		EnablePrefetch:          cfg.Endpoint.EnablePrefetch,
+		Fillers:                 fillers,
 		FillerDelayMs:           cfg.Session.FillerDelayMs,
 		MaxHistory:              cfg.Session.MaxHistory,
 		PostPlaybackEchoGuardMs: cfg.Session.PostPlaybackEchoGuardMs,
@@ -148,6 +167,7 @@ func run() error {
 		MaxCall:                 time.Duration(cfg.Server.MaxCallMinutes) * time.Minute,
 		MaxSilenceTimeouts:      cfg.Server.MaxSilenceTimeouts,
 		Token:                   string(cfg.Server.Token),
+		Prom:                    prom,
 		Log:                     log,
 	})
 	if err != nil {
@@ -165,10 +185,10 @@ func run() error {
 	}
 	defer rtcSrv.Close()
 
-	return serveHTTP(ctx, cfg, srv, rtcSrv, log, caps, llm.Dialect())
+	return serveHTTP(ctx, cfg, srv, rtcSrv, prom, log, caps, llm.Dialect())
 }
 
-func initProviders(ctx context.Context, cfg config.Config, log *slog.Logger) (*openai.LLM, *cartesia.TTS, error) {
+func initProviders(ctx context.Context, cfg config.Config, log *slog.Logger) (*openai.LLM, ttsreg.Synth, error) {
 	llm, err := openai.New(openai.Config{
 		APIKey:           string(cfg.LLM.APIKey),
 		Model:            cfg.LLM.Model,
@@ -184,7 +204,11 @@ func initProviders(ctx context.Context, cfg config.Config, log *slog.Logger) (*o
 	if err != nil {
 		return nil, nil, err
 	}
-	tts, err := cartesia.New(cartesia.Config{
+	spec, ok := ttsreg.Lookup(cfg.TTS.Provider)
+	if !ok {
+		return nil, nil, fmt.Errorf("unknown TTS provider %q", cfg.TTS.Provider)
+	}
+	tts, err := spec.New(ttsreg.Params{
 		APIKey:           string(cfg.TTS.APIKey),
 		VoiceID:          cfg.TTS.VoiceID,
 		Model:            cfg.TTS.Model,
@@ -199,22 +223,24 @@ func initProviders(ctx context.Context, cfg config.Config, log *slog.Logger) (*o
 }
 
 func newASRFactory(asrCfg config.ASRConfig) func(context.Context, string) (live.ASR, error) {
+	spec, ok := asrreg.Lookup(asrCfg.Provider)
 	return func(ctx context.Context, lang string) (live.ASR, error) {
-		return deepgram.Dial(ctx, deepgram.Config{
-			APIKey:   string(asrCfg.APIKey),
-			Model:    asrCfg.Model,
-			Language: lang,
-			URL:      asrCfg.URL,
-		})
+		if !ok {
+			return nil, fmt.Errorf("unknown ASR provider %q", asrCfg.Provider)
+		}
+		return spec.Dial(ctx, asrreg.Params{APIKey: string(asrCfg.APIKey), Model: asrCfg.Model, Language: lang, URL: asrCfg.URL})
 	}
 }
 
 func logLLMTiming(ctx context.Context, log *slog.Logger, t openai.Timing) {
 	lvl := slog.LevelInfo
 	errStr := ""
+	isSpeculative := t.Tags.GenID == 0
 	if t.Err != nil {
 		errStr = t.Err.Error()
-		if errors.Is(t.Err, context.Canceled) || errors.Is(t.Err, context.DeadlineExceeded) {
+		if isSpeculative && errors.Is(t.Err, context.Canceled) {
+			lvl = slog.LevelDebug
+		} else if errors.Is(t.Err, context.Canceled) || errors.Is(t.Err, context.DeadlineExceeded) {
 			lvl = slog.LevelWarn
 		} else {
 			lvl = slog.LevelError
@@ -224,6 +250,11 @@ func logLLMTiming(ctx context.Context, log *slog.Logger, t openai.Timing) {
 		slog.Int64("call_id", int64(t.Tags.Session)),
 		slog.Uint64("turn", t.Tags.TurnID),
 		slog.Uint64("gen", t.Tags.GenID),
+	}
+	if isSpeculative {
+		attrs = append(attrs, slog.Bool("speculative", true))
+	}
+	attrs = append(attrs,
 		slog.String("dialect", string(t.Dialect)),
 		slog.String("model", t.Model),
 		slog.String("thinking_param", t.ThinkingParam),
@@ -236,7 +267,7 @@ func logLLMTiming(ctx context.Context, log *slog.Logger, t openai.Timing) {
 		slog.Int64("total_ms", t.Total.Milliseconds()),
 		slog.Int("status", t.Status),
 		slog.Bool("ok", t.CompletedOK),
-	}
+	)
 	if t.CancelStage != "" {
 		attrs = append(attrs, slog.String("cancel_stage", t.CancelStage))
 	}
@@ -246,12 +277,11 @@ func logLLMTiming(ctx context.Context, log *slog.Logger, t openai.Timing) {
 	log.LogAttrs(ctx, lvl, "llm_timing", attrs...)
 }
 
-func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, rtcSrv *rtc.Server, log *slog.Logger, caps session.Capabilities, dialect openai.Dialect) error {
+func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, rtcSrv *rtc.Server, prom *telemetry.PromRegistry, log *slog.Logger, caps session.Capabilities, dialect openai.Dialect) error {
 	static, err := fs.Sub(web.FS, ".")
 	if err != nil {
 		return err
 	}
-	prom := telemetry.NewPromRegistry()
 	mux := http.NewServeMux()
 	mux.Handle("/", http.FileServer(http.FS(static)))
 	mux.HandleFunc("/ws", srv.ServeWS)
@@ -290,10 +320,13 @@ func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, rtcSrv 
 }
 
 func logListening(ctx context.Context, log *slog.Logger, cfg config.Config, rtcSrv *rtc.Server, caps session.Capabilities, dialect openai.Dialect) {
-	log.LogAttrs(ctx, slog.LevelInfo, "voxflow_listening",
+	attrs := []slog.Attr{
 		slog.String("addr", cfg.Server.Addr),
 		slog.Int("webrtc_port", cfg.WebRTC.Port),
 		slog.String("webrtc_codec", rtcSrv.CodecMimeType()),
+		slog.String("language", cfg.Session.DefaultLanguage),
+		slog.String("asr_provider", cfg.ASR.Provider),
+		slog.String("tts_provider", cfg.TTS.Provider),
 		slog.String("vad_strategy", caps.VAD),
 		slog.String("endpoint_strategy", caps.Endpoint),
 		slog.String("barge_in_strategy", caps.BargeIn),
@@ -301,6 +334,8 @@ func logListening(ctx context.Context, log *slog.Logger, cfg config.Config, rtcS
 		slog.String("asr_cap", caps.ASR),
 		slog.String("llm_cap", caps.LLM),
 		slog.String("tts_cap", caps.TTS),
+		slog.Bool("prefetch", cfg.Endpoint.EnablePrefetch),
+		slog.String("filler_dir", cfg.Session.FillerDir),
 		slog.Int("fixed_silence_ms", cfg.Endpoint.FixedSilenceMs),
 		slog.Int("min_speech_ms", cfg.VAD.MinSpeechMs),
 		slog.Int("vad_min_silence_ms", cfg.VAD.MinSilenceMs),
@@ -311,6 +346,8 @@ func logListening(ctx context.Context, log *slog.Logger, cfg config.Config, rtcS
 		slog.String("tts_model", cfg.TTS.Model),
 		slog.String("infer_socket", cfg.Inference.SocketPath),
 		slog.String("config_hash", cfg.ExperimentConfig().Hash()),
+		slog.Float64("responsiveness", cfg.EffectiveResponsiveness()),
 		slog.Int("max_calls", cfg.Server.MaxCalls),
-	)
+	}
+	log.LogAttrs(ctx, slog.LevelInfo, "voxflow_listening", attrs...)
 }

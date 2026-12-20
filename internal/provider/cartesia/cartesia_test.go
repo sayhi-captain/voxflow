@@ -438,3 +438,64 @@ func TestMaxBufferDelayMsWireEncoding(t *testing.T) {
 		t.Fatalf("max_buffer_delay_ms = %v, want 150", got)
 	}
 }
+
+func TestLanguageWireEncoding(t *testing.T) {
+	f := &fakeSrv{}
+	srv := httptest.NewServer(http.HandlerFunc(f.handler))
+	defer srv.Close()
+	tts, err := New(Config{
+		APIKey:  "ck",
+		VoiceID: "voice-1",
+		URL:     "ws" + strings.TrimPrefix(srv.URL, "http"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tts.Close()
+
+	// zh-CN should be encoded as ISO 639-1 "zh".
+	fin1 := make(chan struct{})
+	in1, err := tts.Open(context.Background(), provider.TTSRequest{Language: "zh-CN"}, func(a provider.TTSAudio) {
+		if a.Final {
+			close(fin1)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = in1.Push("你好", true)
+	select {
+	case <-fin1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for zh-CN request")
+	}
+
+	// "multi" must omit the language field.
+	fin2 := make(chan struct{})
+	in2, err := tts.Open(context.Background(), provider.TTSRequest{Language: "multi"}, func(a provider.TTSAudio) {
+		if a.Final {
+			close(fin2)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = in2.Push("hello", true)
+	select {
+	case <-fin2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for multi request")
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.reqs) < 2 {
+		t.Fatalf("expected 2 requests, got %d", len(f.reqs))
+	}
+	if got := f.reqs[0]["language"]; got != "zh" {
+		t.Fatalf("zh-CN language = %v, want %q", got, "zh")
+	}
+	if _, exists := f.reqs[1]["language"]; exists {
+		t.Fatalf("multi should omit language field, got %v", f.reqs[1]["language"])
+	}
+}

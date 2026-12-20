@@ -1028,6 +1028,16 @@
     if (caps.vad) parts.push(`VAD:${caps.vad}`);
     if (caps.endpoint) parts.push(`EOU:${caps.endpoint}`);
     if (caps.barge_in) parts.push(`Barge:${caps.barge_in}`);
+    if (caps.asr) {
+      const multiOpt = $("lang")?.querySelector('option[value="multi"]');
+      if (multiOpt) {
+        if (caps.asr.startsWith("gladia/")) {
+          multiOpt.textContent = "Auto (Multi · Code-Switch)";
+        } else if (caps.asr.startsWith("deepgram/")) {
+          multiOpt.textContent = "Auto (Multi · excl. 中文)";
+        }
+      }
+    }
     if (parts.length) {
       $("capBadge").textContent = parts.join(" · ");
       $("capBadge").hidden = false;
@@ -1140,6 +1150,9 @@
   function handleServerMessage(m) {
     if (m.type === "ready") {
       if (m.language) $("lang").value = m.language;
+      if (activeTransport === "websocket" && pctx && typeof m.sample_rate === "number" && m.sample_rate > 0) {
+        resample = PCM.makeResampler(m.sample_rate, pctx.sampleRate);
+      }
       applyCapabilities(m.capabilities);
       state.live = true;
       callStartedAt = performance.now();
@@ -1353,6 +1366,8 @@
     };
 
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    qs.set("in_hz", "16000");
+    qs.set("out_hz", String(pctx.sampleRate));
     const qstr = qs.toString();
     ws = new WebSocket(`${proto}//${location.host}/ws` + (qstr ? `?${qstr}` : ""));
     ws.binaryType = "arraybuffer";

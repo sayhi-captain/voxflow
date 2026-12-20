@@ -3,12 +3,9 @@ package session
 import (
 	"context"
 	"log/slog"
-	"math"
 	"strings"
-	"unicode"
 
 	"github.com/sayhi-captain/voxflow/internal/arbiter"
-	"github.com/sayhi-captain/voxflow/internal/audio"
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/provider"
 	"github.com/sayhi-captain/voxflow/internal/state"
@@ -138,6 +135,7 @@ func (s *Session) cancelBackchannelLocked() {
 func (s *Session) clearBargeTextLocked() {
 	s.bargeFinals = s.bargeFinals[:0]
 	s.bargeInterim = ""
+	s.bargeLastFinalEnd = 0
 }
 
 func (s *Session) peekBargeTextLocked() string {
@@ -240,7 +238,7 @@ func (s *Session) handleBargeDecisionLocked(d arbiter.BargeDecision, now int64) 
 				Text:      d.Text,
 				AgentText: strings.TrimSpace(s.reply.String()),
 				SpeechMs:  d.SpeechMs,
-				Language:  s.lang,
+				Language:  s.effectiveLanguageLocked(),
 			},
 		}
 
@@ -397,7 +395,16 @@ func (s *Session) interruptLocked(now int64, d arbiter.BargeDecision) {
 	s.echoGuardUntil = 0
 	s.finals = append(s.finals[:0], s.bargeFinals...)
 	s.interim = s.bargeInterim
+	s.lastFinalEndSamples = s.bargeLastFinalEnd
 	s.carry = ""
+	if s.userSpeaking {
+		// User is still actively speaking after barge-in took the floor: arm
+		// the Audio-Text freshness barrier so pre-interruption text alone
+		// cannot trigger an early commit before trailing ASR arrives.
+		s.speechStartNormText = normalizePrefetchText(s.peekUserTextLocked())
+	} else {
+		s.speechStartNormText = ""
+	}
 	s.clearBargeTextLocked()
 	s.spokeThisTurn = true
 	s.silenceTimeouts = 0
@@ -413,106 +420,4 @@ func (s *Session) interruptLocked(now int64, d arbiter.BargeDecision) {
 		s.endTs = now
 		s.d.Policy.OnSpeechEnd(now)
 	}
-}
-
-func (s *Session) estimatePlayedSamplesLocked(gen uint64, now int64) int64 {
-	if s.d.STTS == nil {
-		// Mock path has no paced PCM frames: derive elapsed playback from clock.
-		if s.firstAudioTs > 0 && now > s.firstAudioTs {
-			return now - s.firstAudioTs
-		}
-		return 0
-	}
-	if s.ackedGen == gen && s.ackedSamples > 0 {
-		if s.sentSamples > 0 && s.ackedSamples > s.sentSamples {
-			return s.sentSamples
-		}
-		return s.ackedSamples
-	}
-	est := s.sentSamples - s.clientBufSamples
-	if est < 0 {
-		return 0
-	}
-	return est
-}
-
-// commitTruncatedReplyLocked truncates s.reply proportionally to playedSamples,
-// writes the spoken prefix to conversation history (skipping < 200 ms), and
-// notifies the UI via OnText("agent", ...).
-func (s *Session) commitTruncatedReplyLocked(playedSamples int64) string {
-	full := strings.TrimSpace(s.reply.String())
-	if full == "" || playedSamples < minAudibleTruncateSamples {
-		return ""
-	}
-	totalSamples := s.sentSamples + int64(len(s.pcm))
-	if !s.ttsDone {
-		// Estimate full duration when TTS is still streaming (~140 ms per rune for CJK, ~65 ms for Latin).
-		estSamples := estimateTextDurationSamples(full)
-		if estSamples > totalSamples {
-			totalSamples = estSamples
-		}
-	}
-	if totalSamples <= 0 {
-		totalSamples = playedSamples
-	}
-	frac := float64(playedSamples) / float64(totalSamples)
-	if frac > 1 {
-		frac = 1
-	}
-	spoken := truncateTextByFraction(full, frac)
-	if spoken == "" {
-		return ""
-	}
-	annotated := spoken
-	if frac < 0.95 && spoken != full {
-		annotated = spoken + "... [interrupted]"
-	}
-	s.lastAgentText = annotated
-	s.hist = append(s.hist, provider.Message{Role: "assistant", Content: annotated})
-	s.notifyText("agent", annotated)
-	return annotated
-}
-
-func estimateTextDurationSamples(text string) int64 {
-	var totalMs float64
-	for _, r := range text {
-		switch {
-		case unicode.IsSpace(r):
-			totalMs += 20
-		case r >= 0x4E00 && r <= 0x9FFF:
-			totalMs += 190
-		default:
-			totalMs += 65
-		}
-	}
-	return int64(math.Round(totalMs * float64(audio.SampleRate) / 1000.0))
-}
-
-// truncateTextByFraction cuts text near frac without splitting ASCII words in half.
-func truncateTextByFraction(text string, frac float64) string {
-	if frac >= 0.98 {
-		return text
-	}
-	runes := []rune(text)
-	if len(runes) == 0 {
-		return ""
-	}
-	cut := int(math.Round(float64(len(runes)) * frac))
-	if cut <= 0 {
-		cut = 1
-	}
-	if cut >= len(runes) {
-		return text
-	}
-	// If cutting inside an ASCII word, snap back to the preceding whitespace boundary.
-	if runes[cut] < 128 && unicode.IsLetter(runes[cut]) && runes[cut-1] < 128 && unicode.IsLetter(runes[cut-1]) {
-		back := cut
-		for back > 0 && !unicode.IsSpace(runes[back-1]) {
-			back--
-		}
-		if back > 0 {
-			cut = back
-		}
-	}
-	return strings.TrimSpace(string(runes[:cut]))
 }

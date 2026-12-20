@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"strings"
+	"unicode"
 
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/experiment"
@@ -39,9 +40,22 @@ type prefetchDispatch struct {
 }
 
 // normalizePrefetchText canonicalizes user transcripts for speculative hit
-// matching by trimming whitespace, collapsing internal spaces, and lowercasing.
+// matching by stripping punctuation, collapsing whitespace, and lowercasing so
+// ASR finalization punctuation updates (e.g. "hello" -> "Hello.") still hit.
 func normalizePrefetchText(text string) string {
-	return strings.ToLower(strings.Join(strings.Fields(text), " "))
+	var b strings.Builder
+	b.Grow(len(text))
+	lastSpace := true
+	for _, r := range strings.ToLower(strings.TrimSpace(text)) {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			b.WriteRune(r)
+			lastSpace = false
+		} else if !lastSpace {
+			b.WriteByte(' ')
+			lastSpace = true
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func (s *Session) pPrefetch() float64 {
@@ -64,18 +78,62 @@ func (s *Session) cancelPrefetchLocked() {
 	}
 }
 
+// briefSingleUnitPrefetchThreshold raises the EOU probability bar before
+// firing a speculative LLM call on brief single-unit utterances (e.g. "OK.",
+// "Yeah.", "嗯") that frequently precede a mid-turn pause and continuation.
+const briefSingleUnitPrefetchThreshold = 0.80
+
+// isBriefSingleUnitText reports whether a normalized utterance is a single
+// short lexical unit across Latin or CJK/compact scripts.
+func isBriefSingleUnitText(norm string) bool {
+	if norm == "" || strings.ContainsRune(norm, ' ') {
+		return false
+	}
+	runes := 0
+	compact := 0
+	for _, r := range norm {
+		runes++
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) ||
+			unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) ||
+			(r >= 0x0E00 && r <= 0x0E7F) {
+			compact++
+		}
+	}
+	if compact > 0 {
+		return runes <= 2
+	}
+	return runes <= 6
+}
+
+// minPrefetchAudioProb prevents speculative LLM prefetch when raw acoustic
+// prosody strongly indicates the user has not finished speaking.
+const minPrefetchAudioProb = 0.40
+
 // maybePreparePrefetchLocked starts a side-effect-free speculative LLM stream
 // when EnablePrefetch is true and eouProb >= PPrefetch during EvaluatingEOU.
-func (s *Session) maybePreparePrefetchLocked(eouProb float64) (prefetchDispatch, bool) {
+func (s *Session) maybePreparePrefetchLocked(eouProb, audioProb float64) (prefetchDispatch, bool) {
 	if !s.d.EnablePrefetch || s.d.LLM == nil || s.m.State() != state.EvaluatingEOU {
 		return prefetchDispatch{}, false
 	}
-	if eouProb < s.pPrefetch() {
+	if audioProb > 0 && audioProb < minPrefetchAudioProb {
 		return prefetchDispatch{}, false
 	}
 	userText := s.peekUserTextLocked()
 	norm := normalizePrefetchText(userText)
 	if norm == "" {
+		return prefetchDispatch{}, false
+	}
+	isBrief := isBriefSingleUnitText(norm)
+	if s.interim != "" && isBrief {
+		// Wait for ASR finalization on brief unfinalized partials (e.g. "Okay.",
+		// "Right.", "好的") so trailing words are not raced by an early LLM start.
+		return prefetchDispatch{}, false
+	}
+	minProb := s.pPrefetch()
+	if isBrief && minProb < briefSingleUnitPrefetchThreshold {
+		minProb = briefSingleUnitPrefetchThreshold
+	}
+	if eouProb < minProb {
 		return prefetchDispatch{}, false
 	}
 	turn := s.id.Turn()

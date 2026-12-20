@@ -90,18 +90,28 @@ type LLM interface {
 }
 
 type TTSRequest struct {
-	Tags state.Tags
-	Text string
+	Tags     state.Tags
+	Text     string
+	Language string // optional BCP-47 language code (e.g. "en-US", "zh-CN")
+}
+
+// WordTimestamp represents a single spoken word's timing span in seconds
+// relative to the start of the current TTS generation context.
+type WordTimestamp struct {
+	Word     string
+	StartSec float64
+	EndSec   float64
 }
 
 // TTSAudio announces synthesized audio. Phase 0 mocks carry no PCM, only the
 // timing facts the kernel needs (first-audio instant and total duration).
 type TTSAudio struct {
-	First      bool
-	Final      bool
-	DurationMs int
-	PCM        []int16 // 16 kHz mono PCM16 for real providers
-	Err        error   // non-nil ends the stream unsuccessfully
+	First          bool
+	Final          bool
+	DurationMs     int
+	PCM            []int16         // 16 kHz mono PCM16 for real providers
+	WordTimestamps []WordTimestamp // optional word-level alignment timestamps
+	Err            error           // non-nil ends the stream unsuccessfully
 }
 
 // TTS streams synthesized audio. Cancelling ctx must stop synthesis.
@@ -131,6 +141,8 @@ type TurnRequest struct {
 	AgentText          string  // previous agent utterance (text arm)
 	UserText           string  // current partial/final user transcript (text arm)
 	Language           string
+	ASRConfidence      float64 // optional ASR transcript confidence in (0, 1] for dynamic EOU fusion
+	TextUnfinalized    bool    // true when UserText still contains an unfinalized streaming ASR partial
 	DeadlineMs         uint32
 	HasCachedAudioProb bool    // when true, worker reuses CachedAudioProb and runs text EOU only
 	CachedAudioProb    float64 // acoustic EOU probability cached from earlier evaluation in the same pause

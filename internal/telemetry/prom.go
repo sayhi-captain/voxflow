@@ -208,6 +208,60 @@ func NewPromRegistry() *PromRegistry {
 	return r
 }
 
+// ObserveEvent updates Prometheus counters and histograms from a control-plane
+// telemetry event. Nil-safe so callers can pass an optional registry directly.
+func (r *PromRegistry) ObserveEvent(e Event) {
+	if r == nil {
+		return
+	}
+	switch e.Type {
+	case TurnCommitted:
+		r.TurnsCommitted.Inc()
+		if e.LatencyMs > 0 {
+			r.S1EndpointMs.Observe(e.LatencyMs)
+		}
+		if hit, ok := e.Payload["speculative_hit"].(bool); ok && hit {
+			r.SpeculativeHits.Inc()
+		}
+	case SpeculationPromoted:
+		r.SpeculativeHits.Inc()
+	case UserInterrupted:
+		r.BargeIn.Inc()
+	case ToolCallStarted:
+		r.ToolCalls.Inc()
+	case LLMFirstToken:
+		if e.LatencyMs > 0 {
+			r.S4LLMTTFTMs.Observe(e.LatencyMs)
+		}
+	case TTSFirstAudio:
+		if v, ok := payloadFloat64(e.Payload, "s5_tts_ttfb_ms"); ok && v > 0 {
+			r.S5TTSTTFBMs.Observe(v)
+		} else if e.LatencyMs > 0 {
+			r.S5TTSTTFBMs.Observe(e.LatencyMs)
+		}
+	}
+}
+
+func payloadFloat64(p map[string]any, key string) (float64, bool) {
+	if p == nil {
+		return 0, false
+	}
+	switch v := p[key].(type) {
+	case float64:
+		return v, true
+	case float32:
+		return float64(v), true
+	case int:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	case uint64:
+		return float64(v), true
+	default:
+		return 0, false
+	}
+}
+
 // RegisterCounter registers a custom counter metric by its name.
 func (r *PromRegistry) RegisterCounter(c *PromCounter) {
 	if c == nil || c.name == "" {

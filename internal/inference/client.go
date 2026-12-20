@@ -154,6 +154,8 @@ type wireTurnRequest struct {
 	AgentText       string   `json:"agent_text,omitempty"`
 	UserText        string   `json:"user_text,omitempty"`
 	Language        string   `json:"language,omitempty"`
+	ASRConfidence   float64  `json:"asr_confidence,omitempty"`
+	TextUnfinalized bool     `json:"text_unfinalized,omitempty"`
 	CachedAudioProb *float64 `json:"cached_audio_prob,omitempty"`
 }
 
@@ -210,7 +212,7 @@ func (c *Client) Timeout() time.Duration { return c.timeout }
 
 // CalibrateTimeout queries GET /healthz on the worker and adapts the client's
 // PredictTurn deadline budget from the measured startup warmup latency
-// (clamped to [450ms, 1500ms]). Safe to call at startup before serving calls.
+// (clamped to [650ms, 1500ms]). Safe to call at startup before serving calls.
 func (c *Client) CalibrateTimeout(ctx context.Context) (time.Duration, HealthStatus, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -228,9 +230,9 @@ func (c *Client) CalibrateTimeout(ctx context.Context) (time.Duration, HealthSta
 		return c.timeout, HealthStatus{}, err
 	}
 	if h.OK && h.WarmupMs > 0 {
-		auto := time.Duration(h.WarmupMs) * 3 * time.Millisecond
-		if auto < 450*time.Millisecond {
-			auto = 450 * time.Millisecond
+		auto := time.Duration(h.WarmupMs) * 4 * time.Millisecond
+		if auto < 650*time.Millisecond {
+			auto = 650 * time.Millisecond
 		}
 		if auto > 1500*time.Millisecond {
 			auto = 1500 * time.Millisecond
@@ -283,29 +285,56 @@ func (c *Client) PredictTurnSync(ctx context.Context, req provider.TurnRequest) 
 			ModelVersion: c.modelVersion,
 			ExperimentID: c.experimentID,
 		},
-		AgentText: req.AgentText,
-		UserText:  req.UserText,
-		Language:  req.Language,
+		AgentText:       req.AgentText,
+		UserText:        req.UserText,
+		Language:        req.Language,
+		ASRConfidence:   req.ASRConfidence,
+		TextUnfinalized: req.TextUnfinalized,
 	}
-	if req.HasCachedAudioProb {
-		p := req.CachedAudioProb
-		wreq.CachedAudioProb = &p
-	} else {
-		wreq.PCM16B64 = encodePCM16Base64(req.PCM16)
+	useBinary := !req.HasCachedAudioProb && len(req.PCM16) > 0
+	var resp *http.Response
+	if useBinary {
+		hdr, err := json.Marshal(wreq)
+		if err != nil {
+			return provider.TurnResult{Err: fmt.Errorf("inference: marshal request: %w", err)}
+		}
+		frame := encodeBinaryTurnFrame(hdr, req.PCM16)
+		httpReq, err := http.NewRequestWithContext(rctx, http.MethodPost, c.endpoint("/v1/predict_turn_bin"), bytes.NewReader(frame))
+		if err != nil {
+			return provider.TurnResult{Err: fmt.Errorf("inference: build binary request: %w", err)}
+		}
+		httpReq.Header.Set("Content-Type", "application/octet-stream")
+		resp, err = c.http.Do(httpReq)
+		if err != nil {
+			return provider.TurnResult{Err: fmt.Errorf("inference: predict_turn_bin rpc: %w", err)}
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			resp = nil
+		}
 	}
-	body, err := json.Marshal(wreq)
-	if err != nil {
-		return provider.TurnResult{Err: fmt.Errorf("inference: marshal request: %w", err)}
-	}
-	httpReq, err := http.NewRequestWithContext(rctx, http.MethodPost, c.endpoint("/v1/predict_turn"), bytes.NewReader(body))
-	if err != nil {
-		return provider.TurnResult{Err: fmt.Errorf("inference: build request: %w", err)}
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
+	if resp == nil {
+		if req.HasCachedAudioProb {
+			p := req.CachedAudioProb
+			wreq.CachedAudioProb = &p
+		} else {
+			wreq.PCM16B64 = encodePCM16Base64(req.PCM16)
+		}
+		body, err := json.Marshal(wreq)
+		if err != nil {
+			return provider.TurnResult{Err: fmt.Errorf("inference: marshal request: %w", err)}
+		}
+		httpReq, err := http.NewRequestWithContext(rctx, http.MethodPost, c.endpoint("/v1/predict_turn"), bytes.NewReader(body))
+		if err != nil {
+			return provider.TurnResult{Err: fmt.Errorf("inference: build request: %w", err)}
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.http.Do(httpReq)
-	if err != nil {
-		return provider.TurnResult{Err: fmt.Errorf("inference: predict_turn rpc: %w", err)}
+		resp, err = c.http.Do(httpReq)
+		if err != nil {
+			return provider.TurnResult{Err: fmt.Errorf("inference: predict_turn rpc: %w", err)}
+		}
 	}
 	defer resp.Body.Close()
 
@@ -463,6 +492,17 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
 		return nil, err
 	}
 	return out.Models, nil
+}
+
+func encodeBinaryTurnFrame(headerJSON []byte, pcm []int16) []byte {
+	frame := make([]byte, 4+len(headerJSON)+len(pcm)*2)
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(headerJSON)))
+	copy(frame[4:], headerJSON)
+	off := 4 + len(headerJSON)
+	for i, s := range pcm {
+		binary.LittleEndian.PutUint16(frame[off+2*i:], uint16(s))
+	}
+	return frame
 }
 
 func encodePCM16Base64(pcm []int16) string {

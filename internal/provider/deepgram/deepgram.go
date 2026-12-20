@@ -24,10 +24,11 @@ const DefaultURL = "wss://api.deepgram.com/v1/listen"
 
 // Config selects the model and endpoint. APIKey is required.
 type Config struct {
-	APIKey   string
-	Model    string // default "nova-3"
-	Language string // default "en-US"
-	URL      string // default DefaultURL (override in tests)
+	APIKey        string
+	Model         string // default "nova-3"
+	Language      string // default "en-US"
+	URL           string // default DefaultURL (override in tests)
+	EndpointingMs int    // optional Deepgram utterance endpointing in ms (default 150)
 }
 
 // ASR is one streaming recognition session (one per call).
@@ -65,8 +66,12 @@ func Dial(ctx context.Context, cfg Config) (*ASR, error) {
 	q.Set("channels", "1")
 	q.Set("interim_results", "true")
 	q.Set("smart_format", "true")
+	epMs := cfg.EndpointingMs
+	if epMs <= 0 {
+		epMs = 150
+	}
 	q.Set("no_delay", "true")
-	q.Set("endpointing", "300")
+	q.Set("endpointing", strconv.Itoa(epMs))
 	h := http.Header{}
 	h.Set("Authorization", "Token "+cfg.APIKey)
 	conn, err := ws.Dial(ctx, cfg.URL+"?"+q.Encode(), h)

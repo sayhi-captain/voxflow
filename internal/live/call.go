@@ -1,0 +1,334 @@
+package live
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/sayhi-captain/voxflow/internal/arbiter"
+	"github.com/sayhi-captain/voxflow/internal/audio"
+	"github.com/sayhi-captain/voxflow/internal/clock"
+	"github.com/sayhi-captain/voxflow/internal/pacer"
+	"github.com/sayhi-captain/voxflow/internal/provider"
+	"github.com/sayhi-captain/voxflow/internal/session"
+	"github.com/sayhi-captain/voxflow/internal/telemetry"
+)
+
+// call is the per-call runtime shared by every transport.
+type call struct {
+	srv   *Server
+	id    uint32
+	tr    CallTransport
+	start time.Time
+	log   *slog.Logger
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	hangupCh     chan string
+	hangupMu     sync.Mutex
+	hangupReason string
+}
+
+func (c *call) sendJSON(v any) {
+	if b, err := json.Marshal(v); err == nil {
+		c.tr.SendJSON(b)
+	}
+}
+
+// callRecorder forwards session telemetry to Prometheus, logs and the client.
+type callRecorder struct {
+	c    *call
+	prom *telemetry.PromRegistry
+}
+
+func (r callRecorder) Emit(e telemetry.Event) {
+	if r.prom != nil {
+		r.prom.ObserveEvent(e)
+	}
+	if e.Type == telemetry.InferenceDegraded {
+		comp, _ := e.Payload["component"].(string)
+		errMsg, _ := e.Payload["error"].(string)
+		r.c.log.LogAttrs(context.Background(), slog.LevelWarn, "inference_degraded",
+			slog.Uint64("turn", e.TurnID), slog.Uint64("gen", e.GenID),
+			slog.String("component", comp), slog.String("err", errMsg))
+	}
+	if e.Type == telemetry.TTSFirstAudio && e.GenID > 0 {
+		r.c.tr.OnNewGeneration(e.GenID)
+	}
+	r.c.sendJSON(struct {
+		Type  string          `json:"type"`
+		Event telemetry.Event `json:"event"`
+	}{"event", e})
+}
+
+func (s *Server) buildEndpointPolicy() (arbiter.Endpoint, error) {
+	if s.cfg.NewEndpoint != nil {
+		return s.cfg.NewEndpoint()
+	}
+	return arbiter.NewDynamic(
+		clock.MsToSamples(int64(s.cfg.Experiment.Endpoint.FixedSilenceMs)),
+		clock.MsToSamples(dynamicHesitationMs),
+		clock.MsToSamples(dynamicTerminalMs),
+	), nil
+}
+
+// RunTransportCall executes one full-duplex call over tr: ASR / VAD / EOU /
+// barge-in / LLM / TTS / pacer, identically for every transport. It blocks
+// until the call ends and closes tr.
+func (s *Server) RunTransportCall(tr CallTransport, initialLang string) {
+	defer tr.Close()
+	if s.cfg.Prom != nil {
+		s.cfg.Prom.ActiveCalls.Inc()
+		defer s.cfg.Prom.ActiveCalls.Dec()
+	}
+	id := s.nextID.Add(1)
+	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.MaxCall)
+	defer cancel()
+	c := &call{
+		srv: s, id: id, tr: tr, start: time.Now(), ctx: ctx, cancel: cancel,
+		hangupCh: make(chan string, 1),
+		log:      s.log.With(slog.Int64("call_id", int64(id)), slog.String("transport", tr.TransportName())),
+	}
+	c.log.LogAttrs(ctx, slog.LevelInfo, "call_started", append([]slog.Attr{
+		slog.String("remote", tr.RemoteAddr()),
+		slog.String("language", initialLang),
+	}, s.cfg.Capabilities.LogAttrs()...)...)
+
+	rawASR, err := s.openASR(ctx, initialLang)
+	if err != nil {
+		c.failEarly("asr_unavailable", "speech recognition unavailable: "+err.Error(), "asr_connect_failed", err)
+		return
+	}
+	asr := newSwitchableASR(rawASR)
+	policy, err := s.buildEndpointPolicy()
+	if err != nil {
+		_ = asr.Close()
+		c.failEarly("endpoint_unavailable", "endpoint unavailable", "endpoint_strategy_failed", err)
+		return
+	}
+
+	ring := audio.NewRing(audio.RawRingSamples, 0) // raw branch (design 4.1 item 5)
+	var ringMu sync.Mutex
+	rawAudio := func(maxSamples int) []int16 {
+		if maxSamples <= 0 {
+			return nil
+		}
+		ringMu.Lock()
+		defer ringMu.Unlock()
+		buf := make([]int16, maxSamples)
+		n, _ := ring.ReadLast(buf)
+		return buf[:n]
+	}
+
+	clk := clock.NewAnchored()
+	sess := c.newSession(clk, policy, asr, initialLang, rawAudio)
+	sess.Start(nil)
+	c.startAutoHangup()
+	c.warmProvider("tts", s.cfg.TTS)
+	c.warmProvider("llm", s.cfg.LLM)
+	s.cfg.Pacer.Add(id, s.cfg.PacerClock.Now(), func(pacer.Due) { sess.PumpFrame() })
+	asrDone := startASRForwarder(asr, sess)
+
+	inHz, outHz := wireRatesOf(tr)
+	c.sendJSON(s.readyMessage(tr, initialLang, inHz, outHz))
+
+	ing := &callIngester{
+		srv: s, send: c.sendJSON, sess: sess, asr: asr, curLang: initialLang,
+		clk: clk, log: c.log, ring: ring, ringMu: &ringMu,
+	}
+	var ingestErr error
+	if ingestErr = ing.initVAD(s.cfg.Experiment); ingestErr == nil {
+		defer ing.closeVAD()
+		ingestErr = tr.ReadLoop(ctx,
+			func(samples []int16) error { return ing.feed(ctx, samples) },
+			func(data []byte) bool { return ing.handleControl(ctx, data) },
+		)
+	}
+
+	s.cfg.Pacer.Remove(id)
+	sess.Close()
+	_ = asr.Close()
+	<-asrDone
+	cancel()
+	c.wg.Wait()
+	c.logEnded(sess.Stats(), ingestErr)
+}
+
+func (s *Server) readyMessage(tr CallTransport, lang string, inHz, outHz int) map[string]any {
+	ep := s.cfg.Experiment.Endpoint
+	caps := s.cfg.Capabilities
+	return map[string]any{
+		"type":        "ready",
+		"sample_rate": outHz,
+		"in_hz":       inHz,
+		"frame_ms":    20,
+		"language":    lang,
+		"transport":   tr.TransportName(),
+		"capabilities": map[string]any{
+			"vad": caps.VAD, "endpoint": caps.Endpoint, "barge_in": caps.BargeIn,
+			"transport": tr.TransportName(),
+			"asr":       caps.ASR, "llm": caps.LLM, "tts": caps.TTS,
+			"t_trigger_ms": ep.TTriggerMs, "fixed_ms": ep.FixedSilenceMs,
+			"w_min_ms": ep.WMinMs, "w_max_ms": ep.WMaxMs, "w_max_digit_ms": ep.WMaxDigitMs,
+			"p_hi": ep.PHi, "p_lo": ep.PLo,
+		},
+	}
+}
+
+// failEarly reports a pre-session failure to the client and ends the call.
+func (c *call) failEarly(closeReason, clientMsg, logEvent string, err error) {
+	c.log.LogAttrs(c.ctx, slog.LevelError, logEvent, slog.String("err", err.Error()))
+	c.sendJSON(map[string]string{"type": "error", "message": clientMsg})
+	t := time.NewTimer(200 * time.Millisecond) // let the error message flush
+	select {
+	case <-t.C:
+	case <-c.ctx.Done():
+	}
+	t.Stop()
+	c.cancel()
+	c.wg.Wait()
+	c.log.LogAttrs(context.Background(), slog.LevelInfo, "call_ended",
+		slog.String("hangup_reason", ""), slog.String("close_reason", closeReason),
+		slog.Int64("duration_ms", time.Since(c.start).Milliseconds()),
+		slog.Uint64("turns_answered", 0), slog.Uint64("cancelled", 0), slog.Uint64("discarded_empty", 0))
+}
+
+func (c *call) newSession(clk *clock.Anchored, policy arbiter.Endpoint, asr *switchableASR, initialLang string, rawAudio func(int) []int16) *session.Session {
+	s := c.srv
+	sessionLang := ""
+	if s.cfg.NewASRWithLang != nil {
+		sessionLang = initialLang
+	}
+	return session.New(session.Deps{
+		ID: c.id, Clock: clk, Cfg: s.cfg.Experiment, Policy: policy, ASR: asr,
+		Predictor: s.cfg.Predictor, Backchannel: s.cfg.Backchannel, BargeCfg: s.cfg.BargeCfg,
+		RawAudio: rawAudio, LLM: s.cfg.LLM, STTS: s.cfg.TTS,
+		Log: c.log, Caps: s.cfg.Capabilities, System: s.cfg.System, Language: sessionLang,
+		RequireText:             true,
+		MaxSilenceTimeouts:      s.cfg.MaxSilenceTimeouts,
+		MaxHistory:              s.cfg.MaxHistory,
+		PostPlaybackEchoGuardMs: s.cfg.PostPlaybackEchoGuardMs,
+		ChunkerCfg:              s.cfg.ChunkerCfg,
+		EnablePrefetch:          s.cfg.EnablePrefetch,
+		Fillers:                 s.cfg.Fillers,
+		FillerDelayMs:           s.cfg.FillerDelayMs,
+		OnHangup: func(reason string) {
+			select {
+			case c.hangupCh <- reason:
+			default:
+			}
+		},
+		Rec: callRecorder{c: c, prom: s.cfg.Prom},
+		OnText: func(role, text string) {
+			c.sendJSON(map[string]string{"type": "transcript", "role": role, "text": text})
+		},
+		OnTextDelta: func(role, delta string) {
+			c.sendJSON(map[string]string{"type": "transcript_delta", "role": role, "text": delta})
+		},
+		OnPlayoutControl: func(ctrl session.PlayoutControl) {
+			c.tr.OnPlayoutControl(ctrl)
+			msg := map[string]any{"type": "playout_control", "action": ctrl.Action, "gen_id": ctrl.GenID}
+			if ctrl.Gain > 0 {
+				msg["gain"] = ctrl.Gain
+			}
+			if ctrl.RampMs > 0 {
+				msg["ramp_ms"] = ctrl.RampMs
+			}
+			if ctrl.FadeOutMs > 0 {
+				msg["fade_out_ms"] = ctrl.FadeOutMs
+			}
+			c.sendJSON(msg)
+		},
+		Out: c.tr.SendAudio,
+	})
+}
+
+// startAutoHangup handles automatic hangup initiated by the session (farewell
+// complete or repeated silence timeout): notify the client, let queued farewell
+// audio finish draining, then cancel ctx so ingest exits cleanly.
+func (c *call) startAutoHangup() {
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		select {
+		case reason := <-c.hangupCh:
+			c.hangupMu.Lock()
+			c.hangupReason = reason
+			c.hangupMu.Unlock()
+			c.log.LogAttrs(c.ctx, slog.LevelInfo, "auto_hangup", slog.String("hangup_reason", reason))
+			c.sendJSON(map[string]string{"type": "call_end", "reason": reason})
+			delay := c.srv.cfg.OtherHangupDrain
+			if reason == "agent_hangup" {
+				delay = c.srv.cfg.AgentHangupDrain
+			}
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-c.ctx.Done():
+			}
+			c.cancel()
+		case <-c.ctx.Done():
+		}
+	}()
+}
+
+// warmProvider opens TTS/LLM connections early so the first reply skips handshake latency.
+func (c *call) warmProvider(name string, v any) {
+	w, ok := v.(interface{ Warm(context.Context) error })
+	if !ok {
+		return
+	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		wctx, wcancel := context.WithTimeout(c.ctx, 10*time.Second)
+		defer wcancel()
+		if err := w.Warm(wctx); err != nil && !errors.Is(err, context.Canceled) {
+			c.log.LogAttrs(wctx, slog.LevelWarn, "provider_warmup_failed",
+				slog.String("component", name), slog.String("err", err.Error()))
+		}
+	}()
+}
+
+func startASRForwarder(asr *switchableASR, sess *session.Session) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for res := range asr.Results() {
+			sess.OnASR(res)
+		}
+	}()
+	return done
+}
+
+func (c *call) logEnded(stats session.Stats, ingestErr error) {
+	c.hangupMu.Lock()
+	hReason := c.hangupReason
+	c.hangupMu.Unlock()
+	closeReason := "hangup"
+	if ingestErr != nil {
+		if hReason != "" && errors.Is(ingestErr, context.Canceled) {
+			closeReason = hReason
+		} else {
+			closeReason = ingestErr.Error()
+		}
+	}
+	if d, ok := c.tr.(interface{ Dropped() uint64 }); ok && d.Dropped() > 0 {
+		c.log.LogAttrs(context.Background(), slog.LevelWarn, "outbound_messages_dropped", slog.Uint64("count", d.Dropped()))
+	}
+	c.log.LogAttrs(context.Background(), slog.LevelInfo, "call_ended", append(c.srv.cfg.Capabilities.StrategyAttrs(),
+		slog.String("hangup_reason", hReason), slog.String("close_reason", closeReason),
+		slog.Int64("duration_ms", time.Since(c.start).Milliseconds()),
+		slog.Uint64("turns_answered", stats.TurnsAnswered),
+		slog.Uint64("cancelled", stats.Cancelled),
+		slog.Uint64("discarded_empty", stats.DiscardedEmpty),
+	)...)
+}
+
+var _ provider.StreamingASR = (*switchableASR)(nil)

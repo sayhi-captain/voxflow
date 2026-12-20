@@ -1,9 +1,5 @@
 package arbiter
 
-import (
-	"strings"
-)
-
 // AdaptiveEndpoint is implemented by endpoint policies whose maximum silence
 // window can be tuned online per session.
 type AdaptiveEndpoint interface {
@@ -20,9 +16,9 @@ type AdaptiveAdjustment struct {
 	BCThreshold float64
 }
 
-// SessionAdapter tracks per-call speaking rhythm and barge-in habits to
+// SessionAdapter tracks per-call speaking rhythm and barge-in outcomes to
 // dynamically adjust endpoint WMaxMs and barge-in sensitivity without global
-// parameter retuning. It is strictly scoped to one Session.
+// parameter retuning or language-specific word lists. Strictly scoped to one Session.
 type SessionAdapter struct {
 	baseWMaxMs  int
 	minWMaxMs   int
@@ -32,25 +28,31 @@ type SessionAdapter struct {
 	pauseEMA    float64
 	hasPauseEMA bool
 
-	baseDLongMs      int
-	baseBCThreshold  float64
-	curDLongMs       int
-	curBCThreshold   float64
-	bcInterruptCount int
-	bcResumeCount    int
+	baseDLongMs       int
+	baseBCThreshold   float64
+	curDLongMs        int
+	curBCThreshold    float64
+	dLongInterruptCnt int
+	bcResumeCount     int
 }
 
-// NewSessionAdapter constructs a per-session adapter anchored at the
-// configured base thresholds.
+// NewSessionAdapter constructs a per-session adapter anchored proportionally
+// around the configured base thresholds.
 func NewSessionAdapter(baseWMaxMs, baseDLongMs int, baseBCThreshold float64) *SessionAdapter {
 	if baseWMaxMs <= 0 {
 		baseWMaxMs = 1200
 	}
-	minW := 900
+	minW := int(float64(baseWMaxMs) * 0.75)
+	if minW < 600 {
+		minW = 600
+	}
 	if baseWMaxMs < minW {
 		minW = baseWMaxMs
 	}
-	maxW := 1800
+	maxW := int(float64(baseWMaxMs) * 1.50)
+	if maxW < 1800 {
+		maxW = 1800
+	}
 	if baseWMaxMs > maxW {
 		maxW = baseWMaxMs
 	}
@@ -95,7 +97,8 @@ func (a *SessionAdapter) OnSpeechResumed(pauseMs float64) (AdaptiveAdjustment, b
 		return AdaptiveAdjustment{}, false
 	}
 	a.cleanStreak = 0
-	next := a.curWMaxMs + 200
+	step := maxInt(100, int(float64(a.baseWMaxMs)*0.15))
+	next := a.curWMaxMs + step
 	if next > a.maxWMaxMs {
 		next = a.maxWMaxMs
 	}
@@ -114,7 +117,8 @@ func (a *SessionAdapter) OnSpeechResumed(pauseMs float64) (AdaptiveAdjustment, b
 // a premature commit, expanding WMaxMs more aggressively.
 func (a *SessionAdapter) OnLateContinuation() (AdaptiveAdjustment, bool) {
 	a.cleanStreak = 0
-	next := a.curWMaxMs + 250
+	step := maxInt(150, int(float64(a.baseWMaxMs)*0.20))
+	next := a.curWMaxMs + step
 	if next > a.maxWMaxMs {
 		next = a.maxWMaxMs
 	}
@@ -137,7 +141,8 @@ func (a *SessionAdapter) OnCleanCommit() (AdaptiveAdjustment, bool) {
 		return AdaptiveAdjustment{}, false
 	}
 	a.cleanStreak = 0
-	next := a.curWMaxMs - 100
+	step := maxInt(80, int(float64(a.baseWMaxMs)*0.08))
+	next := a.curWMaxMs - step
 	if next < a.minWMaxMs {
 		next = a.minWMaxMs
 	}
@@ -153,29 +158,27 @@ func (a *SessionAdapter) OnCleanCommit() (AdaptiveAdjustment, bool) {
 }
 
 // OnBargeInterrupt records a confirmed user interruption. When a speaker
-// repeatedly initiates real interruptions with discourse markers ("yeah",
-// "okay", "嗯", "好的") and gets delayed until d_long, tighten DLongMs and
-// raise BCThreshold for this session so barge-in becomes immediately snappy.
-func (a *SessionAdapter) OnBargeInterrupt(reason, text string) (AdaptiveAdjustment, bool) {
+// repeatedly hits d_long (meaning real interruptions are waiting for the
+// sustained-speech fallback rather than resolving early), tighten DLongMs and
+// raise BCThreshold proportionally — completely language-agnostic.
+func (a *SessionAdapter) OnBargeInterrupt(reason, _ string) (AdaptiveAdjustment, bool) {
+	a.cleanStreak = 0
 	a.bcResumeCount = 0
-	if reason != "d_long" && reason != "classifier_interrupt" {
+	if reason != "d_long" {
 		return AdaptiveAdjustment{}, false
 	}
-	if !startsWithBackchannelToken(text) {
+	a.dLongInterruptCnt++
+	if a.dLongInterruptCnt < 2 {
 		return AdaptiveAdjustment{}, false
 	}
-	a.bcInterruptCount++
-	if a.bcInterruptCount < 2 {
-		return AdaptiveAdjustment{}, false
-	}
-	targetDLong := 250
+	targetDLong := maxInt(250, int(float64(a.baseDLongMs)*0.55))
 	if targetDLong > a.baseDLongMs {
 		targetDLong = a.baseDLongMs
 	}
-	// Keep targetBC strictly below the classifier's pure-backchannel ceiling
-	// (0.93) so unambiguous standalone backchannels can still be filtered while
-	// ambiguous/multi-word ones (<= 0.88) interrupt immediately.
-	targetBC := 0.90
+	targetBC := a.baseBCThreshold + 0.12
+	if targetBC > 0.90 {
+		targetBC = 0.90
+	}
 	if targetBC < a.baseBCThreshold {
 		targetBC = a.baseBCThreshold
 	}
@@ -195,7 +198,7 @@ func (a *SessionAdapter) OnBargeInterrupt(reason, text string) (AdaptiveAdjustme
 // OnBargeResume records a confirmed backchannel/noise resume. Two consecutive
 // resumes restore the base conservative barge-in thresholds if previously tightened.
 func (a *SessionAdapter) OnBargeResume() (AdaptiveAdjustment, bool) {
-	a.bcInterruptCount = 0
+	a.dLongInterruptCnt = 0
 	a.bcResumeCount++
 	if a.bcResumeCount < 2 {
 		return AdaptiveAdjustment{}, false
@@ -213,19 +216,9 @@ func (a *SessionAdapter) OnBargeResume() (AdaptiveAdjustment, bool) {
 	}, true
 }
 
-func startsWithBackchannelToken(text string) bool {
-	s := strings.TrimSpace(strings.ToLower(text))
-	if s == "" {
-		return false
+func maxInt(a, b int) int {
+	if a > b {
+		return a
 	}
-	fields := strings.Fields(strings.Trim(s, ".,!?;:。，！？"))
-	if len(fields) == 0 {
-		return false
-	}
-	first := strings.Trim(fields[0], ".,!?;:。，！？")
-	switch first {
-	case "yeah", "yea", "yep", "yes", "ok", "okay", "uh-huh", "mm-hmm", "right", "sure", "嗯", "嗯嗯", "好的", "好", "对", "行", "哦":
-		return true
-	}
-	return false
+	return b
 }

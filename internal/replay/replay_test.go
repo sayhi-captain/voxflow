@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sayhi-captain/voxflow/internal/arbiter"
 	"github.com/sayhi-captain/voxflow/internal/audio"
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/experiment"
@@ -220,6 +221,10 @@ func TestReplayASRDrivesDynamicLexicalChineseHesitation(t *testing.T) {
 			{AtMs: 1200, Text: "嗯那个", Final: true},
 			{AtMs: 3100, Text: "好的谢谢", Final: true},
 		},
+		Classifier: arbiter.NewLexicalClassifier(arbiter.LexicalConfig{
+			HesitationWords: []string{"嗯", "那个"},
+			TerminalPhrases: []string{"好的谢谢"},
+		}),
 	})
 	if err != nil {
 		t.Fatal(err)

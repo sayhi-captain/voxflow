@@ -7,6 +7,8 @@ package chunker
 import (
 	"strings"
 	"unicode/utf8"
+
+	"github.com/sayhi-captain/voxflow/internal/lang"
 )
 
 const (
@@ -153,9 +155,9 @@ func (c *Chunker) boundary(s string) int {
 			if next < len(s) && (s[next] == ' ' || s[next] == '\n') && runes >= lim.MinSentence && !digitDot(s, i) {
 				return next
 			}
-		case '。', '！', '？', '؟':
-			// Full-width CJK and Arabic/Persian sentence punctuation do not
-			// require a trailing space.
+		case '。', '！', '？', '؟', '।', '॥', '።', '፧', '፨':
+			// Universal non-ASCII sentence terminators (CJK, Arabic/Persian,
+			// Devanagari/Indic, Ethiopic) do not require a trailing space.
 			if runes >= lim.MinSentenceCJK {
 				return next
 			}
@@ -175,9 +177,9 @@ func (c *Chunker) boundary(s string) int {
 				return next
 			}
 		default:
-			// For non-space-delimited scripts (CJK), force a flush at maxUnflushed
-			// even if no space appears.
-			if runes >= lim.MaxUnflushed && w > 1 {
+			// For compact/non-space-delimited scripts (Han, Kana, Hangul, Thai,
+			// Lao, Myanmar, Khmer), force a flush at maxUnflushed even without spaces.
+			if runes >= lim.MaxUnflushed && lang.IsCompactScript(r) {
 				return next
 			}
 		}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -34,9 +33,8 @@ func TestLoadLayeredPrecedenceFileThenEnv(t *testing.T) {
 	cfgPath := filepath.Join(dir, "config.json")
 	raw := `{
 		"server": {"addr": "0.0.0.0:9090", "max_calls": 4},
-		"vad": {"strategy": "energy", "min_speech_ms": 160},
+		"vad": {"min_speech_ms": 160},
 		"endpoint": {
-			"strategy": "dynamic_lexical",
 			"fixed_silence_ms": 800,
 			"hesitation_words": ["erm", "wait"],
 			"terminal_phrases": ["later"]
@@ -72,46 +70,26 @@ func TestLoadLayeredPrecedenceFileThenEnv(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsUnknownFieldsAndMissingSecrets(t *testing.T) {
+func TestLoadRejectsUnknownFieldsRemovedEnumsAndMissingSecrets(t *testing.T) {
 	dir := t.TempDir()
-	badPath := filepath.Join(dir, "bad.json")
-	if err := os.WriteFile(badPath, []byte(`{"unknown_key": 1}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(badPath, mapGetter(baseEnv())); err == nil || !strings.Contains(err.Error(), "unknown_key") {
-		t.Fatalf("expected unknown field error, got %v", err)
+	for _, raw := range []string{
+		`{"unknown_key": 1}`,
+		`{"vad": {"strategy": "silero"}}`,
+		`{"endpoint": {"strategy": "fixed"}}`,
+		`{"barge_in": {"strategy": "disabled"}}`,
+		`{"session": {"profile": "snappy"}}`,
+		`{"inference": {"model": "x"}}`,
+	} {
+		badPath := filepath.Join(dir, "bad.json")
+		if err := os.WriteFile(badPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(badPath, mapGetter(baseEnv())); err == nil {
+			t.Fatalf("expected strict unknown-field error for %s", raw)
+		}
 	}
 	if _, err := Load("", mapGetter(map[string]string{})); err == nil || !strings.Contains(err.Error(), "DEEPGRAM_API_KEY") {
 		t.Fatalf("expected missing credentials error, got %v", err)
-	}
-}
-
-func TestLoadModelStrategies(t *testing.T) {
-	env := baseEnv()
-	env["VOXFLOW_VAD_STRATEGY"] = vad.StrategySilero
-	_, err := Load("", mapGetter(env))
-	if !errors.Is(err, vad.ErrModelNotImplemented) {
-		t.Fatalf("expected vad.ErrModelNotImplemented, got %v", err)
-	}
-
-	env = baseEnv()
-	env["VOXFLOW_ENDPOINT_STRATEGY"] = arbiter.StrategyDynamicProb
-	cfg, err := Load("", mapGetter(env))
-	if err != nil {
-		t.Fatalf("expected dynamic_prob strategy to load, got %v", err)
-	}
-	ep, err := cfg.NewEndpoint()
-	if err != nil {
-		t.Fatalf("NewEndpoint failed: %v", err)
-	}
-	if _, ok := ep.(arbiter.ProbAware); !ok {
-		t.Fatal("dynamic_prob endpoint should implement arbiter.ProbAware")
-	}
-
-	env = baseEnv()
-	env["VOXFLOW_ENDPOINT_STRATEGY"] = "smart_turn"
-	if _, err := Load("", mapGetter(env)); err == nil {
-		t.Fatal("deprecated smart_turn strategy should be rejected")
 	}
 }
 
@@ -159,6 +137,16 @@ func TestInferenceConfigAndPredictor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cfg.EndpointStrategy() != arbiter.StrategyDynamicProb {
+		t.Fatalf("EndpointStrategy = %q, want dynamic_prob", cfg.EndpointStrategy())
+	}
+	ep, err := cfg.NewEndpoint()
+	if err != nil {
+		t.Fatalf("NewEndpoint failed: %v", err)
+	}
+	if _, ok := ep.(arbiter.ProbAware); !ok {
+		t.Fatal("dynamic_prob endpoint should implement arbiter.ProbAware")
+	}
 	if cfg.Inference.TimeoutMs != 120 ||
 		cfg.Endpoint.WMinMs != 300 ||
 		cfg.Endpoint.WMaxMs != 1600 ||
@@ -171,6 +159,9 @@ func TestInferenceConfigAndPredictor(t *testing.T) {
 	if expCfg.Endpoint.WMinMs != 300 || expCfg.Endpoint.WMaxMs != 1600 || expCfg.Endpoint.WMaxDigitMs != 2600 ||
 		expCfg.Endpoint.PHi != 0.92 || expCfg.Endpoint.PLo != 0.60 {
 		t.Fatalf("ExperimentConfig().Endpoint = %+v", expCfg.Endpoint)
+	}
+	if expCfg.Barge.Strategy != arbiter.BargeTwoStage {
+		t.Fatalf("Barge.Strategy = %q, want two_stage", expCfg.Barge.Strategy)
 	}
 	h1 := expCfg.Hash()
 	env["VOXFLOW_W_MAX_DIGIT_MS"] = "3000"
@@ -187,36 +178,66 @@ func TestInferenceConfigAndPredictor(t *testing.T) {
 	}
 }
 
-func TestProfilePresetsAndExplicitOverride(t *testing.T) {
-	env := baseEnv()
-	env["VOXFLOW_PROFILE"] = "patient"
-	cfg, err := Load("", mapGetter(env))
-	if err != nil {
-		t.Fatalf("Load patient profile failed: %v", err)
+func TestContinuousResponsivenessAndExplicitOverride(t *testing.T) {
+	loadWith := func(r string) Config {
+		t.Helper()
+		env := baseEnv()
+		env["VOXFLOW_RESPONSIVENESS"] = r
+		cfg, err := Load("", mapGetter(env))
+		if err != nil {
+			t.Fatalf("Load(responsiveness=%s) failed: %v", r, err)
+		}
+		return cfg
 	}
-	if cfg.Endpoint.WMaxMs != 1600 || cfg.BargeIn.DLongMs != 750 {
-		t.Fatalf("patient profile mismatch: endpoint=%+v barge=%+v", cfg.Endpoint, cfg.BargeIn)
+	cfgPat := loadWith("0.15")
+	cfgBal := loadWith("0.5")
+	cfgSnap := loadWith("0.85")
+	if !(cfgPat.Endpoint.WMaxMs > cfgBal.Endpoint.WMaxMs && cfgBal.Endpoint.WMaxMs > cfgSnap.Endpoint.WMaxMs) {
+		t.Fatalf("expected patient > balanced > snappy WMaxMs, got %d / %d / %d",
+			cfgPat.Endpoint.WMaxMs, cfgBal.Endpoint.WMaxMs, cfgSnap.Endpoint.WMaxMs)
+	}
+	if !(cfgPat.BargeIn.DLongMs > cfgBal.BargeIn.DLongMs && cfgBal.BargeIn.DLongMs > cfgSnap.BargeIn.DLongMs) {
+		t.Fatalf("expected patient > balanced > snappy DLongMs, got %d / %d / %d",
+			cfgPat.BargeIn.DLongMs, cfgBal.BargeIn.DLongMs, cfgSnap.BargeIn.DLongMs)
 	}
 
-	// Explicit env override still takes precedence over profile.
+	cfgMax := loadWith("1.0")
+	if cfgMax.Endpoint.WMinMs != 150 || cfgMax.Endpoint.WMaxMs != 900 || cfgMax.BargeIn.DLongMs != 360 {
+		t.Fatalf("responsiveness=1.0 mismatch: endpoint=%+v barge=%+v", cfgMax.Endpoint, cfgMax.BargeIn)
+	}
+
+	// Explicit env override takes precedence over responsiveness curve.
+	env := baseEnv()
+	env["VOXFLOW_RESPONSIVENESS"] = "0.15"
 	env["VOXFLOW_W_MAX_MS"] = "1400"
-	cfg, err = Load("", mapGetter(env))
+	cfg, err := Load("", mapGetter(env))
 	if err != nil {
-		t.Fatalf("Load patient + override failed: %v", err)
+		t.Fatalf("Load responsiveness + override failed: %v", err)
 	}
 	if cfg.Endpoint.WMaxMs != 1400 {
 		t.Fatalf("explicit override lost: WMaxMs=%d, want 1400", cfg.Endpoint.WMaxMs)
 	}
 
-	// Unknown profile must fail fast.
-	env["VOXFLOW_PROFILE"] = "turbo_unknown"
-	if _, err := Load("", mapGetter(env)); err == nil {
-		t.Fatal("expected error for unknown VOXFLOW_PROFILE")
+	// Default EffectiveResponsiveness is balanced (0.5).
+	defCfg, err := Load("", mapGetter(baseEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defCfg.EffectiveResponsiveness() != 0.5 {
+		t.Fatalf("EffectiveResponsiveness = %v, want 0.5", defCfg.EffectiveResponsiveness())
+	}
+
+	// Out-of-range responsiveness must fail fast.
+	for _, bad := range []string{"-0.1", "1.5", "NaN", "snappy"} {
+		env = baseEnv()
+		env["VOXFLOW_RESPONSIVENESS"] = bad
+		if _, err := Load("", mapGetter(env)); err == nil {
+			t.Fatalf("expected error for VOXFLOW_RESPONSIVENESS=%q", bad)
+		}
 	}
 }
 
 func TestPhase3LowLatencyEnvOverridesAndValidation(t *testing.T) {
-	// Defaults remain backwards-compatible.
 	cfg, err := Load("", mapGetter(baseEnv()))
 	if err != nil {
 		t.Fatalf("default Load failed: %v", err)
@@ -234,7 +255,6 @@ func TestPhase3LowLatencyEnvOverridesAndValidation(t *testing.T) {
 		t.Fatalf("MaxBufferDelayMs = %d, want 0", cfg.TTS.MaxBufferDelayMs)
 	}
 
-	// Env overrides apply cleanly and propagate PPrefetch to ExperimentConfig.
 	env := baseEnv()
 	env["VOXFLOW_ENABLE_PREFETCH"] = "true"
 	env["VOXFLOW_P_PREFETCH"] = "0.65"
@@ -252,7 +272,6 @@ func TestPhase3LowLatencyEnvOverridesAndValidation(t *testing.T) {
 		t.Fatalf("ExperimentConfig().Endpoint.PPrefetch = %v, want 0.65", got)
 	}
 
-	// Invalid bounds must fail fast.
 	bad := baseEnv()
 	bad["VOXFLOW_P_PREFETCH"] = "1.5"
 	if _, err := Load("", mapGetter(bad)); err == nil {
@@ -267,5 +286,94 @@ func TestPhase3LowLatencyEnvOverridesAndValidation(t *testing.T) {
 	bad["CARTESIA_MAX_BUFFER_DELAY_MS"] = "-1"
 	if _, err := Load("", mapGetter(bad)); err == nil {
 		t.Fatal("expected error for negative CARTESIA_MAX_BUFFER_DELAY_MS")
+	}
+}
+
+func TestAutoStrategyResolution(t *testing.T) {
+	// With inference socket configured -> dynamic_prob; missing silero model -> energy.
+	env := baseEnv()
+	env["VOXFLOW_SILERO_MODEL_PATH"] = "/nonexistent/silero_vad.onnx"
+	env["VOXFLOW_INFER_SOCKET"] = "/run/voice/infer.sock"
+	cfg, err := Load("", mapGetter(env))
+	if err != nil {
+		t.Fatalf("Load(auto) failed: %v", err)
+	}
+	if cfg.VADStrategy() != vad.StrategyEnergy {
+		t.Fatalf("VADStrategy = %q, want %q when silero model missing", cfg.VADStrategy(), vad.StrategyEnergy)
+	}
+	if cfg.EndpointStrategy() != arbiter.StrategyDynamicProb {
+		t.Fatalf("EndpointStrategy = %q, want %q when infer socket set", cfg.EndpointStrategy(), arbiter.StrategyDynamicProb)
+	}
+
+	// Without inference socket -> dynamic_lexical.
+	cfg2, err := Load("", mapGetter(baseEnv()))
+	if err != nil {
+		t.Fatalf("Load(auto, no socket) failed: %v", err)
+	}
+	if cfg2.EndpointStrategy() != arbiter.StrategyDynamicLexical {
+		t.Fatalf("EndpointStrategy = %q, want %q when infer socket empty", cfg2.EndpointStrategy(), arbiter.StrategyDynamicLexical)
+	}
+	if cfg2.Server.MaxCalls < 4 {
+		t.Fatalf("auto-derived MaxCalls = %d, want >= 4", cfg2.Server.MaxCalls)
+	}
+}
+
+func TestGladiaASRSelection(t *testing.T) {
+	env := map[string]string{
+		"GLADIA_API_KEY":    "gladia-live-key",
+		"OPENAI_API_KEY":    "ok",
+		"OPENAI_MODEL":      "gpt-4o-mini",
+		"CARTESIA_API_KEY":  "ck",
+		"CARTESIA_VOICE_ID": "v1",
+	}
+	cfg, err := Load("", mapGetter(env))
+	if err != nil {
+		t.Fatalf("Load(gladia auto) failed: %v", err)
+	}
+	if cfg.ASR.Provider != "gladia" || cfg.ASR.Model != "solaria-1" || cfg.Session.DefaultLanguage != "multi" {
+		t.Fatalf("unexpected gladia config: asr=%+v default_lang=%q", cfg.ASR, cfg.Session.DefaultLanguage)
+	}
+
+	bad := map[string]string{
+		"VOXFLOW_ASR_PROVIDER": "gladia",
+		"OPENAI_API_KEY":       "ok",
+		"OPENAI_MODEL":         "gpt-4o-mini",
+		"CARTESIA_API_KEY":     "ck",
+		"CARTESIA_VOICE_ID":    "v1",
+	}
+	if _, err := Load("", mapGetter(bad)); err == nil || !strings.Contains(err.Error(), "GLADIA_API_KEY") {
+		t.Fatalf("expected missing GLADIA_API_KEY error, got %v", err)
+	}
+}
+
+func TestTTSRegistrySelection(t *testing.T) {
+	// Default auto-detects Cartesia from CARTESIA_API_KEY.
+	cfg, err := Load("", mapGetter(baseEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TTS.Provider != "cartesia" || cfg.TTS.Model != "sonic-3" {
+		t.Fatalf("unexpected default TTS: %+v", cfg.TTS)
+	}
+
+	// OpenAI TTS reuses OPENAI_API_KEY and needs no Cartesia credentials or voice ID.
+	env := map[string]string{
+		"DEEPGRAM_API_KEY":     "dg-key",
+		"OPENAI_API_KEY":       "oa-key",
+		"OPENAI_MODEL":         "gpt-4o-mini",
+		"VOXFLOW_TTS_PROVIDER": "openai",
+	}
+	cfg, err = Load("", mapGetter(env))
+	if err != nil {
+		t.Fatalf("Load(openai tts) failed: %v", err)
+	}
+	if cfg.TTS.Provider != "openai" || cfg.TTS.Model != "gpt-4o-mini-tts" || cfg.TTS.VoiceID != "alloy" || string(cfg.TTS.APIKey) != "oa-key" {
+		t.Fatalf("unexpected openai TTS config: %+v", cfg.TTS)
+	}
+
+	// Unknown TTS provider fails fast.
+	env["VOXFLOW_TTS_PROVIDER"] = "unknown_tts"
+	if _, err := Load("", mapGetter(env)); err == nil || !strings.Contains(err.Error(), "unknown_tts") {
+		t.Fatalf("expected unknown TTS provider error, got %v", err)
 	}
 }

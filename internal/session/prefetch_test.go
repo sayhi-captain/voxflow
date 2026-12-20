@@ -227,8 +227,8 @@ func TestSpeculativePrefetchHitWithNormalizedTextAndInFlightStream(t *testing.T)
 	// First chunk arrives before commit; stream stays open (not Final yet).
 	pr.llm.sink(provider.LLMChunk{Text: "Hello there. "})
 
-	// Final ASR arrives with normalized-equivalent text "Hello world".
-	pr.s.OnASR(provider.ASRResult{Text: "Hello world", Final: true})
+	// Final ASR arrives with normalized-equivalent text plus trailing punctuation.
+	pr.s.OnASR(provider.ASRResult{Text: "Hello, world!", Final: true})
 
 	// Commit now.
 	pr.run(pr.clk.NowSamples() + clock.MsToSamples(1200))
@@ -324,7 +324,7 @@ func TestSpeculativePrefetchCancelledOnSpeechResumed(t *testing.T) {
 
 func TestSpeculativePrefetchErrorFallsBackCleanly(t *testing.T) {
 	pr := newPrefetchRig(t, true, 0.6)
-	pr.enterEvaluatingEOU("hello")
+	pr.enterEvaluatingEOU("hello there")
 
 	pr.pred.deliver(provider.TurnResult{EOUProb: 0.70, AudioProb: 0.70})
 	if pr.llm.calls() != 1 {
@@ -403,5 +403,93 @@ func TestSpeculativePrefetchConcurrentStreamAndCommitRaceFree(t *testing.T) {
 	want := "Once upon a time, there was a fast voice agent. It responded smoothly."
 	if joined.String() != want {
 		t.Fatalf("joined TTS text = %q, want %q (ordering must be preserved)", joined.String(), want)
+	}
+}
+
+func TestSpeculativePrefetchBriefSingleUnitRequiresHigherConfidence(t *testing.T) {
+	pr := newPrefetchRig(t, true, 0.6)
+	pr.enterEvaluatingEOU("OK.")
+
+	// 0.72 exceeds PPrefetch (0.60) but is below briefSingleUnitPrefetchThreshold (0.80):
+	// must NOT fire a wasted speculative LLM call on brief single-unit pauses.
+	pr.pred.deliver(provider.TurnResult{EOUProb: 0.72, AudioProb: 0.72})
+	if pr.llm.calls() != 0 {
+		t.Fatalf("LLM calls = %d, want 0 for brief single-unit utterance below 0.80", pr.llm.calls())
+	}
+
+	// Same check for CJK single-unit utterance at 0.72 vs 0.82.
+	prZH := newPrefetchRig(t, true, 0.6)
+	prZH.enterEvaluatingEOU("好的")
+	prZH.pred.deliver(provider.TurnResult{EOUProb: 0.72, AudioProb: 0.72})
+	if prZH.llm.calls() != 0 {
+		t.Fatalf("ZH LLM calls = %d, want 0 at 0.72", prZH.llm.calls())
+	}
+
+	prHigh := newPrefetchRig(t, true, 0.6)
+	prHigh.enterEvaluatingEOU("OK.")
+	prHigh.pred.deliver(provider.TurnResult{EOUProb: 0.82, AudioProb: 0.82})
+	if prHigh.llm.calls() != 1 {
+		t.Fatalf("LLM calls = %d, want 1 when brief single-unit EOU prob >= 0.80", prHigh.llm.calls())
+	}
+}
+
+func TestEvaluatingEOUPartialUpdateCancelsStalePrefetchAndReevaluates(t *testing.T) {
+	pr := newPrefetchRig(t, true, 0.6)
+	pr.speechStart(0)
+	pr.s.OnASR(provider.ASRResult{Text: "Yeah, the freediving", Final: false})
+	pr.speechEnd(16000)
+	pr.run(16000 + clock.MsToSamples(128) + blk)
+
+	// First prediction returns moderate prob -> starts prefetch on "Yeah, the freediving".
+	pr.pred.deliver(provider.TurnResult{EOUProb: 0.65, AudioProb: 0.90})
+	if pr.llm.calls() != 1 {
+		t.Fatalf("LLM calls = %d, want 1", pr.llm.calls())
+	}
+
+	// Streaming ASR partial expands the utterance BEFORE is_final arrives:
+	// must cancel stale prefetch and trigger text-only re-evaluation reusing audio_prob=0.90.
+	pr.s.OnASR(provider.ASRResult{Text: "Yeah, the freediving in the open sea", Final: false})
+	pr.pred.mu.Lock()
+	reqCount := len(pr.pred.reqs)
+	var lastReq provider.TurnRequest
+	if reqCount > 0 {
+		lastReq = pr.pred.reqs[reqCount-1]
+	}
+	pr.pred.mu.Unlock()
+	if reqCount != 2 {
+		t.Fatalf("PredictTurn calls = %d, want 2 (initial + partial text re-eval)", reqCount)
+	}
+	if !lastReq.HasCachedAudioProb || lastReq.CachedAudioProb != 0.90 {
+		t.Fatalf("partial re-eval did not reuse cached audio_prob: %+v", lastReq)
+	}
+	if lastReq.UserText != "Yeah, the freediving in the open sea" {
+		t.Fatalf("partial re-eval UserText = %q", lastReq.UserText)
+	}
+
+	// Second prediction confirms high EOU -> starts fresh prefetch for updated text.
+	pr.pred.deliver(provider.TurnResult{EOUProb: 0.92, AudioProb: 0.90, TextProb: 0.93})
+	if pr.llm.calls() != 2 {
+		t.Fatalf("LLM calls = %d, want 2 (stale cancelled + fresh prefetch)", pr.llm.calls())
+	}
+}
+
+func TestSpeculativePrefetchBlockedOnLowAudioProbAndBriefPartial(t *testing.T) {
+	// Low audio_prob (< 0.40) must block speculative prefetch even if fused eou_prob >= PPrefetch.
+	prLowAudio := newPrefetchRig(t, true, 0.6)
+	prLowAudio.enterEvaluatingEOU("Yeah, nice to meet you.")
+	prLowAudio.pred.deliver(provider.TurnResult{EOUProb: 0.68, AudioProb: 0.23})
+	if prLowAudio.llm.calls() != 0 {
+		t.Fatalf("LLM prefetched despite low audio_prob=0.23: calls=%d", prLowAudio.llm.calls())
+	}
+
+	// Brief unfinalized partial (e.g. "Right.") must wait for ASRFinal before prefetching.
+	prBrief := newPrefetchRig(t, true, 0.6)
+	prBrief.speechStart(0)
+	prBrief.s.OnASR(provider.ASRResult{Text: "Right.", Final: false})
+	prBrief.speechEnd(clock.MsToSamples(200))
+	prBrief.run(clock.MsToSamples(400))
+	prBrief.pred.deliver(provider.TurnResult{EOUProb: 0.93, AudioProb: 0.95})
+	if prBrief.llm.calls() != 0 {
+		t.Fatalf("LLM prefetched on brief unfinalized partial: calls=%d", prBrief.llm.calls())
 	}
 }
