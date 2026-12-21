@@ -70,23 +70,35 @@ func LoadFillerDir(dir string) (*FillerManager, error) {
 		if err != nil {
 			return nil, err
 		}
-		stem := strings.TrimSuffix(name, filepath.Ext(name))
-		if strings.HasPrefix(strings.ToLower(stem), "error_") {
-			rest := stem[len("error_"):]
-			lang := "default"
-			if idx := strings.IndexByte(rest, '_'); idx > 0 {
-				lang = rest[:idx]
-			}
-			m.AddError(lang, FillerClip{Name: stem, PCM: pcm})
-			continue
+		isErr, lang, stem := parseFillerFilename(name)
+		clip := FillerClip{Name: stem, PCM: pcm}
+		if isErr {
+			m.AddError(lang, clip)
+		} else {
+			m.Add(lang, clip)
 		}
-		lang := stem
-		if idx := strings.IndexByte(stem, '_'); idx > 0 {
-			lang = stem[:idx]
-		}
-		m.Add(lang, FillerClip{Name: stem, PCM: pcm})
 	}
 	return m, nil
+}
+
+// parseFillerFilename extracts whether a WAV file is an error fallback clip
+// ("error_<lang>.wav" or "error_<lang>_<label>.wav") and its language prefix.
+func parseFillerFilename(name string) (isError bool, lang, stem string) {
+	stem = strings.TrimSuffix(name, filepath.Ext(name))
+	if strings.HasPrefix(strings.ToLower(stem), "error_") {
+		rest := stem[len("error_"):]
+		if rest == "" {
+			return true, "default", stem
+		}
+		if idx := strings.IndexByte(rest, '_'); idx > 0 {
+			return true, rest[:idx], stem
+		}
+		return true, rest, stem
+	}
+	if idx := strings.IndexByte(stem, '_'); idx > 0 {
+		return false, stem[:idx], stem
+	}
+	return false, stem, stem
 }
 
 // Add registers a pre-synthesized PCM16 filler clip for lang (e.g. "en-US",

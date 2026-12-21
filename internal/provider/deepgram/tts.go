@@ -181,15 +181,7 @@ func (g *ttsGen) readLoop() {
 	for {
 		op, data, err := g.conn.ReadMessage()
 		if err != nil {
-			if g.closed.Load() || g.ctx.Err() != nil {
-				return
-			}
-			var ce *ws.CloseError
-			if errors.As(err, &ce) && ce.Code == ws.CloseNormal && g.flushed.Load() {
-				g.sink(provider.TTSAudio{Final: true})
-				return
-			}
-			g.sink(provider.TTSAudio{Final: true, Err: fmt.Errorf("deepgram tts: %w", err)})
+			g.handleReadErr(err)
 			return
 		}
 		switch op {
@@ -204,38 +196,58 @@ func (g *ttsGen) readLoop() {
 				first = false
 			}
 		case ws.OpText:
-			var m speakServerMsg
-			if json.Unmarshal(data, &m) != nil {
-				continue
-			}
-			switch m.Type {
-			case "Flushed":
-				if g.flushed.Load() {
-					g.closeSocket()
-					if g.ctx.Err() == nil {
-						g.sink(provider.TTSAudio{Final: true})
-					}
-					return
-				}
-			case "Error":
-				detail := m.Description
-				if detail == "" {
-					detail = m.Message
-				}
-				if detail == "" {
-					detail = m.ErrMsg
-				}
-				if detail == "" {
-					detail = string(data)
-				}
-				g.closeSocket()
-				if g.ctx.Err() == nil {
-					g.sink(provider.TTSAudio{Final: true, Err: fmt.Errorf("deepgram tts: %s", detail)})
-				}
+			if g.handleTextFrame(data) {
 				return
 			}
 		}
 	}
+}
+
+func (g *ttsGen) handleReadErr(err error) {
+	if g.closed.Load() || g.ctx.Err() != nil {
+		return
+	}
+	var ce *ws.CloseError
+	if errors.As(err, &ce) && ce.Code == ws.CloseNormal && g.flushed.Load() {
+		g.sink(provider.TTSAudio{Final: true})
+		return
+	}
+	g.sink(provider.TTSAudio{Final: true, Err: fmt.Errorf("deepgram tts: %w", err)})
+}
+
+func (g *ttsGen) handleTextFrame(data []byte) (done bool) {
+	var m speakServerMsg
+	if json.Unmarshal(data, &m) != nil {
+		return false
+	}
+	switch m.Type {
+	case "Flushed":
+		if !g.flushed.Load() {
+			return false
+		}
+		g.closeSocket()
+		if g.ctx.Err() == nil {
+			g.sink(provider.TTSAudio{Final: true})
+		}
+		return true
+	case "Error":
+		g.closeSocket()
+		if g.ctx.Err() == nil {
+			g.sink(provider.TTSAudio{Final: true, Err: fmt.Errorf("deepgram tts: %s", speakErrorDetail(m, data))})
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func speakErrorDetail(m speakServerMsg, raw []byte) string {
+	for _, s := range []string{m.Description, m.Message, m.ErrMsg} {
+		if s != "" {
+			return s
+		}
+	}
+	return string(raw)
 }
 
 // decodeLinear16 converts little-endian PCM16 bytes to int16 samples, carrying

@@ -353,3 +353,26 @@ func TestTTSFailurePlaysErrorFallbackClipWithoutCountingTurn(t *testing.T) {
 		t.Fatalf("expected error_fallback_played in logs:\n%s", fr.logBuf.String())
 	}
 }
+
+func TestParseFillerFilename(t *testing.T) {
+	cases := []struct {
+		name    string
+		isError bool
+		lang    string
+		stem    string
+	}{
+		{name: "error_zh-CN.wav", isError: true, lang: "zh-CN", stem: "error_zh-CN"},
+		{name: "error_en-US_retry.wav", isError: true, lang: "en-US", stem: "error_en-US_retry"},
+		{name: "ERROR_fr.wav", isError: true, lang: "fr", stem: "ERROR_fr"},
+		{name: "error_.wav", isError: true, lang: "default", stem: "error_"},
+		{name: "zh-CN_check.wav", isError: false, lang: "zh-CN", stem: "zh-CN_check"},
+		{name: "default.wav", isError: false, lang: "default", stem: "default"},
+	}
+	for _, tc := range cases {
+		gotErr, gotLang, gotStem := parseFillerFilename(tc.name)
+		if gotErr != tc.isError || gotLang != tc.lang || gotStem != tc.stem {
+			t.Errorf("parseFillerFilename(%q) = (%v, %q, %q), want (%v, %q, %q)",
+				tc.name, gotErr, gotLang, gotStem, tc.isError, tc.lang, tc.stem)
+		}
+	}
+}
