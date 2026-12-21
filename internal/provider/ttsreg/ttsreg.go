@@ -8,6 +8,7 @@ import (
 
 	"github.com/sayhi-captain/voxflow/internal/provider"
 	"github.com/sayhi-captain/voxflow/internal/provider/cartesia"
+	"github.com/sayhi-captain/voxflow/internal/provider/deepgram"
 	"github.com/sayhi-captain/voxflow/internal/provider/openaitts"
 )
 
@@ -48,6 +49,13 @@ var specs = []Spec{
 		New: func(p Params) (Synth, error) {
 			return cartesia.New(cartesia.Config{APIKey: p.APIKey, VoiceID: p.VoiceID, Model: p.Model,
 				Version: p.Version, URL: p.URL, MaxBufferDelayMs: p.MaxBufferDelayMs})
+		},
+	},
+	{
+		Name: "deepgram", Prefix: "DEEPGRAM_TTS", KeyEnvs: []string{"DEEPGRAM_TTS_API_KEY", "DEEPGRAM_API_KEY"},
+		DefaultModel: deepgram.DefaultTTSModel, DefaultURL: deepgram.DefaultTTSURL, DefaultVoice: deepgram.DefaultTTSModel,
+		New: func(p Params) (Synth, error) {
+			return deepgram.NewTTS(deepgram.TTSConfig{APIKey: p.APIKey, Model: p.Model, Voice: p.VoiceID, URL: p.URL})
 		},
 	},
 	{
