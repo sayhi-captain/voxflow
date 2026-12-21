@@ -10,11 +10,12 @@ package vad
 
 typedef struct {
 	const OrtApi* api;
-	OrtEnv* env;
 	OrtSessionOptions* opts;
 	OrtSession* session;
 	OrtMemoryInfo* mem;
 } voxflow_silero_ctx;
+
+static OrtEnv* g_voxflow_ort_env = NULL;
 
 static char* voxflow_dup_status(const OrtApi* api, OrtStatus* st) {
 	if (!st) return NULL;
@@ -36,6 +37,14 @@ static voxflow_silero_ctx* voxflow_silero_open(const char* model_path, char** er
 		return NULL;
 	}
 
+	if (!g_voxflow_ort_env) {
+		OrtStatus* env_st = api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "voxflow_silero", &g_voxflow_ort_env);
+		if (env_st) {
+			*err_out = voxflow_dup_status(api, env_st);
+			return NULL;
+		}
+	}
+
 	voxflow_silero_ctx* ctx = (voxflow_silero_ctx*)calloc(1, sizeof(voxflow_silero_ctx));
 	if (!ctx) {
 		*err_out = strdup("calloc failed");
@@ -43,10 +52,7 @@ static voxflow_silero_ctx* voxflow_silero_open(const char* model_path, char** er
 	}
 	ctx->api = api;
 
-	OrtStatus* st = api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "voxflow_silero", &ctx->env);
-	if (st) { *err_out = voxflow_dup_status(api, st); goto fail; }
-
-	st = api->CreateSessionOptions(&ctx->opts);
+	OrtStatus* st = api->CreateSessionOptions(&ctx->opts);
 	if (st) { *err_out = voxflow_dup_status(api, st); goto fail; }
 
 	st = api->SetIntraOpNumThreads(ctx->opts, 1);
@@ -58,7 +64,7 @@ static voxflow_silero_ctx* voxflow_silero_open(const char* model_path, char** er
 	st = api->SetSessionGraphOptimizationLevel(ctx->opts, ORT_ENABLE_ALL);
 	if (st) { *err_out = voxflow_dup_status(api, st); goto fail; }
 
-	st = api->CreateSession(ctx->env, model_path, ctx->opts, &ctx->session);
+	st = api->CreateSession(g_voxflow_ort_env, model_path, ctx->opts, &ctx->session);
 	if (st) { *err_out = voxflow_dup_status(api, st); goto fail; }
 
 	st = api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &ctx->mem);
@@ -70,7 +76,6 @@ fail:
 	if (ctx->mem) api->ReleaseMemoryInfo(ctx->mem);
 	if (ctx->session) api->ReleaseSession(ctx->session);
 	if (ctx->opts) api->ReleaseSessionOptions(ctx->opts);
-	if (ctx->env) api->ReleaseEnv(ctx->env);
 	free(ctx);
 	return NULL;
 }
@@ -133,16 +138,6 @@ cleanup:
 	if (in_tensor) api->ReleaseValue(in_tensor);
 	return err;
 }
-
-static void voxflow_silero_close(voxflow_silero_ctx* ctx) {
-	if (!ctx) return;
-	const OrtApi* api = ctx->api;
-	if (ctx->mem) api->ReleaseMemoryInfo(ctx->mem);
-	if (ctx->session) api->ReleaseSession(ctx->session);
-	if (ctx->opts) api->ReleaseSessionOptions(ctx->opts);
-	if (ctx->env) api->ReleaseEnv(ctx->env);
-	free(ctx);
-}
 */
 import "C"
 
@@ -150,7 +145,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -158,9 +155,22 @@ func init() {
 	RegisterSileroRunner(newONNXSileroRunner)
 }
 
-type onnxSileroRunner struct {
+type onnxSileroShared struct {
 	mu  sync.Mutex
 	ctx *C.voxflow_silero_ctx
+}
+
+var (
+	sileroCacheMu sync.Mutex
+	sileroCache   = map[string]*onnxSileroShared{}
+)
+
+// onnxSileroRunner is a lightweight per-call handle to a process-wide cached
+// ONNX Runtime session (OrtEnv is a process singleton and Silero's LSTM state
+// is supplied externally per call, so sessions are safely reused across calls).
+type onnxSileroRunner struct {
+	shared *onnxSileroShared
+	closed atomic.Bool
 }
 
 func newONNXSileroRunner(modelPath string) (SileroRunner, error) {
@@ -170,7 +180,18 @@ func newONNXSileroRunner(modelPath string) (SileroRunner, error) {
 	if _, err := os.Stat(modelPath); err != nil {
 		return nil, fmt.Errorf("silero_onnx: model file %q: %w", modelPath, err)
 	}
-	cPath := C.CString(modelPath)
+	key := modelPath
+	if abs, err := filepath.Abs(modelPath); err == nil {
+		key = abs
+	}
+
+	sileroCacheMu.Lock()
+	defer sileroCacheMu.Unlock()
+	if shared, ok := sileroCache[key]; ok {
+		return &onnxSileroRunner{shared: shared}, nil
+	}
+
+	cPath := C.CString(key)
 	defer C.free(unsafe.Pointer(cPath))
 
 	var cErr *C.char
@@ -183,7 +204,9 @@ func newONNXSileroRunner(modelPath string) (SileroRunner, error) {
 		}
 		return nil, fmt.Errorf("silero_onnx: open session: %s", msg)
 	}
-	return &onnxSileroRunner{ctx: ctx}, nil
+	shared := &onnxSileroShared{ctx: ctx}
+	sileroCache[key] = shared
+	return &onnxSileroRunner{shared: shared}, nil
 }
 
 func (r *onnxSileroRunner) RunStep(input []float32, state []float32) (float32, error) {
@@ -193,16 +216,19 @@ func (r *onnxSileroRunner) RunStep(input []float32, state []float32) (float32, e
 	if len(state) != sileroStateLen {
 		return 0, fmt.Errorf("silero_onnx: state len %d, want %d", len(state), sileroStateLen)
 	}
+	if r.closed.Load() || r.shared == nil {
+		return 0, errors.New("silero_onnx: runner closed")
+	}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.ctx == nil {
+	r.shared.mu.Lock()
+	defer r.shared.mu.Unlock()
+	if r.shared.ctx == nil {
 		return 0, errors.New("silero_onnx: runner closed")
 	}
 
 	var prob C.float
 	cErr := C.voxflow_silero_step(
-		r.ctx,
+		r.shared.ctx,
 		(*C.float)(unsafe.Pointer(&input[0])),
 		(*C.float)(unsafe.Pointer(&state[0])),
 		&prob,
@@ -216,11 +242,6 @@ func (r *onnxSileroRunner) RunStep(input []float32, state []float32) (float32, e
 }
 
 func (r *onnxSileroRunner) Close() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.ctx != nil {
-		C.voxflow_silero_close(r.ctx)
-		r.ctx = nil
-	}
+	r.closed.Store(true)
 	return nil
 }

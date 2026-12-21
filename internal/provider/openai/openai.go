@@ -108,7 +108,7 @@ func New(cfg Config) (*LLM, error) {
 		cfg.BaseURL = DefaultBaseURL
 	}
 	if cfg.Client == nil {
-		cfg.Client = http.DefaultClient
+		cfg.Client = defaultHTTPClient()
 	}
 	tc := NewThinkingController(
 		WithProvider(cfg.Provider),
@@ -116,6 +116,20 @@ func New(cfg Config) (*LLM, error) {
 		WithExtraBody(cfg.ExtraBody),
 	)
 	return &LLM{cfg: cfg, thinking: tc}, nil
+}
+
+// defaultHTTPClient returns a dedicated *http.Client with a larger per-host
+// idle keep-alive pool than http.DefaultTransport (which defaults to 2) so
+// concurrent calls reuse TLS connections to the same LLM endpoint.
+func defaultHTTPClient() *http.Client {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr := base.Clone()
+		tr.MaxIdleConns = 64
+		tr.MaxIdleConnsPerHost = 32
+		tr.IdleConnTimeout = 90 * time.Second
+		return &http.Client{Transport: tr}
+	}
+	return http.DefaultClient
 }
 
 // Dialect returns the resolved upstream protocol dialect.

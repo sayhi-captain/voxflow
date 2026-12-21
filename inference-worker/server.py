@@ -330,13 +330,13 @@ class SmartTurnONNXPredictor(BasePredictor):
     name = "smart-turn-onnx"
     license_note = "see model card"
 
-    def __init__(self, model_path: str, output_logits: Optional[bool] = None, parallel_models: int = 1) -> None:
+    def __init__(self, model_path: str, output_logits: Optional[bool] = None, parallel_models: int = 1, workers: int = 1) -> None:
         import numpy as np  # type: ignore
         import onnxruntime as ort  # type: ignore
 
         self._np = np
         sess_opts = ort.SessionOptions()
-        sess_opts.intra_op_num_threads = _resolve_threads("SMART_TURN_THREADS", parallel_models=parallel_models)
+        sess_opts.intra_op_num_threads = _resolve_threads("SMART_TURN_THREADS", parallel_models=parallel_models, workers=workers)
         sess_opts.inter_op_num_threads = 1
         self._sess = ort.InferenceSession(model_path, sess_options=sess_opts, providers=["CPUExecutionProvider"])
         inp0 = self._sess.get_inputs()[0]
@@ -519,7 +519,7 @@ class TextEOUONNXPredictor(BasePredictor):
     name = "livekit-turn-detector-onnx"
     license_note = "LiveKit Model License"
 
-    def __init__(self, model_dir: str, parallel_models: int = 1) -> None:
+    def __init__(self, model_dir: str, parallel_models: int = 1, workers: int = 1) -> None:
         import numpy as np  # type: ignore
         import onnxruntime as ort  # type: ignore
         from tokenizers import Tokenizer  # type: ignore
@@ -559,7 +559,7 @@ class TextEOUONNXPredictor(BasePredictor):
         self.languages = sorted(self._lang_thresholds.keys())
 
         sess_opts = ort.SessionOptions()
-        sess_opts.intra_op_num_threads = _resolve_threads("TEXT_EOU_THREADS", parallel_models=parallel_models)
+        sess_opts.intra_op_num_threads = _resolve_threads("TEXT_EOU_THREADS", parallel_models=parallel_models, workers=workers)
         sess_opts.inter_op_num_threads = 1
         self._sess = ort.InferenceSession(model_path, sess_options=sess_opts, providers=["CPUExecutionProvider"])
         self._input_names = [inp.name for inp in self._sess.get_inputs()]
@@ -818,7 +818,7 @@ class ONNXBackchannelClassifier(BaseBackchannelClassifier):
     name = "voxflow-bc-onnx"
     license_note = "see model card"
 
-    def __init__(self, model_dir: str, parallel_models: int = 1) -> None:
+    def __init__(self, model_dir: str, parallel_models: int = 1, workers: int = 1) -> None:
         import numpy as np  # type: ignore
         import onnxruntime as ort  # type: ignore
         from tokenizers import Tokenizer  # type: ignore
@@ -838,7 +838,7 @@ class ONNXBackchannelClassifier(BaseBackchannelClassifier):
         tok = Tokenizer.from_file(tok_path)
         self._tokenizer = tok.compile() if hasattr(tok, "compile") else tok
         sess_opts = ort.SessionOptions()
-        sess_opts.intra_op_num_threads = _resolve_threads("BACKCHANNEL_THREADS", parallel_models=parallel_models)
+        sess_opts.intra_op_num_threads = _resolve_threads("BACKCHANNEL_THREADS", parallel_models=parallel_models, workers=workers)
         sess_opts.inter_op_num_threads = 1
         self._sess = ort.InferenceSession(model_path, sess_options=sess_opts, providers=["CPUExecutionProvider"])
         self._input_names = [inp.name for inp in self._sess.get_inputs()]
@@ -885,7 +885,7 @@ class ONNXBackchannelClassifier(BaseBackchannelClassifier):
 HeuristicBackchannelClassifier = UniversalBackchannelClassifier
 
 
-def build_predictor() -> BasePredictor:
+def build_predictor(workers: int = 1) -> BasePredictor:
     backend = os.environ.get("INFER_BACKEND", "heuristic").strip().lower()
     model_path = os.environ.get("SMART_TURN_MODEL_PATH", "").strip()
     explicit_text_dir = os.environ.get("TEXT_EOU_MODEL_DIR", "").strip()
@@ -907,23 +907,23 @@ def build_predictor() -> BasePredictor:
     if backend == "smart_turn_onnx" or (backend == "auto" and model_path and os.path.isfile(model_path)):
         if not model_path or not os.path.isfile(model_path):
             raise RuntimeError(f"SMART_TURN_MODEL_PATH not found: {model_path!r}")
-        audio_pred = SmartTurnONNXPredictor(model_path, parallel_models=parallel_models)
+        audio_pred = SmartTurnONNXPredictor(model_path, parallel_models=parallel_models, workers=workers)
     else:
         audio_pred = HeuristicPredictor()
 
     if has_text_model:
-        text_pred = TextEOUONNXPredictor(text_dir, parallel_models=parallel_models)
+        text_pred = TextEOUONNXPredictor(text_dir, parallel_models=parallel_models, workers=workers)
         return HybridEOUPredictor(audio_pred, text_pred)
     return audio_pred
 
 
-def build_backchannel_classifier() -> BaseBackchannelClassifier:
+def build_backchannel_classifier(workers: int = 1) -> BaseBackchannelClassifier:
     bc_dir = _discover_model_dir(
         os.environ.get("BACKCHANNEL_MODEL_DIR", ""),
         candidates=("/models/backchannel", "models/backchannel"),
     )
     if bc_dir and os.path.isdir(bc_dir):
-        return ONNXBackchannelClassifier(bc_dir)
+        return ONNXBackchannelClassifier(bc_dir, workers=workers)
     return UniversalBackchannelClassifier()
 
 
@@ -1330,8 +1330,8 @@ def _serve_single_process(
     worker_id: int = 0,
     total_workers: int = 1,
 ) -> int:
-    predictor = build_predictor()
-    bc_classifier = build_backchannel_classifier()
+    predictor = build_predictor(workers=total_workers)
+    bc_classifier = build_backchannel_classifier(workers=total_workers)
     state = WorkerState(predictor, bc_classifier)
     handler_cls = make_handler(state)
     tag = f"[infer-worker:{worker_id}]" if total_workers > 1 else "[infer-worker]"
