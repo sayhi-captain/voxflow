@@ -3,5 +3,5 @@ package web
 
 import "embed"
 
-//go:embed index.html app.css app.js mic-worklet.js player-worklet.js pcm.js
+//go:embed index.html app.css app.js waveform.js transport.js mic-worklet.js player-worklet.js pcm.js
 var FS embed.FS
