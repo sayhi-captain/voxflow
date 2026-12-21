@@ -23,6 +23,23 @@ baselines.
 
 ## Overall Architecture
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/architecture-light.svg">
+    <img alt="voxflow Overall Architecture" src="./docs/assets/architecture-light.svg" width="100%">
+  </picture>
+</p>
+
+**How the full-duplex loop works at a glance:**
+
+- **Listen & Detect Turn End (`01 → 02 → 03`)**: Incoming audio passes through echo gating and in-process Silero VAD into streaming ASR; the core arbiter queries the Python inference worker over zero-Base64 binary UDS, fusing acoustic prosody and semantic completeness to avoid premature interruptions on slow speakers or dictated numbers.
+- **Interrupt Without False Triggers (`03 ↔ 05 → 01`)**: Sustained speech during AI playout immediately ducks output volume (`duck`); backchannels or noise resume cleanly (`resume`), while real interruptions flush playback (`flush`), cancel upstream generation, and truncate conversation history by word-level spoken progress.
+- **Smooth Out Upstream Jitter (`03 → 04 → 01`)**: Side-effect-free speculative LLM prefetch, `0 ms` pre-cached PCM fillers, and a hashed-wheel audio pacer decouple perceived responsiveness from upstream ASR / LLM / TTS latency spikes.
+
+<details>
+<summary>Expand detailed component &amp; signal-flow diagram (Developer View)</summary>
+
 ```mermaid
 flowchart TB
     subgraph Client["Client & Telephony Ingress"]
@@ -80,6 +97,8 @@ flowchart TB
     Pacer -->|"20ms Paced PCM"| Spk
     Pacer -.->|"Ref Energy"| EchoGate
 ```
+
+</details>
 
 ### Core Mechanisms
 

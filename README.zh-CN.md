@@ -20,6 +20,23 @@
 
 ## 整体架构
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/architecture-zh-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/architecture-zh-light.svg">
+    <img alt="voxflow 整体架构图" src="./docs/assets/architecture-zh-light.svg" width="100%">
+  </picture>
+</p>
+
+**一图读懂全双工通话闭环：**
+
+- **听清并判断说完没（`01 → 02 → 03`）**：客户端音频经回声门控与进程内 Silero VAD 过滤后进入流式 ASR；核心仲裁通过本地二进制 UDS 并行调用 Python 推理 Worker，结合声音停顿韵律与语义完整度动态决定何时接话，避免慢语速或报号时误抢话。
+- **随时打断不误伤（`03 ↔ 05 → 01`）**：AI 播报期间若检测到持续人声，先下发 `duck` 轻柔压低音量；若判定为“嗯/对”等附和词则 `resume` 无缝续播，若确认为真实打断则立刻 `flush` 停播、取消上游生成并按词级播报进度截断历史上下文。
+- **削平外部接口抖动（`03 → 04 → 01`）**：通过严格零副作用的推测式 LLM 预取、`0 ms` 预缓存填充语与匀速哈希时间轮播控，将上游 ASR / LLM / TTS 的网络抖动与用户体感彻底解耦。
+
+<details>
+<summary>展开详细模块与内部信号流图（开发者视图）</summary>
+
 ```mermaid
 flowchart TB
     subgraph Client["客户端与电话网入口"]
@@ -77,6 +94,8 @@ flowchart TB
     Pacer -->|"20ms 匀速 PCM 帧"| Spk
     Pacer -.->|"参考播报能量"| EchoGate
 ```
+
+</details>
 
 ### 核心机制
 

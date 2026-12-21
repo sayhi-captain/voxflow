@@ -1,0 +1,177 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 616" width="1120" height="616" role="img" aria-label="voxflow 详细整体架构图（浅色版）">
+  <defs>
+    <marker id="arr-main-zh-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5" fill="none" stroke="#24292f" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arr-accent-zh-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5" fill="none" stroke="#0969da" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arr-uds-zh-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5" fill="none" stroke="#6e7781" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+    .zone-label { font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em; fill: #59636e; }
+    .zone-sub { font-size: 10px; font-weight: 400; fill: #6e7781; }
+    .eyebrow { font-size: 9.5px; font-weight: 600; letter-spacing: 0.05em; fill: #6e7781; }
+    .eyebrow-accent { font-size: 9.5px; font-weight: 600; letter-spacing: 0.05em; fill: #0969da; }
+    .title { font-size: 13.5px; font-weight: 600; fill: #1f2328; }
+    .sub { font-size: 11px; font-weight: 400; fill: #59636e; }
+    .edge-lbl { font-size: 10px; font-weight: 500; fill: #59636e; }
+    .pill-txt { font-size: 10.5px; font-weight: 500; fill: #59636e; }
+    .pill-accent-txt { font-size: 10.5px; font-weight: 500; fill: #0969da; }
+  </style>
+
+  <!-- Zone 1: Client & Telephony -->
+  <rect x="20" y="20" width="210" height="576" rx="18" fill="#f6f8fa" fill-opacity="0.45" stroke="#d0d7de" stroke-width="1.25" stroke-dasharray="5 5"/>
+  <text class="mono zone-label" x="36" y="42">01 · 客户端与电话网</text>
+
+  <!-- Zone 2: Go Realtime Kernel -->
+  <rect x="276" y="20" width="548" height="576" rx="18" fill="#f6f8fa" fill-opacity="0.55" stroke="#d0d7de" stroke-width="1.25" stroke-dasharray="5 5"/>
+  <text class="mono zone-label" x="296" y="42">GO 实时编排内核 (voxflow-server)</text>
+
+  <!-- Zone 3: Python Multi-Process Worker -->
+  <rect x="874" y="132" width="226" height="356" rx="18" fill="#f6f8fa" fill-opacity="0.55" stroke="#8c959f" stroke-width="1.25" stroke-dasharray="5 5"/>
+  <text class="mono zone-label" x="890" y="154">05 · PYTHON 推理 WORKER</text>
+  <text class="sans zone-sub" x="890" y="170">多进程 HTTP/1.1 零 Base64 UDS</text>
+
+  <!-- Connectors -->
+  <!-- 1A -> 2A Audio In -->
+  <line x1="216" y1="130" x2="288" y2="130" stroke="#24292f" stroke-width="1.5" stroke-linecap="round" marker-end="url(#arr-main-zh-light)"/>
+  <text class="sans edge-lbl" x="252" y="120" text-anchor="middle">上行音频</text>
+
+  <!-- 2A -> 2B PCM -->
+  <line x1="536" y1="130" x2="558" y2="130" stroke="#24292f" stroke-width="1.5" stroke-linecap="round" marker-end="url(#arr-main-zh-light)"/>
+
+  <!-- 2A -> 3A VAD Events -->
+  <line x1="415" y1="202" x2="415" y2="230" stroke="#24292f" stroke-width="1.5" stroke-linecap="round" marker-end="url(#arr-main-zh-light)"/>
+  <text class="sans edge-lbl" x="424" y="220">VAD 事件</text>
+
+  <!-- 2B -> 3B ASR Text + Conf -->
+  <line x1="685" y1="202" x2="685" y2="230" stroke="#24292f" stroke-width="1.5" stroke-linecap="round" marker-end="url(#arr-main-zh-light)"/>
+  <text class="sans edge-lbl" x="694" y="220">文本 + 置信度</text>
+
+  <!-- 3A <-> 3B Arbiter Sync -->
+  <line x1="540" y1="310" x2="560" y2="310" stroke="#0969da" stroke-width="1.5" stroke-linecap="round" marker-start="url(#arr-accent-zh-light)" marker-end="url(#arr-accent-zh-light)"/>
+
+  <!-- 3B <-> Worker Binary UDS -->
+  <line x1="810" y1="310" x2="870" y2="310" stroke="#6e7781" stroke-width="1.5" stroke-dasharray="4 4" stroke-linecap="round" marker-start="url(#arr-uds-zh-light)" marker-end="url(#arr-uds-zh-light)"/>
+  <text class="mono edge-lbl" x="840" y="298" text-anchor="middle">UDS</text>
+
+  <!-- 3B -> 4A Commit / Prefetch / Cancel -->
+  <line x1="685" y1="384" x2="685" y2="412" stroke="#24292f" stroke-width="1.5" stroke-linecap="round" marker-end="url(#arr-main-zh-light)"/>
+  <text class="sans edge-lbl" x="694" y="402">提交 / 预取 / 取消</text>
+
+  <!-- 4A -> 4B Token / Filler -->
+  <line x1="564" y1="498" x2="542" y2="498" stroke="#24292f" stroke-width="1.5" stroke-linecap="round" marker-end="url(#arr-main-zh-light)"/>
+
+  <!-- 4B <-> 1B Paced Audio + Barge Control + Ack -->
+  <line x1="294" y1="498" x2="222" y2="498" stroke="#0969da" stroke-width="1.6" stroke-linecap="round" marker-start="url(#arr-accent-zh-light)" marker-end="url(#arr-accent-zh-light)"/>
+  <text class="sans pill-accent-txt" x="256" y="486" text-anchor="middle">PCM / 播控</text>
+  <text class="mono edge-lbl" x="256" y="514" text-anchor="middle">Ack</text>
+
+  <!-- 1B -> 1A Browser AEC3 Reference -->
+  <line x1="125" y1="418" x2="125" y2="208" stroke="#6e7781" stroke-width="1.3" stroke-dasharray="4 4" stroke-linecap="round" marker-end="url(#arr-uds-zh-light)"/>
+  <rect x="65" y="299" width="120" height="22" rx="11" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+  <text class="sans pill-txt" x="125" y="310" text-anchor="middle" dominant-baseline="central">AEC3 声学回声参考</text>
+
+  <!-- Card 1A: Audio Ingress -->
+  <rect x="34" y="58" width="182" height="144" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
+  <text class="mono eyebrow" x="48" y="78">01A · 音频上行入口</text>
+  <text class="sans title" x="48" y="99">多端音频接入</text>
+  <text class="sans sub" x="48" y="121">• Pion WebRTC Opus 20ms</text>
+  <text class="sans sub" x="48" y="139">• RTCP/NACK · 12s 宽限</text>
+  <text class="sans sub" x="48" y="157">• WebSocket 16kHz FIR</text>
+  <text class="sans sub" x="48" y="175">• 8kHz G.711 (Twilio)</text>
+
+  <!-- Card 1B: Playout & AEC3 -->
+  <rect x="34" y="418" width="182" height="160" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
+  <text class="mono eyebrow" x="48" y="438">01B · 音频播控出口</text>
+  <text class="sans title" x="48" y="459">播报与客户端控制</text>
+  <text class="sans sub" x="48" y="481">• WebRTC 远端音轨</text>
+  <text class="sans sub" x="48" y="499">• AudioWorklet 播放器</text>
+  <text class="sans sub" x="48" y="517">• 浏览器原生 AEC3</text>
+  <text class="sans sub" x="48" y="535">• duck / resume / 10ms淡出</text>
+  <text class="sans sub" x="48" y="553">• PlayoutAck 进度回执</text>
+
+  <!-- Card 2A: Acoustic Frontend & EchoGate -->
+  <rect x="294" y="58" width="242" height="144" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
+  <text class="mono eyebrow" x="310" y="78">02A · 声学前端</text>
+  <text class="sans title" x="310" y="99">回声门控与进程内 VAD</text>
+  <text class="sans sub" x="310" y="121">• 32ms 重分帧 + 16s PCM 环形缓冲</text>
+  <text class="sans sub" x="310" y="139">• SNR 自适应 EchoGate (底噪/参考比)</text>
+  <text class="sans sub" x="310" y="157">• Silero VAD v5 (CGO ONNX 有界池)</text>
+  <text class="sans sub" x="310" y="175">• 零 CGO Energy VAD 自动兜底</text>
+
+  <!-- Card 2B: Streaming ASR -->
+  <rect x="564" y="58" width="242" height="144" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
+  <text class="mono eyebrow" x="580" y="78">02B · 弹性 ASR</text>
+  <text class="sans title" x="580" y="99">流式识别与高可用</text>
+  <text class="sans sub" x="580" y="121">• Gladia / Deepgram nova-3</text>
+  <text class="sans sub" x="580" y="139">• Partial / Final + 置信度 + 语种</text>
+  <text class="sans sub" x="580" y="157">• asrRing 音频重放 (断线无损重连)</text>
+  <text class="sans sub" x="580" y="175">• 主备 ASR Provider 自动切换</text>
+
+  <!-- Card 3A: EOU Arbiter (Focal) -->
+  <rect x="294" y="236" width="242" height="148" rx="12" fill="#edf5ff" stroke="#0969da" stroke-width="1.6"/>
+  <text class="mono eyebrow-accent" x="310" y="256">03A · 轮次判停 (EOU)</text>
+  <text class="sans title" x="310" y="277">动态概率判停仲裁</text>
+  <text class="sans sub" x="310" y="298">• dynamic_prob: eou_prob → W(p)</text>
+  <text class="sans sub" x="310" y="316">• 450ms 音文同步屏障 (缓存 audio)</text>
+  <text class="sans sub" x="310" y="334">• 尾随数字延长 (w_max_digit_ms)</text>
+  <text class="sans sub" x="310" y="352">• SessionAdapter 会话内在线自适应</text>
+  <text class="sans sub" x="310" y="370">• 连续响应度旋钮 [0.0 – 1.0]</text>
+
+  <!-- Card 3B: Barge-in & Session (Focal) -->
+  <rect x="564" y="236" width="242" height="148" rx="12" fill="#edf5ff" stroke="#0969da" stroke-width="1.6"/>
+  <text class="mono eyebrow-accent" x="580" y="256">03B · 全双工打断与会话</text>
+  <text class="sans title" x="580" y="277">两阶段打断与状态机</text>
+  <text class="sans sub" x="580" y="298">• Stage 1: OnsetGate → duck 软暂停</text>
+  <text class="sans sub" x="580" y="316">• Stage 2: 逃生词 / BC (≤80ms) / DLong</text>
+  <text class="sans sub" x="580" y="334">• 附和词 resume | 真打断 flush 取消</text>
+  <text class="sans sub" x="580" y="352">• 词级时间戳 + PlayoutAck 截断历史</text>
+  <text class="sans sub" x="580" y="370">• slog 结构化遥测 + Prometheus</text>
+
+  <!-- Card 4B: Chunker, TTS & Pacer (Left Bottom) -->
+  <rect x="294" y="418" width="242" height="160" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
+  <text class="mono eyebrow" x="310" y="438">04B · 语音合成与播控</text>
+  <text class="sans title" x="310" y="459">分句 · TTS 与匀速时间轮</text>
+  <text class="sans sub" x="310" y="481">• 全 Unicode 首子句流式分句器</text>
+  <text class="sans sub" x="310" y="499">• Cartesia Sonic-3 (词级时间戳)</text>
+  <text class="sans sub" x="310" y="517">• max_buffer_delay_ms 低延迟调优</text>
+  <text class="sans sub" x="310" y="535">• 空闲挂起哈希时间轮 Pacer (20ms)</text>
+  <text class="sans sub" x="310" y="553">• 播报参考能量回传 → EchoGate</text>
+
+  <!-- Card 4A: Speculative Prefetch & LLM (Right Bottom) -->
+  <rect x="564" y="418" width="242" height="160" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
+  <text class="mono eyebrow" x="580" y="438">04A · 低延迟生成管线</text>
+  <text class="sans title" x="580" y="459">推测预取 · LLM 与填充语</text>
+  <text class="sans sub" x="580" y="481">• 推测预取 (eou_prob ≥ 0.60 零副作用)</text>
+  <text class="sans sub" x="580" y="499">• 标点不敏感命中晋升 / 分歧取消</text>
+  <text class="sans sub" x="580" y="517">• 流式 LLM (thinking 方言 + 400 回退)</text>
+  <text class="sans sub" x="580" y="535">• 可打断工具调用 + 同步回滚审计</text>
+  <text class="sans sub" x="580" y="553">• 0ms 预缓存 PCM 填充语 (长尾垫音)</text>
+
+  <!-- Card 5A: Smart Turn -->
+  <rect x="888" y="188" width="198" height="86" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
+  <text class="mono eyebrow" x="902" y="207">ACOUSTIC EOU</text>
+  <text class="sans title" x="902" y="227">Smart Turn v3.2</text>
+  <text class="sans sub" x="902" y="246">• int8 ONNX (8.3MB · 23 语种)</text>
+  <text class="sans sub" x="902" y="263">• 声学停顿韵律 audio_prob</text>
+
+  <!-- Card 5B: LiveKit Turn Detector -->
+  <rect x="888" y="286" width="198" height="86" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
+  <text class="mono eyebrow" x="902" y="305">SEMANTIC EOU</text>
+  <text class="sans title" x="902" y="325">LiveKit Turn Detector</text>
+  <text class="sans sub" x="902" y="344">• v0.4.1-intl INT8 (14 语种)</text>
+  <text class="sans sub" x="902" y="361">• text_prob 按置信度动态融合</text>
+
+  <!-- Card 5C: Backchannel Classifier -->
+  <rect x="888" y="384" width="198" height="86" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
+  <text class="mono eyebrow" x="902" y="403">BARGE-IN CLASSIFIER</text>
+  <text class="sans title" x="902" y="423">附和词分类器</text>
+  <text class="sans sub" x="902" y="442">• ≤80ms · 语言无关声学/结构</text>
+  <text class="sans sub" x="902" y="459">• 支持可插拔多语言 ONNX</text>
+</svg>
