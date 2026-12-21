@@ -45,7 +45,7 @@ func (a BargeAction) String() string {
 }
 
 // BargeConfig configures the two-stage barge-in arbiter and echo gate
-// (docs/phase2-barge-in-design.md sections 4.1 & 4.2).
+// (docs/barge-in-design.md sections 4.1 & 4.2).
 type BargeConfig struct {
 	Strategy               string
 	OnsetGateMs            int

@@ -1,19 +1,21 @@
-# VoxFlow Architecture Roadmap v3 (P0 / P1 / P2)
+# voxflow Architecture Roadmap (P0 / P1 / P2)
 
-> **Status**: P0, P1, and Universal Multilingual Engine Refactoring Completed (G1 / G2 / G2-CS Verified)  
-> **Scope**: Zero-hardcoding multilingual full-duplex engine, low-latency speculative execution & word-aligned truncation, interruptible tool calling, binary UDS inference & horizontal observability, telephony ingress, and deferred infra triggers.
+<p align="center">
+  <strong>English</strong> | <a href="./roadmap.zh-CN.md">简体中文</a>
+</p>
 
----
+> **Status**: P0, P1, and Universal Multilingual Engine + Production Hardening Completed (G1 / G2 / G2-CS / G2-ML / G3 Verified)  
+> **Scope**: Zero-hardcoding multilingual full-duplex engine, low-latency speculative execution & word-aligned truncation, interruptible tool calling with synchronous side-effect rollback auditing, HTTP/1.1 binary UDS inference & authenticated observability, telephony ingress, and deferred infra triggers.
 
 ## 1. Baseline & Strategic Context
 
-VoxFlow has completed its core full-duplex verification kernel (Phases 0–2 and partial Phase 4):
+voxflow has completed its core full-duplex verification kernel (Phases 0–5):
 
 | Capability | Current Verified State |
 | :--- | :--- |
-| **Acoustic & Semantic EOU (G1)** | In-process Silero VAD v5 (CGO ONNX) + Smart Turn v3.2 int8 ONNX (23 langs) + LiveKit Turn Detector `v0.4.1-intl` (14 langs) with **ASR-confidence & language-support dynamic fusion** over **zero-Base64 binary UDS** (`/v1/predict_turn_bin`) + language-agnostic `SessionAdapter`. **G1 PASS**: PIR `-67.9%` vs. `fixed-500ms`, Response Gap P50 `-64.0 ms`. |
-| **Full-Duplex Barge-in (G2 / G2-CS / G2-ML)** | Two-stage `Speaking -> InterruptPending (duck) -> Speaking (resume) / Listening (flush)` with **SNR-adaptive `EchoGate`**, zero-hardcoding `UniversalBackchannelClassifier` + pluggable **`ONNXBackchannelClassifier`** (`BACKCHANNEL_MODEL_DIR`), optional `EscapeMatcher` domain hook, **Cartesia word-level timestamp truncation** (`add_timestamps: true`), and Pion WebRTC (Opus 20 ms + AEC3). **G2, G2-CS & G2-ML (JA/KO/ES/FR/DE/AR/TH + code-switching) PASS**. |
-| **Low-Latency & Agentic Runtime (P0 + P1)** | Punctuation-insensitive side-effect-free speculative LLM prefetch (`prefetch.go`), `VOXFLOW_FILLER_DIR` pre-cached WAV fillers (`filler.go`), interruptible tool calling (`tools.go` + deterministic **G3 tool-cancel eval gate**; `cmd/server` tool registry wiring TBD), continuous `VOXFLOW_RESPONSIVENESS` `[0.0, 1.0]` control, unified declarative **`internal/lang`** Unicode script & BCP-47 package, zero-config auto-defaults (CPU-derived `MaxCalls`, Silero/Text-EOU/Backchannel model auto-discovery, median EOU threshold fallback), multi-process `inference-worker` + **live end-to-end Prometheus `/metrics`** (`PromRegistry.ObserveEvent` + `ToolCallStarted`), and 8 kHz G.711 / Twilio Media Streams adapter library (`internal/telephony/twilio.go`; HTTP route mounting TBD). |
+| **Acoustic & Semantic EOU (G1)** | In-process Silero VAD v5 (CGO ONNX **bounded session pool**) + Smart Turn v3.2 int8 ONNX (23 langs) + LiveKit Turn Detector `v0.4.1-intl` (14 langs) with **ASR-confidence & language-support dynamic fusion** over **HTTP/1.1 keep-alive zero-Base64 binary UDS** (`/v1/predict_turn_bin`, `0660` default permissions, per-session ORT locks & immutable `PredictResult`) + language-agnostic `SessionAdapter`. **G1 PASS**: PIR `-67.9%` vs. `fixed-500ms`, Response Gap P50 `-64.0 ms`. |
+| **Full-Duplex Barge-in (G2 / G2-CS / G2-ML)** | Two-stage `Speaking -> InterruptPending (duck) -> Speaking (resume) / Listening (flush)` with **SNR-adaptive `EchoGate`**, zero-hardcoding `UniversalBackchannelClassifier` + pluggable **`ONNXBackchannelClassifier`** (`BACKCHANNEL_MODEL_DIR`), optional `EscapeMatcher` domain hook, **Cartesia word-level timestamp truncation** (`add_timestamps: true`), and Pion WebRTC (Opus 20 ms + RTCP/NACK interceptors + serialized ICE restart + 12 s transient disconnect grace + browser AEC3) with modular ES client (`web/{app,waveform,transport}.js`). **G2, G2-CS & G2-ML (JA/KO/ES/FR/DE/AR/TH + code-switching) PASS**. |
+| **Low-Latency & Agentic Runtime (P0 + P1)** | Punctuation-insensitive side-effect-free speculative LLM prefetch (`prefetch.go`, auto-skipped when tools are configured), `VOXFLOW_FILLER_DIR` pre-cached WAV fillers (`filler.go`), interruptible tool calling (`tools.go` with synchronous side-effect rollback auditing + deterministic **G3 tool-cancel eval gate**), continuous `VOXFLOW_RESPONSIVENESS` `[0.0, 1.0]` control, unified declarative **`internal/lang`** Unicode script & BCP-47 package, idle-parked hashed-wheel pacer with bounded catch-up, multi-process `inference-worker` + **authenticated Prometheus `/metrics`** (`Authorization: Bearer` / `?token=`), and 8 kHz G.711 / Twilio Media Streams adapter (`internal/telephony/twilio.go`). |
 
 ### Why Roadmap v3?
 
@@ -23,20 +25,18 @@ Industry benchmarks from 2025–2026 production voice systems (LiveKit Agents v1
 2. **Production agents must act, scale, and answer phones**: Moving from conversational demos to production customer-support/ops agents requires **interruptible function calling**, **multi-process inference + Prometheus metrics**, and **8 kHz G.711 telephony ingress** (Twilio Media Streams / SIP).
 3. **Avoid premature ML/infra complexity**: Heavy server-side noise suppression, GPU/Triton dynamic batching, and ONNX backchannel classifiers carry real operational cost and latency budgets. They should be gated behind explicit quantitative production triggers rather than built speculatively.
 
----
-
 ## 2. Roadmap Overview
 
 ```mermaid
 flowchart LR
-    subgraph P0["P0: Low-Latency & Bilingual Quality (Immediate)"]
+    subgraph P0["P0: Low-Latency & Bilingual Quality (Completed)"]
         P0A["LLM-Only Speculative Prefetch\n(Side-Effect-Free)"]
         P0B["Pre-Cached PCM Fillers\n(0 ms TTFA Tail Masking)"]
         P0C["Cartesia & Chunker Tuning\n(max_buffer_delay_ms + CJK/EN)"]
         P0D["ZH/EN Code-Switching\nDuplex Eval (G2-CS)"]
     end
 
-    subgraph P1["P1: Agentic Capability, Scale & Telephony"]
+    subgraph P1["P1: Agentic Capability, Scale & Telephony (Completed)"]
         P1A["Interruptible Tool Calling\n(OpenAI SSE + genCtx Cancel)"]
         P1B["Multi-Process inference-worker\n+ Prometheus /metrics"]
         P1C["8 kHz G.711 Resampler +\nTwilio Media Streams Adapter"]
@@ -58,11 +58,9 @@ flowchart LR
     P0D --> P2C
 ```
 
----
-
 ## 3. P0: Perceived Latency & ZH/EN Code-Switching Quality
 
-P0 targets the highest-ROI latency and bilingual reliability wins inside the existing Go kernel and eval harness, preserving zero external Go dependencies.
+P0 delivers the highest-ROI latency and bilingual reliability wins inside the existing Go kernel and eval harness, preserving zero external Go dependencies in the core runtime.
 
 ### 3.1 LLM-Only Speculative Prefetch (Strictly Side-Effect-Free)
 
@@ -108,11 +106,9 @@ P0 targets the highest-ROI latency and bilingual reliability wins inside the exi
     4. Mixed ZH/EN streaming chunker boundary, zero-text-loss, and first-chunk rune/word latency checks.
   - Enforces the full **G2 Gate**: `Interruption Recall >= 90%`, `FBR <= 10%` (`>= 60%` relative reduction vs. `vad_only`), `Time-to-Stop P50 <= 200 ms / P95 <= 300 ms`, `False-Interrupt Resume >= 85%`.
 
----
-
 ## 4. P1: Agentic Tool Calling, Horizontal Scale & Telephony
 
-P1 bridges VoxFlow from a low-latency conversational engine to a production-deployable voice agent platform.
+P1 bridges voxflow from a low-latency conversational engine to a production-deployable voice agent platform.
 
 ### 4.1 Interruptible Tool Calling (Function Calling) State Machine
 
@@ -158,7 +154,7 @@ stateDiagram-v2
 
 ### 4.3 Server-Side 8 kHz G.711 Telephony & Twilio Media Streams
 
-- **Problem**: VoxFlow currently assumes `16 kHz` PCM16 ingress (browser clients resample 48 kHz -> 16 kHz via client-side FIR). PSTN/SIP/Twilio Media Streams deliver `8 kHz` G.711 μ-law (`PCMU`) or A-law (`PCMA`).
+- **Context**: `voxflow` operates internally at `16 kHz` PCM16 (browser clients resample 48 kHz -> 16 kHz via client-side FIR), whereas PSTN/SIP/Twilio Media Streams deliver `8 kHz` G.711 μ-law (`PCMU`) or A-law (`PCMA`).
 - **Pure-Go Codec & Resampling (`internal/audio/resample.go`)**:
   - ITU-T G.711 μ-law and A-law decode/encode tables (zero external deps, allocation-free hot path).
   - `8 kHz -> 16 kHz` upsampler and `16 kHz -> 8 kHz` anti-aliased low-pass downsampler with verified round-trip SNR unit tests.
@@ -167,8 +163,6 @@ stateDiagram-v2
     - Inbound: `connected`, `start` (captures `streamSid` / `callSid`), `media` (base64 μ-law 8 kHz -> 16 kHz PCM16), `stop`.
     - Outbound: `media` (16 kHz PCM16 -> 8 kHz μ-law base64), and `clear` event on barge-in `PlayoutFlush` to immediately drain Twilio's jitter buffer.
   - Decoupled from `internal/session` via clean callbacks so the same telephony codec/adapter pattern extends cleanly to Telnyx, Vonage, or SIP/RTP gateways.
-
----
 
 ## 5. P2: Deferred / Trigger-Gated Investments
 
@@ -181,11 +175,9 @@ To keep architecture lean and avoid premature operational overhead, the followin
 | **ONNX Multilingual Backchannel Classifier** | **Implemented** (`ONNXBackchannelClassifier` behind `BACKCHANNEL_MODEL_DIR` + zero-hardcoding `UniversalBackchannelClassifier` fallback; all hardcoded ZH/EN word lists removed). | Mount distilled multilingual INT8 ONNX weights (`mDeBERTa-v3-xs` / `MiniLM`) into `BACKCHANNEL_MODEL_DIR` when semantic single-word disambiguation is needed in production. | Hot-swappable via `BACKCHANNEL_MODEL_DIR` behind `POST /v1/classify_backchannel`. |
 | **E2E Task Completion Eval Gate (G3)** | **Deterministic core implemented** (`eval/calibrate/g3_tool_eval_test.go`: multi-turn tool completion, argument integrity, Prometheus accounting, and mid-tool-call barge-in cancellation cleanliness). | First production LLM-as-a-judge simulated-user benchmark suite. | Extend with multi-turn simulated-user harness scoring free-form task success via LLM-as-a-judge. |
 
----
-
 ## 6. Target Latency Budget (P0 + P1 Combined)
 
-| Pipeline Stage | Pre-v3 Baseline (P50) | Roadmap v3 Target (P50) | Key Lever |
+| Pipeline Stage | Pre-v3 Baseline (P50) | Roadmap Target (P50) | Key Lever |
 | :--- | :--- | :--- | :--- |
 | `s1_endpoint_ms` (EOU wait) | `240–360 ms` | `200–300 ms` | Smart Turn v3.2 + LiveKit Turn Detector `v0.4.1-intl` + `SessionAdapter` |
 | `s4_llm_ttft_ms` (Effective) | `350–500 ms` | `100–250 ms` (on prefetch hit) | P0 LLM-only Speculative Prefetch (`eou_prob >= 0.60`) |
@@ -193,8 +185,6 @@ To keep architecture lean and avoid premature operational overhead, the followin
 | `s5_tts_ttfb_ms` | `150–250 ms` | `100–160 ms` | P0 Cartesia `max_buffer_delay_ms` tuning |
 | **Perceived Response Gap** | **~860–1,330 ms** | **~480–860 ms** (tail masked at `800 ms` by 0 ms filler) | Combined P0 pipeline + Pre-cached PCM Fillers |
 | **Barge-in Time-to-Stop** | `136 ms` P50 / `200 ms` P95 | `<= 200 ms` P50 / `<= 300 ms` P95 | Preserved across EN, ZH, ZH/EN code-switching, and in-flight tool calls |
-
----
 
 ## 7. Verification & Quality Gates
 
