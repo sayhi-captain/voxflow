@@ -111,6 +111,13 @@ export class CallTransport {
     }
   }
 
+  setMicEnabled(enabled) {
+    if (!this.stream) return;
+    this.stream.getAudioTracks().forEach((track) => {
+      track.enabled = Boolean(enabled);
+    });
+  }
+
   onAgentSpeakingStart(genId) {
     this.agentSpeakingSince = performance.now();
     this.agentPlayedMs = 0;
@@ -257,7 +264,12 @@ export class CallTransport {
 
     const iceServers = await fetchIceServers(qs);
     this.pc = new RTCPeerConnection(iceServers.length ? { iceServers } : {});
-    this.stream.getAudioTracks().forEach((track) => this.pc.addTrack(track, this.stream));
+    // Keep mic muted during ICE/DTLS negotiation so startup clicks and pre-call
+    // ambient noise are not sent to ASR before the call is ready.
+    this.stream.getAudioTracks().forEach((track) => {
+      track.enabled = false;
+      this.pc.addTrack(track, this.stream);
+    });
 
     this.dc = this.pc.createDataChannel("voxflow", { ordered: true });
     this.dc.onopen = () => {

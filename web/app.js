@@ -47,6 +47,12 @@ const state = {
   },
   eventCount: 0,
   traceCount: 0,
+  traceSeq: 0,
+  lastTraceId: null,
+  traces: [], // { id, tMs, badgeText, badgeCls, humanSummary, techDetail, stage, entryEl }
+  bubbles: [], // { row, role, tMs, traceId }
+  activeTraceEl: null,
+  selectedBubbleRow: null,
 };
 
 const transport = new CallTransport({
@@ -76,6 +82,13 @@ const waveform = new WaveformMonitor({
     micAnalyser: transport.micAnalyser,
     agentAnalyser: transport.agentAnalyser,
   }),
+  onSelectTime: (tMs, marker) => {
+    inspectTimelineAt(tMs, {
+      traceId: marker?.traceId ?? null,
+      jumpWave: false,
+      focusBubble: true,
+    });
+  },
 });
 waveform.start();
 
@@ -244,8 +257,189 @@ function scrollTranscript() {
   p.scrollTop = p.scrollHeight;
 }
 
+// ---- Cross-Navigation: Waveform <-> Transcript <-> Decision Storyline ----
+function scrollChildIntoContainer(container, child) {
+  if (!container || !child) return;
+  const top = child.offsetTop - container.offsetTop;
+  const target = top - (container.clientHeight - child.offsetHeight) / 2;
+  container.scrollTo({ top: Math.max(0, target), behavior: "smooth" });
+}
+
+function setSelectedBubble(row, scroll = false) {
+  if (state.selectedBubbleRow && state.selectedBubbleRow !== row) {
+    state.selectedBubbleRow.classList.remove("selected");
+  }
+  state.selectedBubbleRow = row || null;
+  if (row) {
+    row.classList.add("selected");
+    if (scroll) {
+      scrollChildIntoContainer($("transcript"), row);
+    }
+  }
+}
+
+function findTraceForTime(tMs, traceId) {
+  if (!state.traces.length) return null;
+  if (traceId !== null && traceId !== undefined) {
+    const exact = state.traces.find((tr) => tr.id === Number(traceId));
+    if (exact) return exact;
+  }
+  let best = state.traces[0];
+  let bestDist = Math.abs(best.tMs - tMs);
+  for (let i = 1; i < state.traces.length; i++) {
+    const d = Math.abs(state.traces[i].tMs - tMs);
+    if (d <= bestDist) {
+      bestDist = d;
+      best = state.traces[i];
+    }
+  }
+  return best;
+}
+
+function findBubbleForTime(tMs) {
+  if (!state.bubbles.length) return null;
+  let best = null;
+  let bestDist = 4500;
+  for (let i = 0; i < state.bubbles.length; i++) {
+    const b = state.bubbles[i];
+    if (!b.row.isConnected) continue;
+    const d = Math.abs(b.tMs - tMs);
+    if (d <= bestDist) {
+      bestDist = d;
+      best = b;
+    }
+  }
+  return best;
+}
+
+function captureMetricsSnapshot() {
+  const det = (id, textId) => ({
+    cls: $(id)?.className || "detector",
+    text: $(textId)?.textContent || "—",
+  });
+  return {
+    windowSummary: $("windowSummary")?.textContent || "Window: —",
+    silenceWidth: $("silenceBar")?.style.width || "0%",
+    silenceBg: $("silenceBar")?.style.background || "",
+    silenceVal: $("silenceVal")?.textContent || "0 / — ms",
+    eouWidth: $("eouBar")?.style.width || "0%",
+    eouVal: $("eouVal")?.textContent || "—",
+    detVad: det("detVad", "detVadText"),
+    detHesitation: det("detHesitation", "detHesitationText"),
+    detTerminal: det("detTerminal", "detTerminalText"),
+    detDigit: det("detDigit", "detDigitText"),
+    detControl: det("detControl", "detControlText"),
+    latS1: $("latS1")?.textContent || "—",
+    latS4: $("latS4")?.textContent || "—",
+    latS5: $("latS5")?.textContent || "—",
+    latE2E: $("latE2E")?.textContent || "—",
+    techSummary: $("techSummary")?.textContent || "EOU — · E2E —",
+  };
+}
+
+function applyMetricsSnapshot(m) {
+  if (!m) return;
+  if ($("windowSummary")) $("windowSummary").textContent = m.windowSummary;
+  if ($("silenceBar")) {
+    $("silenceBar").style.width = m.silenceWidth;
+    if (m.silenceBg) $("silenceBar").style.background = m.silenceBg;
+  }
+  if ($("silenceVal")) $("silenceVal").textContent = m.silenceVal;
+  if ($("eouBar")) $("eouBar").style.width = m.eouWidth;
+  if ($("eouVal")) $("eouVal").textContent = m.eouVal;
+
+  const setDet = (id, textId, val) => {
+    if (!val) return;
+    if ($(id)) $(id).className = val.cls;
+    if ($(textId)) $(textId).textContent = val.text;
+  };
+  setDet("detVad", "detVadText", m.detVad);
+  setDet("detHesitation", "detHesitationText", m.detHesitation);
+  setDet("detTerminal", "detTerminalText", m.detTerminal);
+  setDet("detDigit", "detDigitText", m.detDigit);
+  setDet("detControl", "detControlText", m.detControl);
+
+  if ($("latS1")) $("latS1").textContent = m.latS1;
+  if ($("latS4")) $("latS4").textContent = m.latS4;
+  if ($("latS5")) $("latS5").textContent = m.latS5;
+  if ($("latE2E")) $("latE2E").textContent = m.latE2E;
+  if ($("techSummary")) $("techSummary").textContent = m.techSummary;
+}
+
+function inspectTimelineAt(tMs, { traceId = null, bubbleRow = null, jumpWave = false, focusBubble = false } = {}) {
+  if (typeof tMs !== "number" || Number.isNaN(tMs)) return;
+  if (jumpWave) {
+    waveform.jumpTo(tMs);
+  } else {
+    waveform.setSelectedTime(tMs);
+  }
+
+  const tr = findTraceForTime(tMs, traceId);
+  if (tr) {
+    if (state.activeTraceEl && state.activeTraceEl !== tr.entryEl) {
+      state.activeTraceEl.classList.remove("active");
+    }
+    state.activeTraceEl = tr.entryEl;
+    tr.entryEl.classList.add("active");
+    tr.entryEl.open = true;
+    scrollChildIntoContainer($("traceList"), tr.entryEl);
+
+    const tsText = formatTimelineMs(tr.tMs);
+    $("waveMarker").textContent = `${tsText} · ${tr.badgeText} · ${tr.humanSummary}`;
+
+    // Sync the Technical Metrics & Detectors panel to this exact moment.
+    if (tr.metrics) {
+      applyMetricsSnapshot(tr.metrics);
+    }
+
+    if (!state.live) {
+      const stage = tr.stage || "idle";
+      const brainCard = $("brainCard");
+      if (brainCard) brainCard.dataset.stage = stage;
+      const badge = $("stageBadge");
+      if (badge) {
+        badge.dataset.stage = stage;
+        badge.textContent = t("inspectBadge", { ts: tsText });
+      }
+      setBrainNarrative(`${tr.badgeText} · ${tr.humanSummary}`, tr.techDetail || tr.humanSummary);
+      updateStepper(STAGE_STEPS[stage] || {});
+    }
+  }
+
+  if (bubbleRow) {
+    setSelectedBubble(bubbleRow, false);
+  } else if (focusBubble) {
+    const matched = findBubbleForTime(tMs);
+    setSelectedBubble(matched ? matched.row : null, Boolean(matched));
+  }
+}
+
+function makeBubbleInspectable(row, role, tMs, traceId) {
+  const safeMs = typeof tMs === "number" ? tMs : waveform.currentTimelineMs();
+  row.dataset.tMs = String(safeMs);
+  if (traceId !== null && traceId !== undefined) {
+    row.dataset.traceId = String(traceId);
+  }
+  row.classList.add("clickable");
+  row.title = t("bubbleInspectTitle", { ts: formatTimelineMs(safeMs) });
+  row.onclick = () => {
+    const curMs = Number(row.dataset.tMs);
+    const curTrace = row.dataset.traceId ? Number(row.dataset.traceId) : null;
+    inspectTimelineAt(curMs, { traceId: curTrace, bubbleRow: row, jumpWave: true });
+  };
+
+  let rec = state.bubbles.find((b) => b.row === row);
+  if (!rec) {
+    rec = { row, role, tMs: safeMs, traceId: traceId ?? null };
+    state.bubbles.push(rec);
+  } else {
+    rec.tMs = safeMs;
+    if (traceId !== null && traceId !== undefined) rec.traceId = traceId;
+  }
+}
+
 // ---- Inline Call Milestone Pill in Left Transcript ----
-function addMilestone(text, tone, tMs) {
+function addMilestone(text, tone, tMs, traceId = state.lastTraceId) {
   clearEmptyState();
   const row = document.createElement("div");
   row.className = "milestone-row";
@@ -256,7 +450,7 @@ function addMilestone(text, tone, tMs) {
   btn.textContent = text;
   const targetMs = typeof tMs === "number" ? tMs : waveform.currentTimelineMs();
   btn.title = t("jumpWave", { ts: formatTimelineMs(targetMs) });
-  btn.onclick = () => waveform.jumpTo(targetMs);
+  btn.onclick = () => inspectTimelineAt(targetMs, { traceId, jumpWave: true, focusBubble: true });
 
   row.append(btn);
   $("transcript").append(row);
@@ -268,16 +462,28 @@ function addTrace(badgeText, badgeCls, humanSummary, techDetail, markerShort, ma
   const empty = $("traceEmpty");
   if (empty) empty.remove();
 
+  const id = ++state.traceSeq;
+  state.lastTraceId = id;
   const tMs = markerShort
-    ? waveform.recordMarker(markerShort, markerColor, humanSummary)
+    ? waveform.recordMarker(markerShort, markerColor, humanSummary, id)
     : waveform.currentTimelineMs();
   state.traceCount++;
   $("traceCount").textContent = String(state.traceCount);
 
   const entry = document.createElement("details");
   entry.className = "trace-entry";
+  entry.dataset.traceId = String(id);
+  entry.dataset.tMs = String(tMs);
 
   const summary = document.createElement("summary");
+  summary.addEventListener("click", () => {
+    // Sync waveform & highlight when user clicks a storyline item.
+    setTimeout(() => {
+      if (entry.open) {
+        inspectTimelineAt(tMs, { traceId: id, jumpWave: true, focusBubble: true });
+      }
+    }, 0);
+  });
 
   const ts = document.createElement("span");
   ts.className = "trace-ts";
@@ -304,17 +510,20 @@ function addTrace(badgeText, badgeCls, humanSummary, techDetail, markerShort, ma
   tech.className = "trace-tech-text";
   tech.textContent = techDetail || humanSummary;
 
-  const jumpBtn = document.createElement("button");
-  jumpBtn.type = "button";
-  jumpBtn.className = "trace-jump-btn";
-  jumpBtn.textContent = t("jumpWave", { ts: formatTimelineMs(tMs) });
-  jumpBtn.onclick = (ev) => {
-    ev.stopPropagation();
-    waveform.jumpTo(tMs);
-  };
-
-  body.append(tech, jumpBtn);
+  body.append(tech);
   entry.append(summary, body);
+
+  state.traces.push({
+    id,
+    tMs,
+    badgeText,
+    badgeCls,
+    humanSummary,
+    techDetail: techDetail || humanSummary,
+    stage: state.stage,
+    metrics: captureMetricsSnapshot(),
+    entryEl: entry,
+  });
 
   const list = $("traceList");
   list.append(entry);
@@ -359,6 +568,12 @@ function applyPolicySignals(payload, snippet) {
     state.lastTurnMeta.turnKind = kind;
     if (kind === "hesitation") {
       const key = `${callSeq}:${snippet || ""}:${winMs || ""}`;
+      setDetector(
+        "detHesitation",
+        "detHesitationText",
+        "active-amber",
+        `${preview || "Matched"} ${winMs ? `(${Math.round(winMs)}ms)` : ""}`.trim()
+      );
       if (state.hits.lastHesitationKey !== key) {
         state.hits.lastHesitationKey = key;
         state.hits.hesitation++;
@@ -377,14 +592,14 @@ function applyPolicySignals(payload, snippet) {
         t("focusEouHold", { ms: winMs ? `${Math.round(winMs)}ms` : t("extendedWord") }),
         "amber"
       );
-      setDetector(
-        "detHesitation",
-        "detHesitationText",
-        "active-amber",
-        `×${state.hits.hesitation} · ${preview || "Matched"} ${winMs ? `(${Math.round(winMs)}ms)` : ""}`
-      );
     } else if (kind === "terminal") {
       const key = `${callSeq}:${snippet || ""}:${winMs || ""}`;
+      setDetector(
+        "detTerminal",
+        "detTerminalText",
+        "active-emerald",
+        `${preview || "Matched"} ${winMs ? `(${Math.round(winMs)}ms)` : ""}`.trim()
+      );
       if (state.hits.lastTerminalKey !== key) {
         state.hits.lastTerminalKey = key;
         state.hits.terminal++;
@@ -398,18 +613,18 @@ function applyPolicySignals(payload, snippet) {
         );
       }
       setFocusChip("chipHangup", "summaryHangup", t("focusHangupFarewell"), "amber");
-      setDetector(
-        "detTerminal",
-        "detTerminalText",
-        "active-emerald",
-        `×${state.hits.terminal} · ${preview || "Matched"} ${winMs ? `(${Math.round(winMs)}ms)` : ""}`
-      );
     }
   }
 
   state.lastTurnMeta.digitMode = digit;
   if (digit) {
     const key = `${callSeq}:${snippet || ""}`;
+    setDetector(
+      "detDigit",
+      "detDigitText",
+      "active-sky",
+      winMs ? `Hold ${Math.round(winMs)}ms` : "Active"
+    );
     if (state.hits.lastDigitKey !== key) {
       state.hits.lastDigitKey = key;
       state.hits.digit++;
@@ -427,12 +642,6 @@ function applyPolicySignals(payload, snippet) {
       "summaryEou",
       t("focusEouDigit", { ms: winMs ? `${Math.round(winMs)}ms` : t("extendedWord") }),
       "sky"
-    );
-    setDetector(
-      "detDigit",
-      "detDigitText",
-      "active-sky",
-      `×${state.hits.digit} · ${winMs ? `hold ${Math.round(winMs)}ms` : "Active"}`
     );
   }
 }
@@ -498,8 +707,14 @@ function renderLiveUserBubble() {
   scrollTranscript();
 }
 
-function updateUserBubbleTags(metaEl, isLive, s1Ms) {
+function updateUserBubbleTags(metaEl, isLive, s1Ms, tMs) {
   metaEl.textContent = "";
+  if (!isLive && typeof tMs === "number") {
+    const tsTag = document.createElement("span");
+    tsTag.className = "tag";
+    tsTag.textContent = formatTimelineMs(tMs);
+    metaEl.append(tsTag);
+  }
   if (isLive) {
     const tag = document.createElement("span");
     tag.className = "tag live-asr";
@@ -542,15 +757,17 @@ function updateUserBubbleTags(metaEl, isLive, s1Ms) {
 
 function commitUserBubble(text) {
   clearEmptyState();
-  if (
-    !state.liveUserBubble &&
-    state.lastCommittedUserBubble &&
-    state.lastCommittedUserBubble.row.dataset.text &&
-    text.startsWith(state.lastCommittedUserBubble.row.dataset.text)
-  ) {
+  const commitMs = waveform.currentTimelineMs();
+  // If we are updating the current unanswered user turn (e.g. after late
+  // continuation or late ASR partial finalization), update the existing bubble
+  // in-place even when ASR revised earlier words so we never render two bubbles
+  // for a single user turn.
+  if (!state.liveUserBubble && state.lastCommittedUserBubble) {
     state.lastCommittedUserBubble.row.dataset.text = text;
     state.lastCommittedUserBubble.bubble.textContent = text;
     state.lastCommittedUserBubble.row.classList.remove("live");
+    makeBubbleInspectable(state.lastCommittedUserBubble.row, "user", commitMs, state.lastTraceId);
+    updateUserBubbleTags(state.lastCommittedUserBubble.meta, false, null, commitMs);
     scrollTranscript();
     return;
   }
@@ -559,7 +776,8 @@ function commitUserBubble(text) {
   b.row.classList.remove("live");
   b.row.dataset.text = text;
   b.bubble.textContent = text;
-  updateUserBubbleTags(b.meta, false, null);
+  makeBubbleInspectable(b.row, "user", commitMs, state.lastTraceId);
+  updateUserBubbleTags(b.meta, false, null, commitMs);
 
   state.lastCommittedUserBubble = b;
   state.liveUserBubble = null;
@@ -685,11 +903,17 @@ function finalizeAgentMessage(text, extraTag) {
   clearEmptyState();
   const b = ensureLiveAgentBubble();
   b.row.classList.remove("live", "speaking");
+  const tMs = b.row.dataset.tMs ? Number(b.row.dataset.tMs) : waveform.currentTimelineMs();
+  const traceId = b.row.dataset.traceId ? Number(b.row.dataset.traceId) : state.lastTraceId;
   b.meta.textContent = "";
   const role = document.createElement("span");
   role.className = "bubble-role";
   role.textContent = t("roleAgent");
   b.meta.append(role);
+  const tsTag = document.createElement("span");
+  tsTag.className = "tag";
+  tsTag.textContent = formatTimelineMs(tMs);
+  b.meta.append(tsTag);
   if (extraTag) {
     const tag = document.createElement("span");
     tag.className = "tag " + (extraTag.cls || "");
@@ -697,6 +921,8 @@ function finalizeAgentMessage(text, extraTag) {
     b.meta.append(tag);
   }
   b.bubble.textContent = text;
+  makeBubbleInspectable(b.row, "agent", tMs, traceId);
+  state.lastCommittedUserBubble = null;
   state.liveAgentBubble = null;
   state.agentStreamText = "";
   state.agentSpeaking = false;
@@ -757,12 +983,16 @@ function handleTelemetryEvent(e) {
       $("silenceVal").textContent = `Speaking · target ${Math.round(state.targetWindowMs || 500)} ms`;
       setStage("speaking", t("waveVadStart"));
       setFocusChip("chipEou", "summaryEou", t("focusEouSpeaking"), "emerald");
-      setDetector("detVad", "detVadText", "active-emerald", `Speaking (×${state.hits.vad})`);
+      setDetector("detVad", "detVadText", "active-emerald", "Speaking");
+      setDetector("detHesitation", "detHesitationText", "", t("detNone"));
+      setDetector("detTerminal", "detTerminalText", "", t("detNone"));
+      setDetector("detDigit", "detDigitText", "", t("detNone"));
+      setDetector("detControl", "detControlText", "", "Normal flow");
       addTrace(
         t("traceVadStartTag"),
         "terminal",
         t("traceVadStartDesc"),
-        `VADSpeechStart · count=${state.hits.vad}`,
+        "VADSpeechStart · Silero VAD speech onset",
         t("mkVadStart"),
         "#10b981"
       );
@@ -774,7 +1004,7 @@ function handleTelemetryEvent(e) {
       const win = Math.round(state.targetWindowMs || 500);
       setStage("evaluating", t("waveVadEnd", { ms: win }));
       setFocusChip("chipEou", "summaryEou", t("focusEouChecking", { ms: win }), "amber");
-      setDetector("detVad", "detVadText", "active-amber", `Silence · Waiting EOU (×${state.hits.vad})`);
+      setDetector("detVad", "detVadText", "active-amber", "Silence · Waiting EOU");
       addTrace(
         t("traceVadEndTag"),
         "hesitation",
@@ -807,7 +1037,7 @@ function handleTelemetryEvent(e) {
       if (p.discarded === "empty_transcript") {
         setStage("listening", t("waveEmptyNoise"));
         setFocusChip("chipEou", "summaryEou", t("focusEouNoise"), "");
-        setDetector("detVad", "detVadText", "", `Idle (noise discarded · ×${state.hits.vad})`);
+        setDetector("detVad", "detVadText", "", "Idle (noise discarded)");
         state.speechEndedAt = 0;
         $("silenceBar").style.width = "0%";
         if (state.liveUserBubble) {
@@ -829,19 +1059,66 @@ function handleTelemetryEvent(e) {
       applyPolicySignals(p, state.asrFinals.concat(state.asrInterim ? [state.asrInterim] : []).join(" ").trim());
       if (typeof p.eou_prob === "number") {
         const pct = Math.max(0, Math.min(100, p.eou_prob * 100));
+        const audioPct = typeof p.audio_prob === "number"
+          ? Math.max(0, Math.min(100, p.audio_prob * 100))
+          : pct;
+        const hasTextModel = (typeof p.text_prob === "number" && p.text_prob > 0) ||
+          (typeof p.text_infer_ms === "number" && p.text_infer_ms > 0);
+        const textPct = typeof p.text_prob === "number"
+          ? Math.max(0, Math.min(100, p.text_prob * 100))
+          : 0;
+        const audioMsStr = typeof p.audio_infer_ms === "number" && p.audio_infer_ms > 0
+          ? ` (${Math.round(p.audio_infer_ms)}ms)`
+          : (typeof p.infer_ms === "number" && p.infer_ms > 0 && !hasTextModel ? ` (${Math.round(p.infer_ms)}ms)` : "");
+        const textMsStr = typeof p.text_infer_ms === "number" && p.text_infer_ms > 0
+          ? ` (${Math.round(p.text_infer_ms)}ms)`
+          : "";
+
         state.lastTurnMeta.eouProb = p.eou_prob;
         state.lastTurnMeta.inferMs = p.infer_ms || e.latency_ms || null;
         $("eouBar").style.width = pct.toFixed(1) + "%";
-        const inferTxt = state.lastTurnMeta.inferMs ? ` · ${Math.round(state.lastTurnMeta.inferMs)}ms` : "";
-        $("eouVal").textContent = `${pct.toFixed(1)}%${inferTxt}`;
+        $("eouVal").textContent = hasTextModel
+          ? t("eouGaugeDual", {
+              eou: pct.toFixed(1),
+              audio: audioPct.toFixed(0),
+              text: textPct.toFixed(0),
+            })
+          : t("eouGaugeAudioOnly", {
+              eou: pct.toFixed(1),
+              audio: audioPct.toFixed(0),
+            });
         updateTechSummary();
 
-        const likelyDone = pct >= 70;
+        const pHi = typeof state.caps?.p_hi === "number" ? state.caps.p_hi : 0.85;
+        const pLo = typeof state.caps?.p_lo === "number" ? state.caps.p_lo : 0.35;
+        const likelyDone = p.eou_prob >= pHi;
         const win = Math.round(state.targetWindowMs);
         const pctInt = pct.toFixed(0);
+        const verdict = p.eou_prob >= pHi
+          ? t("eouVerdictHigh", { pHi: Math.round(pHi * 100) })
+          : p.eou_prob <= pLo
+            ? t("eouVerdictLow", { pLo: Math.round(pLo * 100) })
+            : t("eouVerdictMid", { pLo: Math.round(pLo * 100), pHi: Math.round(pHi * 100) });
         const humanDesc = likelyDone
           ? t("traceEouDoneDesc", { pct: pctInt })
           : t("traceEouWaitDesc", { pct: pctInt, ms: win });
+        const techDetail = hasTextModel
+          ? t("eouDetailDual", {
+              eou: pct.toFixed(1),
+              audio: audioPct.toFixed(1),
+              audioMs: audioMsStr,
+              text: textPct.toFixed(1),
+              textMs: textMsStr,
+              win,
+              verdict,
+            })
+          : t("eouDetailAudioOnly", {
+              eou: pct.toFixed(1),
+              audio: audioPct.toFixed(1),
+              audioMs: audioMsStr,
+              win,
+              verdict,
+            });
         setFocusChip(
           "chipEou",
           "summaryEou",
@@ -859,7 +1136,7 @@ function handleTelemetryEvent(e) {
           t("traceEouTag"),
           "live-asr",
           humanDesc,
-          `TurnEvaluated · eou_prob=${pct.toFixed(1)}%${inferTxt} · W=${win}ms`,
+          techDetail,
           `EOU ${pctInt}%`,
           "#22d3ee"
         );
@@ -917,20 +1194,31 @@ function handleTelemetryEvent(e) {
       $("silenceBar").style.background = "var(--emerald)";
       if (typeof e.latency_ms === "number") {
         const s1 = Math.round(e.latency_ms);
+        const win = Math.round(typeof p.window_ms === "number" ? p.window_ms : (state.targetWindowMs || 500));
         $("silenceVal").textContent = `Committed @ ${s1} ms`;
         $("latS1").textContent = `${s1}ms`;
-        if (state.lastCommittedUserBubble) {
-          updateUserBubbleTags(state.lastCommittedUserBubble.meta, false, e.latency_ms);
-        }
-        const kindLabel = p.turn_kind && p.turn_kind !== "neutral" ? ` · ${p.turn_kind}` : "";
-        addTrace(
+        const eouStr = typeof p.eou_prob === "number"
+          ? ` · EOU ${(p.eou_prob * 100).toFixed(1)}%`
+          : (typeof state.lastTurnMeta.eouProb === "number" ? ` · EOU ${(state.lastTurnMeta.eouProb * 100).toFixed(1)}%` : "");
+        let kindStr = "";
+        if (p.turn_kind === "terminal") kindStr = t("commitKindTerminal");
+        else if (p.turn_kind === "hesitation") kindStr = t("commitKindHesitation");
+        else if (p.digit_mode) kindStr = t("commitKindDigit");
+        const pfStr = p.speculative_hit && typeof p.speculative_saved_ms === "number"
+          ? t("commitPfHit", { ms: Math.round(p.speculative_saved_ms) })
+          : "";
+        const commitMs = addTrace(
           t("traceCommitTag"),
           "terminal",
           t("traceCommitDesc", { ms: s1 }),
-          `TurnCommitted · S1=${s1}ms${kindLabel}`,
+          t("commitDetail", { s1, win, eou: eouStr, kind: kindStr, pf: pfStr }),
           t("mkCommit"),
           "#34d399"
         );
+        if (state.lastCommittedUserBubble) {
+          makeBubbleInspectable(state.lastCommittedUserBubble.row, "user", commitMs, state.lastTraceId);
+          updateUserBubbleTags(state.lastCommittedUserBubble.meta, false, e.latency_ms, commitMs);
+        }
       }
       state.agentStreamText = "";
       state.agentSpeaking = false;
@@ -938,7 +1226,7 @@ function handleTelemetryEvent(e) {
       state.agentSpokenIdx = 0;
       setFocusChip("chipEou", "summaryEou", t("focusEouCommitted"), "emerald");
       setStage("thinking", t("waveCommitted"));
-      setDetector("detVad", "detVadText", "", `Committed (×${state.hits.vad})`);
+      setDetector("detVad", "detVadText", "", "Committed");
       showLiveAgentStatus(t("bubbleThinking"), t("tagThinking"));
       break;
 
@@ -975,7 +1263,7 @@ function handleTelemetryEvent(e) {
         "detVad",
         "detVadText",
         "active-sky",
-        bargeOn ? `Barge-in armed (×${state.hits.vad})` : `Mic muted (Agent TTS · ×${state.hits.vad})`
+        bargeOn ? "Barge-in armed" : "Mic muted (Agent TTS)"
       );
       if (state.agentStreamText) {
         renderAgentBubble();
@@ -989,6 +1277,18 @@ function handleTelemetryEvent(e) {
         lastAgentE2EMs = Math.round(e.latency_ms);
         $("latE2E").textContent = `${lastAgentE2EMs}ms`;
       }
+      const ttsMs = addTrace(
+        t("traceTtsFirstTag"),
+        "agent-live",
+        t("traceTtsFirstDesc", { ms: Math.round(e.latency_ms || 0) }),
+        `TTSFirstAudio · E2E=${Math.round(e.latency_ms || 0)}ms · S4=${typeof p.s4_generate_ms === "number" ? Math.round(p.s4_generate_ms) + "ms" : "?"} · S5=${typeof p.s5_tts_ttfb_ms === "number" ? Math.round(p.s5_tts_ttfb_ms) + "ms" : "?"}`,
+        t("mkTtsFirst"),
+        "#38bdf8"
+      );
+      if (state.liveAgentBubble) {
+        state.liveAgentBubble.row.dataset.tMs = String(ttsMs);
+        state.liveAgentBubble.row.dataset.traceId = String(state.lastTraceId);
+      }
       updateTechSummary();
       break;
     }
@@ -1001,7 +1301,7 @@ function handleTelemetryEvent(e) {
         t("traceBargePendingTag"),
         "hesitation",
         t("traceBargePendingDesc"),
-        "InterruptPending · Stage 1 OnsetGate → duck (genCtx alive)",
+        t("bargePendingDetail"),
         t("mkBargePending"),
         "#fb7185"
       );
@@ -1014,11 +1314,14 @@ function handleTelemetryEvent(e) {
       setFocusChip("chipBarge", "summaryBarge", t("focusBargeBc"), "emerald");
       setDetector("detControl", "detControlText", "active-emerald", `Backchannel resumed (${p.reason || "backchannel"})`);
       const snippet = p.text || t("bcFallbackWord");
+      const bcDetail = p.reason === "no_text_timeout"
+        ? t("bargeResumeNoText")
+        : t("bargeResumeBc", { text: snippet });
       const tMs = addTrace(
         t("traceBcTag"),
         "terminal",
         t("traceBcDesc", { text: snippet }),
-        `BackchannelFiltered · text=${p.text || ""} · reason=${p.reason || "backchannel"} → resume`,
+        bcDetail,
         t("mkBc"),
         "#10b981"
       );
@@ -1049,14 +1352,24 @@ function handleTelemetryEvent(e) {
       );
       setFocusChip("chipBarge", "summaryBarge", t("focusBargeInterrupted"), "rose");
       setDetector("detControl", "detControlText", "active-rose", `User barge-in (${p.reason || "interrupt"})`);
-      const stop = typeof p.time_to_stop_ms === "number"
-        ? t("stopSuffix", { ms: Math.round(p.time_to_stop_ms) })
-        : "";
+      const detectMs = typeof p.barge_detect_ms === "number"
+        ? Math.round(p.barge_detect_ms)
+        : (typeof p.time_to_stop_ms === "number" ? Math.round(p.time_to_stop_ms) : null);
+      const stop = detectMs !== null ? t("stopSuffix", { ms: detectMs }) : "";
+      const reasonKey = p.reason || "interrupt";
+      const reasonText = reasonKey === "d_long"
+        ? t("bargeReasonDLong")
+        : reasonKey === "escape_keyword"
+          ? t("bargeReasonEscape")
+          : reasonKey === "classifier_interrupt"
+            ? t("bargeReasonClassifier")
+            : t("bargeReasonDefault", { reason: reasonKey });
+      const textSuffix = p.text ? `（「${p.text}」）` : "";
       const tMs = addTrace(
         t("traceInterruptedTag"),
         "hangup",
         t("traceInterruptedDesc", { stop }),
-        `UserInterrupted · reason=${p.reason || "interrupt"} · time_to_stop_ms=${typeof p.time_to_stop_ms === "number" ? Math.round(p.time_to_stop_ms) : "?"}`,
+        t("bargeInterruptedDetail", { reason: reasonText, text: textSuffix, ms: detectMs ?? "?" }),
         t("mkInterrupted"),
         "#f43f5e"
       );
@@ -1091,7 +1404,7 @@ function handleTelemetryEvent(e) {
         setFocusChip("chipBarge", "summaryBarge", t("focusBargeWait"), "");
         setStage("listening", t("waveListening"));
       }
-      setDetector("detVad", "detVadText", "", `Listening (×${state.hits.vad})`);
+      setDetector("detVad", "detVadText", "", "Listening");
       if (!pendingEndCall) {
         $("silenceBar").style.width = "0%";
         $("silenceVal").textContent = `0 / ${Math.round(state.targetWindowMs || 500)} ms`;
@@ -1116,6 +1429,20 @@ function handleTelemetryEvent(e) {
           "#fbbf24"
         );
         addMilestone(t("milestoneLateCont"), "amber", tMs);
+      } else if (p.reason === "late_partial_final") {
+        removeLiveAgentStatus();
+        reopenUserBubbleForContinuation();
+        setStage("evaluating", t("waveLateCont"));
+        setFocusChip("chipEou", "summaryEou", t("focusEouLateCont"), "amber");
+        setDetector("detControl", "detControlText", "active-amber", `ASR revised (${p.stage || "thinking"})`);
+        addTrace(
+          t("traceLatePartialTag"),
+          "hesitation",
+          t("traceLatePartialDesc"),
+          t("traceLatePartialDetail", { stage: p.stage || "thinking" }),
+          t("mkLateCont"),
+          "#fbbf24"
+        );
       } else if (p.reason === "user_barge_in") {
         if (state.liveAgentBubble && state.agentStreamText) {
           const spoken = state.agentSpokenIdx > 0 ? state.agentStreamText.slice(0, state.agentSpokenIdx) : state.agentStreamText;
@@ -1204,6 +1531,7 @@ function handleServerMessage(m) {
   if (m.type === "ready") {
     if (m.language) $("lang").value = m.language;
     transport.setOutputSampleRate(m.sample_rate);
+    transport.setMicEnabled(true);
     applyCapabilities(m.capabilities);
     state.live = true;
     callStartedAt = performance.now();

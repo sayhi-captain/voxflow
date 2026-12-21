@@ -33,7 +33,7 @@ export const MESSAGES = {
     transcriptTitle: "Live Conversation",
     emptyTitle: "Ready to test full-duplex voice",
     emptyDesc:
-      "Click “Start call” to talk naturally. Pause mid-sentence, read numbers, say “uh-huh / okay”, or interrupt anytime — the right panel explains what the engine is doing in real time.",
+      "Click “Start call” to talk naturally. Pause mid-sentence, read numbers, say “uh-huh / okay”, or interrupt anytime.",
 
     brainCardTitle: "What the Engine Is Doing · Live Brain",
     stepListen: "Listen",
@@ -89,7 +89,7 @@ export const MESSAGES = {
     waveWaiting: "Waiting for audio",
     waveUserMic: "Your Mic",
     waveAgentTts: "AI Voice (TTS)",
-    waveScrubHint: "Drag slider to inspect any moment",
+    waveScrubHint: "Click waveform or drag slider to inspect",
 
     storyTitle: "Call Process · Engine Decision Storyline",
     storyEmpty:
@@ -97,7 +97,7 @@ export const MESSAGES = {
     jumpWave: "Jump {ts}",
 
     techDrawerTitle: "Technical Metrics & Detectors (EOU / VAD / Latency)",
-    techSubHint: "Click header to collapse · Live arbitration signals",
+    techSubHint: "Point-in-time metrics · Syncs when clicking transcript, waveform, or storyline",
     meterSilenceLabel: "Endpoint Silence Wait",
     meterEouLabel: "EOU Probability (Smart Turn)",
     detVadName: "VAD Voice Activity",
@@ -159,6 +159,30 @@ export const MESSAGES = {
     traceEouTag: "EOU Score",
     traceEouDoneDesc: "Models think you're likely done ({pct}% confidence) — preparing reply",
     traceEouWaitDesc: "Sounds like you're still thinking ({pct}%) — waiting {ms}ms",
+    eouDetailDual: "Fused {eou}% · Acoustic {audio}%{audioMs} · Semantic {text}%{textMs} · W={win}ms · {verdict}",
+    eouDetailAudioOnly: "Fused {eou}% · Acoustic {audio}%{audioMs} · Semantic skipped · W={win}ms · {verdict}",
+    eouVerdictHigh: "Above p_hi ({pHi}%) → shortened window, ready to commit once silence reaches W",
+    eouVerdictMid: "Between p_lo ({pLo}%) and p_hi ({pHi}%) → dynamic linear window, waiting for silence",
+    eouVerdictLow: "Below p_lo ({pLo}%) → likely unfinished, extended wait window (keep listening)",
+    commitDetail: "Confirmed: silence ({s1}ms) reached window ({win}ms){eou}{kind}{pf}",
+    commitKindTerminal: " · farewell cue tightened window",
+    commitKindHesitation: " · hesitation cue extended window",
+    commitKindDigit: " · digit dictation mode",
+    commitPfHit: " · prefetch hit (saved {ms}ms)",
+    bargePendingDetail: "Stage 1 (OnsetGate): echo-clean user voice detected → softly ducked AI volume while keeping generation alive to check barge-in vs. backchannel",
+    bargeReasonDLong: "Continuous user speech exceeded long-speech threshold (d_long)",
+    bargeReasonEscape: "Matched escape interrupt keyword",
+    bargeReasonClassifier: "Classifier confirmed real interruption intent",
+    bargeReasonDefault: "Confirmed interruption ({reason})",
+    bargeInterruptedDetail: "Confirmed reason: {reason}{text} · detected in {ms}ms · truncated memory to heard position",
+    bargeResumeNoText: "Brief sound with no interrupt text (resumed on timeout)",
+    bargeResumeBc: "Recognized “{text}” as brief backchannel (not an interruption) → resumed AI playback",
+    traceLatePartialTag: "ASR Revised",
+    traceLatePartialDesc: "Streaming ASR finalized trailing words before AI spoke — updated your message",
+    traceLatePartialDetail: "Late ASR finalization arrived during {stage} — cancelled draft and merged revised text",
+    eouGaugeDual: "{eou}% (A {audio}% / T {text}%)",
+    eouGaugeAudioOnly: "{eou}% (A {audio}% / T —)",
+    detNone: "None",
 
     brainPrefetchTitle: "Almost done — quietly drafting a reply ahead…",
     brainPrefetchSub: "Triggered zero-side-effect Speculative Prefetch to shave off response latency if you're done.",
@@ -189,6 +213,11 @@ export const MESSAGES = {
 
     waveLlmFirst: "AI started generating (TTFT {ms}ms)",
     waveTtsFirst: "AI started speaking · E2E {ms}ms",
+    traceTtsFirstTag: "AI Voice",
+    traceTtsFirstDesc: "AI started speaking (E2E {ms}ms) — barge-in monitoring armed",
+    mkTtsFirst: "AI",
+    bubbleInspectTitle: "Click to jump to waveform & decision storyline ({ts})",
+    inspectBadge: "INSPECT · {ts}",
     focusBargeArmed: "Interrupt anytime",
     focusBargeHalfDuplex: "Half-duplex",
 
@@ -283,9 +312,9 @@ export const MESSAGES = {
     mkCallEnd: "End",
     errUnknown: "Unknown server error",
 
-    waveEndedHint: "Call ended · Drag slider or click storyline to inspect",
+    waveEndedHint: "Call ended · Click waveform, transcript, or storyline to inspect",
     brainEndedTitle: "Call ended (records preserved)",
-    brainEndedSub: "Drag the waveform scrubber or click any entry in the Call Process storyline to expand details and jump to that moment.",
+    brainEndedSub: "Click any transcript message, waveform position, or storyline entry to inspect the engine decision at that moment.",
   },
 
   zh: {
@@ -317,7 +346,7 @@ export const MESSAGES = {
     transcriptTitle: "实时通话记录 · Live Conversation",
     emptyTitle: "准备好体验全双工语音对话了吗？",
     emptyDesc:
-      "点击右上角「开始通话」即可自然对话。你可以随时停顿思考、报数字、说“嗯/好的”，或直接插话打断 AI——右侧会用通俗语言实时解说底层引擎正在做什么。",
+      "点击右上角「开始通话」即可自然对话。你可以随时停顿思考、报数字、说“嗯/好的”，或直接插话打断 AI",
 
     brainCardTitle: "引擎此刻在做什么 · Live Brain",
     stepListen: "听声音",
@@ -373,7 +402,7 @@ export const MESSAGES = {
     waveWaiting: "等待声音输入",
     waveUserMic: "你的声音 (Mic)",
     waveAgentTts: "AI 声音 (TTS)",
-    waveScrubHint: "拖动进度条可回看任意时刻",
+    waveScrubHint: "点击声波或拖动进度条可定位当时决策",
 
     storyTitle: "通话全过程 · 引擎决策故事线",
     storyEmpty:
@@ -381,7 +410,7 @@ export const MESSAGES = {
     jumpWave: "定位声波 {ts}",
 
     techDrawerTitle: "专业指标与底层检测明细（EOU / VAD / 延迟）",
-    techSubHint: "点击上方收起 · 实时同步底层仲裁参数",
+    techSubHint: "当前时刻实时指标 · 点击对话、声波或故事线自动联动切换",
     meterSilenceLabel: "停顿等待倒计时 · Endpoint Silence Wait",
     meterEouLabel: "说完概率 · EOU Probability (Smart Turn)",
     detVadName: "VAD 语音活动",
@@ -442,6 +471,30 @@ export const MESSAGES = {
     traceEouTag: "说完打分",
     traceEouDoneDesc: "模型判断你大概率说完了（把握 {pct}%），准备接话",
     traceEouWaitDesc: "感觉你还没说完（把握 {pct}%），多等你 {ms}ms",
+    eouDetailDual: "综合 {eou}% · 声学音调 {audio}%{audioMs} · 文本语义 {text}%{textMs} · 窗口 {win}ms · 判定：{verdict}",
+    eouDetailAudioOnly: "综合 {eou}% · 声学音调 {audio}%{audioMs} · 文本语义 未触发(仅声学) · 窗口 {win}ms · 判定：{verdict}",
+    eouVerdictHigh: "超过高阈值 p_hi({pHi}%)，收紧等待窗口，静默达标即确认说完",
+    eouVerdictMid: "处于中间区间 p_lo({pLo}%)~p_hi({pHi}%)，按动态窗口继续观察静默",
+    eouVerdictLow: "低于低阈值 p_lo({pLo}%)，判定还没说完，延长等待窗口继续听",
+    commitDetail: "确认原因：静默时长（{s1}ms）达到等待窗口（{win}ms）{eou}{kind}{pf}",
+    commitKindTerminal: " · 命中告别词收紧窗口",
+    commitKindHesitation: " · 命中停顿词延长窗口",
+    commitKindDigit: " · 报号模式延长窗口",
+    commitPfHit: " · 命中推测预取（省 {ms}ms）",
+    bargePendingDetail: "阶段 1（OnsetGate 回声门控通过）：检测到清晰人声，先轻柔压低 AI 音量（duck）并保留后台生成，等待确认是真打断还是附和词",
+    bargeReasonDLong: "持续说话超过长语音阈值（d_long），判定为真实插话",
+    bargeReasonEscape: "命中即时打断关键词，立即刹停",
+    bargeReasonClassifier: "语义分类器判定为真实打断意图（非附和词）",
+    bargeReasonDefault: "确认打断（{reason}）",
+    bargeInterruptedDetail: "确认原因：{reason}{text} · 检测耗时 {ms}ms · 已按实际听到的进度截断 AI 记忆",
+    bargeResumeNoText: "仅检测到短暂声音、未识别出有效插话文本，超时后自动恢复 AI 播报",
+    bargeResumeBc: "识别到「{text}」属于简短附和词（非打断），已无缝恢复 AI 播报",
+    traceLatePartialTag: "识别修正",
+    traceLatePartialDesc: "AI 开口前收到了更完整的 ASR 定稿，已自动撤回草稿并更新你的话",
+    traceLatePartialDetail: "在 {stage} 阶段收到延迟到达的 ASR 定稿（late_partial_final），已合并修正文本并重新生成",
+    eouGaugeDual: "{eou}%（声 {audio}% / 语 {text}%）",
+    eouGaugeAudioOnly: "{eou}%（声 {audio}% / 语 —）",
+    detNone: "未触发",
 
     brainPrefetchTitle: "判断你快说完了，正在提前悄悄准备回答…",
     brainPrefetchSub: "触发零副作用推测预取（Speculative Prefetch），若确认说完可直接省下等待时间。",
@@ -472,6 +525,11 @@ export const MESSAGES = {
 
     waveLlmFirst: "AI 开始生成回复 (首字 {ms}ms)",
     waveTtsFirst: "AI 开始播报 · 总响应 {ms}ms",
+    traceTtsFirstTag: "AI 播报",
+    traceTtsFirstDesc: "AI 开始播报语音（总响应 {ms}ms），打断监测已开启",
+    mkTtsFirst: "播报",
+    bubbleInspectTitle: "点击定位声波并展开对应决策故事线 ({ts})",
+    inspectBadge: "溯源 · {ts}",
     focusBargeArmed: "随时可插话",
     focusBargeHalfDuplex: "单工播报中",
 
@@ -566,9 +624,9 @@ export const MESSAGES = {
     mkCallEnd: "结束",
     errUnknown: "服务端返回未知错误",
 
-    waveEndedHint: "通话已结束 · 可拖动声波或点击下方故事线回看任意时刻",
+    waveEndedHint: "通话已结束 · 点击声波、对话记录或故事线均可定位溯源",
     brainEndedTitle: "通话已结束（记录已保留）",
-    brainEndedSub: "你可以拖动声波进度条，或点击下方「通话全过程」任意记录展开专业明细并定位回看。",
+    brainEndedSub: "点击左侧任意对话记录、声波位置或下方故事线条目，均可同步定位声波并查看当时的引擎决策。",
   },
 };
 

@@ -35,7 +35,7 @@ function stageColor(stage) {
 }
 
 export class WaveformMonitor {
-  constructor({ canvas, scrubEl, scrubTimeEl, silenceBarEl, silenceValEl, getSnapshot }) {
+  constructor({ canvas, scrubEl, scrubTimeEl, silenceBarEl, silenceValEl, getSnapshot, onSelectTime }) {
     this.canvas = canvas;
     this.c2d = canvas.getContext("2d");
     this.scrubEl = scrubEl;
@@ -43,14 +43,16 @@ export class WaveformMonitor {
     this.silenceBarEl = silenceBarEl;
     this.silenceValEl = silenceValEl;
     this.getSnapshot = getSnapshot;
+    this.onSelectTime = onSelectTime;
 
     this.micTimeBuf = new Uint8Array(256);
     this.agentTimeBuf = new Uint8Array(256);
     this.history = []; // { tMs, u, a, stage }
-    this.markers = []; // { tMs, short, color, label }
+    this.markers = []; // { tMs, short, color, label, traceId }
     this.timelineBaseMs = 0;
     this.followLive = true;
     this.viewEndIdx = 0;
+    this.selectedMs = null;
     this.lastSamplePerf = 0;
     this.rafId = 0;
 
@@ -64,8 +66,15 @@ export class WaveformMonitor {
       const snap = this.getSnapshot();
       this.viewEndIdx = idx;
       this.followLive = Boolean(snap.live) && idx >= maxIdx - 2;
+      const curMs = this.history.length ? this.history[Math.min(idx, maxIdx)].tMs : null;
+      this.selectedMs = this.followLive ? null : curMs;
       this.syncScrubber();
+      if (!this.followLive && curMs !== null && this.onSelectTime) {
+        this.onSelectTime(curMs, null);
+      }
     });
+
+    this.canvas.addEventListener("click", (ev) => this._handleCanvasClick(ev));
   }
 
   start() {
@@ -93,7 +102,14 @@ export class WaveformMonitor {
 
   setFollowLive(follow) {
     this.followLive = Boolean(follow);
+    if (this.followLive) {
+      this.selectedMs = null;
+    }
     this.syncScrubber();
+  }
+
+  setSelectedTime(tMs) {
+    this.selectedMs = typeof tMs === "number" ? tMs : null;
   }
 
   currentTimelineMs() {
@@ -108,6 +124,7 @@ export class WaveformMonitor {
     const maxIdx = Math.max(0, this.history.length - 1);
     this.scrubEl.max = String(maxIdx);
     this.scrubEl.disabled = this.history.length === 0;
+    this.canvas.classList.toggle("interactive", this.history.length > 0);
     if (this.followLive) {
       this.viewEndIdx = maxIdx;
       this.scrubEl.value = String(maxIdx);
@@ -134,14 +151,80 @@ export class WaveformMonitor {
       maxIdx,
       Math.max(Math.min(WINDOW_BARS - 1, maxIdx), best + Math.floor(WINDOW_BARS * 0.25))
     );
+    this.selectedMs = tMs;
     this.followLive = false;
     this.syncScrubber();
   }
 
-  recordMarker(short, color, label) {
+  recordMarker(short, color, label, traceId = null) {
     const tMs = this.currentTimelineMs();
-    this.markers.push({ tMs, short, color, label });
+    this.markers.push({ tMs, short, color, label, traceId });
     return tMs;
+  }
+
+  _layout(w) {
+    const padX = 10;
+    const gap = 2;
+    const barW = Math.max(2, (w - padX * 2 - (WINDOW_BARS - 1) * gap) / WINDOW_BARS);
+    const endIdx = this.history.length ? Math.min(this.viewEndIdx, this.history.length - 1) : -1;
+    const startIdx = endIdx - WINDOW_BARS + 1;
+    return { padX, gap, barW, startIdx, endIdx };
+  }
+
+  _xForTime(tMs, padX, gap, barW, startIdx, endIdx) {
+    const firstValidIdx = Math.max(0, startIdx);
+    if (endIdx < firstValidIdx) return null;
+    let slot = WINDOW_BARS - 1;
+    for (let s = firstValidIdx; s <= endIdx; s++) {
+      if (this.history[s].tMs >= tMs) {
+        slot = s - startIdx;
+        break;
+      }
+    }
+    return padX + slot * (barW + gap) + barW * 0.5;
+  }
+
+  _handleCanvasClick(ev) {
+    if (!this.history.length) return;
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const clickX = ev.clientX - rect.left;
+    const { padX, gap, barW, startIdx, endIdx } = this._layout(rect.width);
+    if (endIdx < 0) return;
+    const firstValidIdx = Math.max(0, startIdx);
+    const minT = this.history[firstValidIdx].tMs;
+    const maxT = this.history[endIdx].tMs;
+
+    // 1. Prefer snapping to a visible decision marker if clicked nearby.
+    let bestMarker = null;
+    let bestDist = 18;
+    for (let i = 0; i < this.markers.length; i++) {
+      const mk = this.markers[i];
+      if (mk.tMs < minT || mk.tMs > maxT + SAMPLE_STEP_MS) continue;
+      const mx = this._xForTime(mk.tMs, padX, gap, barW, startIdx, endIdx);
+      if (mx === null) continue;
+      const dist = Math.abs(mx - clickX);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        bestMarker = mk;
+      }
+    }
+
+    let targetMs;
+    if (bestMarker) {
+      targetMs = bestMarker.tMs;
+    } else {
+      const slot = Math.round((clickX - padX - barW * 0.5) / (barW + gap));
+      const idx = Math.max(firstValidIdx, Math.min(endIdx, startIdx + slot));
+      targetMs = this.history[idx].tMs;
+    }
+
+    this.selectedMs = targetMs;
+    this.followLive = false;
+    this.syncScrubber();
+    if (this.onSelectTime) {
+      this.onSelectTime(targetMs, bestMarker);
+    }
   }
 
   _updateSilenceBar(snap) {
@@ -220,6 +303,33 @@ export class WaveformMonitor {
     c2d.globalAlpha = 1;
   }
 
+  _drawSelection(w, h, padX, gap, barW, startIdx, endIdx) {
+    if (this.selectedMs === null || endIdx < 0) return;
+    const firstValidIdx = Math.max(0, startIdx);
+    const minT = this.history[firstValidIdx].tMs;
+    const maxT = this.history[endIdx].tMs;
+    if (this.selectedMs < minT - SAMPLE_STEP_MS || this.selectedMs > maxT + SAMPLE_STEP_MS) return;
+    const x = this._xForTime(this.selectedMs, padX, gap, barW, startIdx, endIdx);
+    if (x === null) return;
+
+    const c2d = this.c2d;
+    c2d.save();
+    c2d.strokeStyle = "#22d3ee";
+    c2d.lineWidth = 2;
+    c2d.shadowColor = "rgba(34, 211, 238, 0.7)";
+    c2d.shadowBlur = 6;
+    c2d.beginPath();
+    c2d.moveTo(x, 2);
+    c2d.lineTo(x, h - 2);
+    c2d.stroke();
+
+    c2d.fillStyle = "#22d3ee";
+    c2d.beginPath();
+    c2d.arc(x, 6, 3.5, 0, Math.PI * 2);
+    c2d.fill();
+    c2d.restore();
+  }
+
   _drawLiveScope(snap, w, h, midY) {
     if (!snap.live || !this.followLive) return;
     const activeAnalyser = snap.stage === "agent" ? snap.agentAnalyser : snap.micAnalyser;
@@ -271,14 +381,11 @@ export class WaveformMonitor {
     c2d.lineTo(w, midY);
     c2d.stroke();
 
-    const padX = 10;
-    const gap = 2;
-    const barW = Math.max(2, (w - padX * 2 - (WINDOW_BARS - 1) * gap) / WINDOW_BARS);
-    const endIdx = this.history.length ? Math.min(this.viewEndIdx, this.history.length - 1) : -1;
-    const startIdx = endIdx - WINDOW_BARS + 1;
+    const { padX, gap, barW, startIdx, endIdx } = this._layout(w);
 
     this._drawBars(w, h, midY, padX, gap, barW, startIdx);
     this._drawMarkers(w, h, padX, gap, barW, startIdx, endIdx);
+    this._drawSelection(w, h, padX, gap, barW, startIdx, endIdx);
     this._drawLiveScope(snap, w, h, midY);
   }
 }
