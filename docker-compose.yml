@@ -4,7 +4,7 @@ services:
       context: ./inference-worker
       dockerfile: Dockerfile
       args:
-        INSTALL_ONNX: "${VOXFLOW_INSTALL_ONNX:-0}"
+        INSTALL_ONNX: "${VOXFLOW_INSTALL_ONNX:-1}"
     image: voxflow-infer-worker:latest
     container_name: voxflow-infer-worker
     restart: unless-stopped
@@ -26,7 +26,7 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        ENABLE_SILERO_ONNX: "${VOXFLOW_ENABLE_SILERO_ONNX:-0}"
+        ENABLE_SILERO_ONNX: "${VOXFLOW_ENABLE_SILERO_ONNX:-1}"
     image: voxflow-server:latest
     container_name: voxflow-server
     restart: unless-stopped

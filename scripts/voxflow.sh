@@ -2,11 +2,11 @@
 # voxflow.sh - Build Docker images and manage the voxflow-server + inference-worker lifecycle.
 #
 # Usage:
-#   ./scripts/voxflow.sh build [--no-cache] [--onnx] [--silero] [--no-prune]
+#   ./scripts/voxflow.sh build [--no-cache] [--no-onnx] [--no-silero] [--no-models] [--no-prune]
 #   ./scripts/voxflow.sh start
 #   ./scripts/voxflow.sh stop [--no-prune]
 #   ./scripts/voxflow.sh restart [--no-prune]
-#   ./scripts/voxflow.sh rebuild [--no-cache] [--onnx] [--silero] [--no-prune]
+#   ./scripts/voxflow.sh rebuild [--no-cache] [--no-onnx] [--no-silero] [--no-models] [--no-prune]
 #   ./scripts/voxflow.sh prune [--all]
 #   ./scripts/voxflow.sh status
 #   ./scripts/voxflow.sh logs [service]
@@ -154,17 +154,22 @@ cmd_build() {
   load_env
   local args=()
   local auto_prune="${VOXFLOW_AUTO_PRUNE:-1}"
+  export VOXFLOW_INSTALL_ONNX="${VOXFLOW_INSTALL_ONNX:-1}"
+  export VOXFLOW_ENABLE_SILERO_ONNX="${VOXFLOW_ENABLE_SILERO_ONNX:-1}"
   for arg in "$@"; do
     case "$arg" in
-      --no-cache) args+=(--no-cache) ;;
-      --onnx)     export VOXFLOW_INSTALL_ONNX=1 ;;
-      --silero)   export VOXFLOW_ENABLE_SILERO_ONNX=1 ;;
-      --no-prune) auto_prune=0 ;;
-      *)          die "Unknown option: $arg" ;;
+      --no-cache)  args+=(--no-cache) ;;
+      --onnx)      export VOXFLOW_INSTALL_ONNX=1 ;;
+      --silero)    export VOXFLOW_ENABLE_SILERO_ONNX=1 ;;
+      --no-onnx)   export VOXFLOW_INSTALL_ONNX=0 ;;
+      --no-silero) export VOXFLOW_ENABLE_SILERO_ONNX=0 ;;
+      --no-models) export VOXFLOW_INSTALL_ONNX=0; export VOXFLOW_ENABLE_SILERO_ONNX=0 ;;
+      --no-prune)  auto_prune=0 ;;
+      *)           die "Unknown option: $arg" ;;
     esac
   done
   mkdir -p "${ROOT_DIR}/models" "${ROOT_DIR}/out"
-  log "Building Docker images (VOXFLOW_INSTALL_ONNX=${VOXFLOW_INSTALL_ONNX:-0}, VOXFLOW_ENABLE_SILERO_ONNX=${VOXFLOW_ENABLE_SILERO_ONNX:-0}) ..."
+  log "Building Docker images (VOXFLOW_INSTALL_ONNX=${VOXFLOW_INSTALL_ONNX}, VOXFLOW_ENABLE_SILERO_ONNX=${VOXFLOW_ENABLE_SILERO_ONNX}) ..."
   "${COMPOSE_CMD[@]}" build ${args[@]+"${args[@]}"}
   log "Docker image build complete."
   if [[ "$auto_prune" == "1" ]]; then
@@ -227,17 +232,22 @@ cmd_rebuild() {
   load_env
   local build_args=()
   local auto_prune="${VOXFLOW_AUTO_PRUNE:-1}"
+  export VOXFLOW_INSTALL_ONNX="${VOXFLOW_INSTALL_ONNX:-1}"
+  export VOXFLOW_ENABLE_SILERO_ONNX="${VOXFLOW_ENABLE_SILERO_ONNX:-1}"
   for arg in "$@"; do
     case "$arg" in
-      --no-cache) build_args+=(--no-cache) ;;
-      --onnx)     export VOXFLOW_INSTALL_ONNX=1 ;;
-      --silero)   export VOXFLOW_ENABLE_SILERO_ONNX=1 ;;
-      --no-prune) auto_prune=0 ;;
-      *)          die "Unknown option: $arg" ;;
+      --no-cache)  build_args+=(--no-cache) ;;
+      --onnx)      export VOXFLOW_INSTALL_ONNX=1 ;;
+      --silero)    export VOXFLOW_ENABLE_SILERO_ONNX=1 ;;
+      --no-onnx)   export VOXFLOW_INSTALL_ONNX=0 ;;
+      --no-silero) export VOXFLOW_ENABLE_SILERO_ONNX=0 ;;
+      --no-models) export VOXFLOW_INSTALL_ONNX=0; export VOXFLOW_ENABLE_SILERO_ONNX=0 ;;
+      --no-prune)  auto_prune=0 ;;
+      *)           die "Unknown option: $arg" ;;
     esac
   done
   mkdir -p "${ROOT_DIR}/models" "${ROOT_DIR}/out"
-  log "Rebuilding and starting container stack (VOXFLOW_INSTALL_ONNX=${VOXFLOW_INSTALL_ONNX:-0}, VOXFLOW_ENABLE_SILERO_ONNX=${VOXFLOW_ENABLE_SILERO_ONNX:-0}) ..."
+  log "Rebuilding and starting container stack (VOXFLOW_INSTALL_ONNX=${VOXFLOW_INSTALL_ONNX}, VOXFLOW_ENABLE_SILERO_ONNX=${VOXFLOW_ENABLE_SILERO_ONNX}) ..."
   if ((${#build_args[@]} > 0)); then
     "${COMPOSE_CMD[@]}" build "${build_args[@]}"
     "${COMPOSE_CMD[@]}" up -d --force-recreate --remove-orphans
@@ -358,11 +368,13 @@ usage() {
 Usage: ./scripts/voxflow.sh <command> [options]
 
 Docker lifecycle:
-  build [--no-cache] [--onnx] [--silero] [--no-prune]    Build images and prune dangling images / expired cache
+  build [--no-cache] [--no-onnx] [--no-silero] [--no-models] [--no-prune]
+                                                         Build images (ONNX + Silero enabled by default) and prune cache
   start                                                  Start container stack in background and wait for health
   stop [--no-prune]                                      Stop and remove container stack, prune dangling images
   restart [--no-prune]                                   Restart container stack and prune dangling images
-  rebuild [--no-cache] [--onnx] [--silero] [--no-prune]  Rebuild, recreate, and prune after health check passes
+  rebuild [--no-cache] [--no-onnx] [--no-silero] [--no-models] [--no-prune]
+                                                         Rebuild (ONNX + Silero enabled by default), recreate, and prune
   prune [--all]                                          Clean stopped project containers, dangling images, and build cache
   status                                                 Show container status
   logs [service]                                         Follow logs (voxflow-server | inference-worker)

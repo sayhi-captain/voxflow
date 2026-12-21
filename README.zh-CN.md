@@ -150,8 +150,9 @@ make web-test   # 浏览器 PCM/重采样/缓冲逻辑单测
 # 2. 复制并填写 .env 凭证与策略配置
 cp .env.example .env
 
-# 3. 构建并启动 inference-worker (--onnx) 与 voxflow-server (--silero)
-./scripts/voxflow.sh rebuild --onnx --silero
+# 3. 构建并启动 inference-worker 与 voxflow-server（默认内置 ONNX + Silero 运行时）
+./scripts/voxflow.sh rebuild
+# 如需轻量/零 CGO 构建（不装本地模型运行时），可按需追加：--no-onnx | --no-silero | --no-models
 # 浏览器打开 127.0.0.1:8080 点击 "Start call" 开始通话
 ```
 

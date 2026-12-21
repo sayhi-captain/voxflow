@@ -153,8 +153,9 @@ Requires Go 1.24+ (core media/orchestration kernel uses stdlib only; `github.com
 # 2. Configure credentials and strategies in .env
 cp .env.example .env
 
-# 3. Build and start both inference-worker (--onnx) and voxflow-server (--silero)
-./scripts/voxflow.sh rebuild --onnx --silero
+# 3. Build and start both inference-worker and voxflow-server (ONNX + Silero runtimes enabled by default)
+./scripts/voxflow.sh rebuild
+# Optional flags for lightweight / zero-CGO builds without local model runtimes: --no-onnx | --no-silero | --no-models
 # Open 127.0.0.1:8080 in your browser and press "Start call"
 ```
 
