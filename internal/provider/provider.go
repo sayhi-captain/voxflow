@@ -38,6 +38,12 @@ type ToolDef struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
+	// SideEffect marks state-mutating tools (e.g. booking, refund, payment) so
+	// barge-in cancellation preserves an audit record instead of silently
+	// pretending the call never happened. Default false = read-only.
+	SideEffect bool `json:"-"`
+	// TimeoutMs optionally overrides the per-tool execution timeout (0 = session default).
+	TimeoutMs int `json:"-"`
 }
 
 // ToolCall is a single function invocation requested by the LLM.
@@ -45,6 +51,10 @@ type ToolCall struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
 	Arguments string `json:"arguments"`
+	// IdempotencyKey is a deterministic per-call/turn/round/tool_call_id key
+	// populated by the session before execution so downstream side-effecting
+	// APIs can safely deduplicate retries.
+	IdempotencyKey string `json:"-"`
 }
 
 // ToolExecutor runs tool calls requested by the LLM. Implementations must

@@ -60,6 +60,8 @@ func (s *Session) resetGenLocked() {
 	s.llmReasoningMs = 0
 	s.chunkIdx = 0
 	s.genStage = ""
+	s.genHistStart = -1
+	s.genFailed = false
 	s.toolRound = 0
 	s.genLog = nil
 	s.sentSamples = 0
@@ -140,11 +142,13 @@ func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.T
 	}
 	s.clearUserTextLocked()
 	s.userText = text
+	histStart := len(s.hist)
 	if text != "" {
 		s.hist = append(s.hist, provider.Message{Role: "user", Content: text})
 		s.notifyText("user", text)
 	}
 	s.resetGenLocked()
+	s.genHistStart = histStart
 	s.committedWithPendingASR = hasPendingASR
 	s.committedFinalPrefix = finalPrefix
 	s.speechEndTs = speechEnd

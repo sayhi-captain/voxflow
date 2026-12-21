@@ -411,3 +411,142 @@ func TestBuildLLMRequestNeverStartsWithOrphanedToolMessage(t *testing.T) {
 		t.Fatalf("truncated history = %+v, want leading tool message trimmed", req.History)
 	}
 }
+
+func TestToolRoundRollbackOnFollowUpErrorAndLateContinuation(t *testing.T) {
+	tools := []provider.ToolDef{{Name: "lookup"}}
+	exec := funcToolExecutor{fn: func(_ context.Context, call provider.ToolCall) (string, error) {
+		return "ok:" + call.ID, nil
+	}}
+
+	// Case 1: follow-up LLM fails after a completed tool round -> entire turn
+	// (user + assistant tool_calls + tool result) must be rolled back.
+	r1 := newToolRig(t, tools, exec, 4)
+	r1.speakAndCommit("check order 42")
+	r1.llm.waitCalls(t, 1)
+	r1.llm.sink(0)(provider.LLMChunk{
+		ToolCalls: []provider.ToolCall{{ID: "c1", Name: "lookup", Arguments: `{}`}},
+		Final:     true,
+	})
+	r1.llm.waitCalls(t, 2)
+	r1.llm.sink(1)(provider.LLMChunk{Err: errors.New("upstream 500")})
+
+	if st := r1.s.Stats(); st.State != state.Listening {
+		t.Fatalf("state after follow-up error = %s, want Listening", st.State)
+	}
+	if hist := r1.s.History(); len(hist) != 0 {
+		t.Fatalf("history after follow-up error = %+v, want empty rollback", hist)
+	}
+
+	// Case 2: user speaks late continuation while follow-up LLM is still thinking ->
+	// entire tool round must be rolled back so next commit doesn't leave orphaned tool messages.
+	r2 := newToolRig(t, tools, exec, 4)
+	r2.speakAndCommit("check order 99")
+	r2.llm.waitCalls(t, 1)
+	r2.llm.sink(0)(provider.LLMChunk{
+		ToolCalls: []provider.ToolCall{{ID: "c2", Name: "lookup", Arguments: `{}`}},
+		Final:     true,
+	})
+	r2.llm.waitCalls(t, 2)
+
+	r2.s.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: r2.now, PtsSamples: r2.now})
+	r2.s.OnASR(provider.ASRResult{Text: "and also shipping", Final: true})
+
+	if hist := r2.s.History(); len(hist) != 0 {
+		t.Fatalf("history after late continuation post-tool = %+v, want empty rollback", hist)
+	}
+}
+
+func TestToolCallTimeoutReportsErrorWithoutFailingTurn(t *testing.T) {
+	tools := []provider.ToolDef{
+		{Name: "slow_api", TimeoutMs: 50},
+	}
+	exec := funcToolExecutor{fn: func(ctx context.Context, _ provider.ToolCall) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}}
+
+	r := newToolRig(t, tools, exec, 4)
+	r.speakAndCommit("check slow api")
+	r.llm.waitCalls(t, 1)
+
+	r.llm.sink(0)(provider.LLMChunk{
+		ToolCalls: []provider.ToolCall{{ID: "c_timeout", Name: "slow_api", Arguments: `{}`}},
+		Final:     true,
+	})
+	// Tool times out after 50ms, but turn stays alive and feeds timeout error to round 2.
+	r.llm.waitCalls(t, 2)
+	h := r.llm.req(1).History
+	last := h[len(h)-1]
+	if last.Role != "tool" || last.ToolCallID != "c_timeout" || !strings.Contains(last.Content, "timed out after 50ms") {
+		t.Fatalf("expected timeout tool result, got %+v", last)
+	}
+
+	r.llm.sink(1)(provider.LLMChunk{Text: "That service timed out.", Final: true})
+	r.tts.sink(provider.TTSAudio{First: true, PCM: pcm(320, 5), Final: true})
+	r.s.PumpFrame()
+	r.s.PumpFrame()
+	if st := r.s.Stats(); st.State != state.Listening || st.TurnsAnswered != 1 {
+		t.Fatalf("stats = %+v, want Listening & TurnsAnswered=1", st)
+	}
+}
+
+func TestToolCallIdempotencyKeyAndSideEffectBargeInAuditNote(t *testing.T) {
+	tools := []provider.ToolDef{
+		{Name: "charge_card", SideEffect: true},
+	}
+	started := make(chan provider.ToolCall, 1)
+	cancelled := make(chan struct{}, 1)
+	exec := funcToolExecutor{fn: func(ctx context.Context, call provider.ToolCall) (string, error) {
+		started <- call
+		<-ctx.Done()
+		cancelled <- struct{}{}
+		return "", ctx.Err()
+	}}
+
+	r := newToolRig(t, tools, exec, 4)
+	r.s.mu.Lock()
+	r.s.d.CallUUID = "11111111-2222-4333-8444-555555555555"
+	r.s.mu.Unlock()
+
+	r.speakAndCommit("charge my card ten dollars")
+	r.llm.waitCalls(t, 1)
+	r.llm.sink(0)(provider.LLMChunk{
+		ToolCalls: []provider.ToolCall{{ID: "call_pay_1", Name: "charge_card", Arguments: `{"amount":10}`}},
+		Final:     true,
+	})
+
+	var gotCall provider.ToolCall
+	select {
+	case gotCall = <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("side-effect tool never started")
+	}
+	wantKey := "11111111-2222-4333-8444-555555555555:1:1:call_pay_1"
+	if gotCall.IdempotencyKey != wantKey {
+		t.Fatalf("IdempotencyKey = %q, want %q", gotCall.IdempotencyKey, wantKey)
+	}
+
+	// Barge in while side-effect tool is in flight.
+	r.s.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: r.now, PtsSamples: r.now})
+	r.s.OnASR(provider.ASRResult{Text: "wait hold on", Final: true})
+
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("side-effect tool was not cancelled on barge-in")
+	}
+	// Give the goroutine a moment to append the audit note.
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(r.s.History()) > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	hist := r.s.History()
+	if len(hist) != 1 || hist[0].Role != "assistant" ||
+		!strings.Contains(hist[0].Content, "charge_card") ||
+		!strings.Contains(hist[0].Content, wantKey) {
+		t.Fatalf("expected side-effect audit note in history, got %+v", hist)
+	}
+}

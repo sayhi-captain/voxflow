@@ -913,10 +913,10 @@
         state.agentSpeaking = true;
         agentSpeakingSince = performance.now();
         state.agentPlayedMs = 0;
-        if (typeof e.turn_id === "number") {
-          currentGenId = e.turn_id;
+        if (typeof e.gen_id === "number" && e.gen_id > 0) {
+          currentGenId = e.gen_id;
           if (player) {
-            player.port.postMessage({ type: "set_gen", gen_id: e.turn_id });
+            player.port.postMessage({ type: "set_gen", gen_id: e.gen_id });
           }
         }
         if (activeTransport === "webrtc") {

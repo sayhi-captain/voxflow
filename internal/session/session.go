@@ -99,6 +99,7 @@ func (c Capabilities) LogAttrs() []slog.Attr {
 // Deps are the collaborators of one session.
 type Deps struct {
 	ID        uint32
+	CallUUID  string // optional globally unique call ID (UUID v4) for logs & tool idempotency
 	Clock     clock.Clock
 	Cfg       experiment.Config
 	Policy    arbiter.Endpoint
@@ -175,6 +176,8 @@ type Deps struct {
 	ToolExecutor provider.ToolExecutor
 	// MaxToolRounds caps consecutive tool-calling rounds per turn (0 = default 4).
 	MaxToolRounds int
+	// ToolTimeout overrides the default per-tool execution timeout (0 = default 10s).
+	ToolTimeout time.Duration
 }
 
 // Stats is a snapshot of session counters.
@@ -270,14 +273,16 @@ type Session struct {
 	hist []provider.Message
 
 	// agent side (one generation at a time)
-	gen       uint64
-	genCtx    context.Context
-	genCancel context.CancelFunc
-	genLog    *slog.Logger
-	genStage  string // "llm_headers", "llm_stream", "tool_call", or "tts"
-	toolRound int
-	route     clock.Timer
-	done      clock.Timer
+	gen          uint64
+	genCtx       context.Context
+	genCancel    context.CancelFunc
+	genLog       *slog.Logger
+	genStage     string // "llm_headers", "llm_stream", "tool_call", or "tts"
+	genHistStart int    // len(s.hist) before committing the active generation's user message (-1 = unset)
+	genFailed    bool   // true if provider failed after playback started (e.g. during filler)
+	toolRound    int
+	route        clock.Timer
+	done         clock.Timer
 
 	speechEndTs      int64
 	commitTs         int64

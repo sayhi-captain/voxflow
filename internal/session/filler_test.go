@@ -2,6 +2,7 @@ package session
 
 import (
 	"bytes"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
@@ -282,5 +283,73 @@ func TestFillerRespectsBargeInDuringPlayback(t *testing.T) {
 		if msg.Role == "assistant" {
 			t.Fatalf("filler-only barge-in polluted assistant history: %+v", msg)
 		}
+	}
+}
+
+func TestFillerFailureDoesNotCountAnsweredOrPolluteHistory(t *testing.T) {
+	fm := NewFillerManager(map[string][]FillerClip{
+		"en-US": {{Name: "hmm_wait", PCM: pcm(640, 42)}}, // 2 frames = 40ms
+	})
+	fr := newFillerRig(t, "en-US", 400, fm, "")
+	fr.speakAndCommit("Check my balance")
+
+	// Trigger filler after 400ms (transitions to Speaking with filler PCM).
+	fr.clk.AdvanceSamples(clock.MsToSamples(450))
+	fr.s.PumpFrame() // plays 1st filler frame
+	if fr.s.Stats().State != state.Speaking {
+		t.Fatalf("state = %s, want Speaking during filler", fr.s.Stats().State)
+	}
+
+	// Upstream LLM fails before any real TTS audio arrives.
+	fr.llm.sink(provider.LLMChunk{Err: errors.New("upstream timeout")})
+
+	// Drain remaining filler frame and complete turn.
+	fr.s.PumpFrame()
+	fr.s.PumpFrame()
+
+	st := fr.s.Stats()
+	if st.State != state.Listening {
+		t.Fatalf("state after filler+LLM failure = %s, want Listening", st.State)
+	}
+	if st.TurnsAnswered != 0 {
+		t.Fatalf("TurnsAnswered = %d, want 0 when LLM failed after filler", st.TurnsAnswered)
+	}
+	if hist := fr.s.History(); len(hist) != 0 {
+		t.Fatalf("history after filler+LLM failure = %+v, want empty rollback", hist)
+	}
+}
+
+func TestTTSFailurePlaysErrorFallbackClipWithoutCountingTurn(t *testing.T) {
+	fm := NewFillerManager(nil)
+	fm.AddError("en-US", FillerClip{Name: "error_en_retry", PCM: pcm(640, 88)}) // 2 frames = 40ms
+
+	fr := newFillerRig(t, "en-US", 800, fm, "")
+	fr.speakAndCommit("Tell me a joke")
+
+	// LLM responds, then TTS fails before sending any audio.
+	fr.llm.sink(provider.LLMChunk{Text: "Why did the chicken cross the road?", Final: true})
+	fr.tts.sink(provider.TTSAudio{Err: errors.New("tts websocket reset")})
+
+	// PumpFrame should play the cached error fallback clip instead of dead air.
+	fr.s.PumpFrame()
+	fr.s.PumpFrame()
+	if len(fr.frames) != 2 || fr.frames[0][0] != 88 || fr.frames[1][319] != 88 {
+		t.Fatalf("expected 2 error fallback frames (val=88), got len=%d", len(fr.frames))
+	}
+	// Complete turn after fallback clip finishes.
+	fr.s.PumpFrame()
+
+	st := fr.s.Stats()
+	if st.State != state.Listening {
+		t.Fatalf("state after error fallback = %s, want Listening", st.State)
+	}
+	if st.TurnsAnswered != 0 {
+		t.Fatalf("TurnsAnswered = %d, want 0 after error fallback", st.TurnsAnswered)
+	}
+	if hist := fr.s.History(); len(hist) != 0 {
+		t.Fatalf("history after error fallback = %+v, want empty rollback", hist)
+	}
+	if !strings.Contains(fr.logBuf.String(), "msg=error_fallback_played") {
+		t.Fatalf("expected error_fallback_played in logs:\n%s", fr.logBuf.String())
 	}
 }

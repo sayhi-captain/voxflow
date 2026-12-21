@@ -25,17 +25,21 @@ type FillerClip struct {
 // (e.g. "en-US", "zh-CN") and selects clips round-robin. Safe for concurrent
 // use across multiple sessions.
 type FillerManager struct {
-	mu      sync.Mutex
-	byLang  map[string][]FillerClip
-	nextIdx map[string]int
+	mu           sync.Mutex
+	byLang       map[string][]FillerClip
+	nextIdx      map[string]int
+	errorByLang  map[string][]FillerClip
+	errorNextIdx map[string]int
 }
 
 // NewFillerManager builds a FillerManager from language-keyed clips, copying
 // PCM buffers defensively and ignoring empty clips.
 func NewFillerManager(clipsByLang map[string][]FillerClip) *FillerManager {
 	m := &FillerManager{
-		byLang:  make(map[string][]FillerClip, len(clipsByLang)),
-		nextIdx: make(map[string]int, len(clipsByLang)),
+		byLang:       make(map[string][]FillerClip, len(clipsByLang)),
+		nextIdx:      make(map[string]int, len(clipsByLang)),
+		errorByLang:  make(map[string][]FillerClip),
+		errorNextIdx: make(map[string]int),
 	}
 	for lang, clips := range clipsByLang {
 		for _, c := range clips {
@@ -67,6 +71,15 @@ func LoadFillerDir(dir string) (*FillerManager, error) {
 			return nil, err
 		}
 		stem := strings.TrimSuffix(name, filepath.Ext(name))
+		if strings.HasPrefix(strings.ToLower(stem), "error_") {
+			rest := stem[len("error_"):]
+			lang := "default"
+			if idx := strings.IndexByte(rest, '_'); idx > 0 {
+				lang = rest[:idx]
+			}
+			m.AddError(lang, FillerClip{Name: stem, PCM: pcm})
+			continue
+		}
 		lang := stem
 		if idx := strings.IndexByte(stem, '_'); idx > 0 {
 			lang = stem[:idx]
@@ -116,6 +129,43 @@ func (m *FillerManager) Pick(lang string) (FillerClip, bool) {
 	return clips[idx], true
 }
 
+// AddError registers a pre-synthesized PCM16 error/retry prompt clip for lang
+// (played when TTS/LLM fails before audio reaches the caller). Empty clips are ignored.
+func (m *FillerManager) AddError(lang string, clip FillerClip) {
+	if m == nil || len(clip.PCM) == 0 {
+		return
+	}
+	key := normalizeFillerLang(lang)
+	cp := FillerClip{
+		Name: clip.Name,
+		PCM:  append([]int16(nil), clip.PCM...),
+	}
+	m.mu.Lock()
+	if m.errorByLang == nil {
+		m.errorByLang = make(map[string][]FillerClip)
+		m.errorNextIdx = make(map[string]int)
+	}
+	m.errorByLang[key] = append(m.errorByLang[key], cp)
+	m.mu.Unlock()
+}
+
+// PickError returns the next pre-cached error/retry prompt clip for lang.
+func (m *FillerManager) PickError(lang string) (FillerClip, bool) {
+	if m == nil {
+		return FillerClip{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key, ok := resolveKeyFromMap(m.errorByLang, lang)
+	if !ok {
+		return FillerClip{}, false
+	}
+	clips := m.errorByLang[key]
+	idx := m.errorNextIdx[key] % len(clips)
+	m.errorNextIdx[key] = idx + 1
+	return clips[idx], true
+}
+
 // HasClips reports whether at least one clip can be resolved for lang.
 func (m *FillerManager) HasClips(lang string) bool {
 	if m == nil {
@@ -142,28 +192,32 @@ func (m *FillerManager) Len() int {
 }
 
 func (m *FillerManager) resolveKeyLocked(lang string) (string, bool) {
-	if len(m.byLang) == 0 {
+	return resolveKeyFromMap(m.byLang, lang)
+}
+
+func resolveKeyFromMap(byLang map[string][]FillerClip, lang string) (string, bool) {
+	if len(byLang) == 0 {
 		return "", false
 	}
 	trimmed := strings.ToLower(strings.TrimSpace(lang))
 	norm := strings.ReplaceAll(trimmed, "_", "-")
 	if norm != "" && norm != "multi" {
-		if len(m.byLang[norm]) > 0 {
+		if len(byLang[norm]) > 0 {
 			return norm, true
 		}
 		base := primaryLangSubtag(norm)
-		if len(m.byLang[base]) > 0 {
+		if len(byLang[base]) > 0 {
 			return base, true
 		}
 		// Match e.g. "en" against "en-us" or "zh" against "zh-cn".
 		prefix := base + "-"
-		for k, clips := range m.byLang {
+		for k, clips := range byLang {
 			if len(clips) > 0 && strings.HasPrefix(k, prefix) {
 				return k, true
 			}
 		}
 	}
-	if len(m.byLang["default"]) > 0 {
+	if len(byLang["default"]) > 0 {
 		return "default", true
 	}
 	return "", false

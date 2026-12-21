@@ -39,6 +39,13 @@ func (s *Session) PumpFrame() {
 			s.frame[i] = 0
 		}
 		s.pcm = s.pcm[n:]
+		if len(s.pcm) == 0 {
+			s.pcm = nil
+		} else if cap(s.pcm) > 16384 && len(s.pcm)*4 < cap(s.pcm) {
+			compacted := make([]int16, len(s.pcm))
+			copy(compacted, s.pcm)
+			s.pcm = compacted
+		}
 		s.sentSamples += int64(n)
 		if s.barge != nil && s.barge.Enabled() {
 			s.barge.OnAgentAudio(s.frame[:])
@@ -155,14 +162,19 @@ func (s *Session) completeLocked(gen uint64) {
 	}
 	now := s.now()
 	endCall := s.endCallPending
-	s.turnsAnswered++
+	failedWithoutTTS := s.genFailed && !s.ttsAudioSeen
+	if !failedWithoutTTS {
+		s.turnsAnswered++
+	}
 	var ttsDonePayload map[string]any
 	if endCall {
 		ttsDonePayload = map[string]any{"end_call": true}
 	}
 	s.emit(telemetry.TTSCompleted, now, gen, 0, ttsDonePayload)
 	reply := strings.TrimSpace(s.reply.String())
-	if reply != "" {
+	if failedWithoutTTS {
+		s.dropTurnHistoryLocked()
+	} else if reply != "" {
 		s.lastAgentText = reply
 		s.hist = append(s.hist, provider.Message{Role: "assistant", Content: reply})
 		s.notifyText("agent", reply)
@@ -276,7 +288,7 @@ func (s *Session) cancelPendingGenLocked(reason string, adapt bool, carryText st
 	s.genCancel()
 	s.id.CancelGen(gen)
 	if s.userText != "" {
-		s.dropLastUserMsgLocked()
+		s.dropTurnHistoryLocked()
 		s.userText = ""
 	}
 	s.carry = carryText

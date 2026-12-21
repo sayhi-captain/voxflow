@@ -315,6 +315,28 @@ func (s *Session) failGenLocked(gen uint64, component string, err error) {
 	endCall := s.endCallPending
 	switch s.m.State() {
 	case state.Thinking:
+		if !endCall && !s.firstFrame && len(s.pcm) == 0 && s.d.Fillers != nil && s.d.Out != nil {
+			langTag := s.effectiveLanguageLocked()
+			if clip, ok := s.d.Fillers.PickError(langTag); ok && len(clip.PCM) > 0 {
+				s.stopFillerTimerLocked()
+				if s.route != nil {
+					s.route.Stop()
+				}
+				s.genFailed = true
+				s.ttsDone = true
+				s.genCancel()
+				s.pcm = append(s.pcm, clip.PCM...)
+				if s.genLog != nil {
+					s.genLog.LogAttrs(s.genCtx, slog.LevelWarn, "error_fallback_played",
+						slog.String("component", component),
+						slog.String("clip", clip.Name),
+						slog.String("language", langTag),
+						slog.Int("samples", len(clip.PCM)),
+					)
+				}
+				return
+			}
+		}
 		if _, e := s.m.Apply(state.LateContinuation); e != nil {
 			return
 		}
@@ -323,7 +345,7 @@ func (s *Session) failGenLocked(gen uint64, component string, err error) {
 		}
 		s.genCancel()
 		s.id.CancelGen(gen)
-		s.dropLastUserMsgLocked()
+		s.dropTurnHistoryLocked()
 		s.userText = "" // the user was not answered; they will have to repeat
 		s.resetGenLocked()
 		if endCall {
@@ -332,12 +354,17 @@ func (s *Session) failGenLocked(gen uint64, component string, err error) {
 			s.requestHangupLocked("agent_hangup")
 		}
 	case state.Speaking, state.InterruptPending:
+		s.genFailed = true
 		s.genCancel()
 		s.ttsDone = true
 	}
 }
 
-func (s *Session) dropLastUserMsgLocked() {
+func (s *Session) dropTurnHistoryLocked() {
+	if s.genHistStart >= 0 && s.genHistStart <= len(s.hist) {
+		s.hist = s.hist[:s.genHistStart]
+		return
+	}
 	if n := len(s.hist); n > 0 && s.hist[n-1].Role == "user" {
 		s.hist = s.hist[:n-1]
 	}
