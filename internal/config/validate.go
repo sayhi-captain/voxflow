@@ -54,6 +54,12 @@ func (c Config) Validate() error {
 	if c.Server.MaxSilenceTimeouts < 0 {
 		errs = append(errs, errors.New("server.max_silence_timeouts must be >= 0"))
 	}
+	if c.WebRTC.DisconnectGraceMs < 0 {
+		errs = append(errs, errors.New("webrtc.disconnect_grace_ms must be >= 0"))
+	}
+	if c.WebRTC.ConnectTimeoutMs < 0 {
+		errs = append(errs, errors.New("webrtc.connect_timeout_ms must be >= 0"))
+	}
 	if c.Session.MaxHistory <= 0 {
 		errs = append(errs, errors.New("session.max_history must be positive"))
 	}

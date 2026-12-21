@@ -183,6 +183,8 @@ func run() error {
 		TURNCredential:    string(cfg.WebRTC.TURNCredential),
 		TURNSharedSecret:  string(cfg.WebRTC.TURNSharedSecret),
 		TURNCredentialTTL: time.Duration(cfg.WebRTC.TURNCredentialTTLSec) * time.Second,
+		DisconnectGrace:   time.Duration(cfg.WebRTC.DisconnectGraceMs) * time.Millisecond,
+		ConnectTimeout:    time.Duration(cfg.WebRTC.ConnectTimeoutMs) * time.Millisecond,
 		Log:               log,
 	})
 	if err != nil {
@@ -319,7 +321,14 @@ func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, rtcSrv 
 	mux.HandleFunc("/rtc/ice", rtcSrv.ServeICE)
 	mux.HandleFunc("/rtc/offer", rtcSrv.ServeOffer)
 	mux.HandleFunc("/rtc/restart", rtcSrv.ServeRestart)
-	mux.Handle("/metrics", prom.Handler())
+	metricsHandler := prom.Handler()
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if !srv.AuthorizeRequest(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		metricsHandler.ServeHTTP(w, r)
+	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		if srv.IsDraining() {
 			http.Error(w, "draining", http.StatusServiceUnavailable)

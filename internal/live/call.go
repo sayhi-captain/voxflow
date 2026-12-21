@@ -178,9 +178,9 @@ func (s *Server) RunTransportCall(tr CallTransport, initialLang string) {
 	cancel()
 	ing.waitASRReconnect()
 	s.cfg.Pacer.Remove(id)
-	sess.Close()
 	_ = asr.Close()
 	<-asrDone
+	sess.Close()
 	c.wg.Wait()
 	c.logEnded(sess.Stats(), ingestErr)
 }

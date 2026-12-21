@@ -38,6 +38,8 @@ func Default() Config {
 		WebRTC: WebRTCConfig{
 			Port:                 8081,
 			TURNCredentialTTLSec: 3600,
+			DisconnectGraceMs:    12000,
+			ConnectTimeoutMs:     15000,
 		},
 		Session: SessionConfig{
 			SystemPrompt:            DefaultSystemPrompt,

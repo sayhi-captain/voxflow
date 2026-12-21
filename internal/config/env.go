@@ -120,6 +120,8 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 	for _, fn := range []func() error{
 		func() error { return num("VOXFLOW_WEBRTC_PORT", &cfg.WebRTC.Port) },
 		func() error { return num("VOXFLOW_WEBRTC_TURN_TTL_SEC", &cfg.WebRTC.TURNCredentialTTLSec) },
+		func() error { return num("VOXFLOW_WEBRTC_DISCONNECT_GRACE_MS", &cfg.WebRTC.DisconnectGraceMs) },
+		func() error { return num("VOXFLOW_WEBRTC_CONNECT_TIMEOUT_MS", &cfg.WebRTC.ConnectTimeoutMs) },
 		func() error { return num("VOXFLOW_MAX_CALLS", &cfg.Server.MaxCalls) },
 		func() error { return num("VOXFLOW_MAX_CALL_MINUTES", &cfg.Server.MaxCallMinutes) },
 		func() error { return num("VOXFLOW_PRESTOP_DELAY_MS", &cfg.Server.PreStopDelayMs) },

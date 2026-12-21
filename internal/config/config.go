@@ -59,6 +59,8 @@ type WebRTCConfig struct {
 	TURNCredential       Secret   `json:"-"`
 	TURNSharedSecret     Secret   `json:"-"`
 	TURNCredentialTTLSec int      `json:"turn_credential_ttl_sec,omitempty"`
+	DisconnectGraceMs    int      `json:"disconnect_grace_ms,omitempty"`
+	ConnectTimeoutMs     int      `json:"connect_timeout_ms,omitempty"`
 }
 
 type BargeInConfig struct {

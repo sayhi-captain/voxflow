@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"regexp"
 	"sync"
 	"sync/atomic"
@@ -367,5 +368,299 @@ func TestIngesterReconnectASRFailsAfterMaxAttemptsWithoutFallback(t *testing.T) 
 	}
 	if dials.Load() != maxASRReconnectAttempts {
 		t.Fatalf("dials = %d, want %d", dials.Load(), maxASRReconnectAttempts)
+	}
+}
+
+func newAuthTestRequest(t *testing.T, target, authHeader string) *http.Request {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, "http://localhost"+target, nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
+	}
+	return req
+}
+
+func TestAuthorizeRequestBearerAndQuery(t *testing.T) {
+	srv, err := New(Config{
+		Experiment: experiment.Default(),
+		Token:      "s3cr3t-token",
+		NewASR:     func(_ context.Context) (ASR, error) { return &stubASR{}, nil },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if !srv.AuthorizeRequest(newAuthTestRequest(t, "/metrics", "Bearer s3cr3t-token")) {
+		t.Fatal("expected valid Bearer token to be authorized")
+	}
+	if !srv.AuthorizeRequest(newAuthTestRequest(t, "/metrics", "bearer s3cr3t-token")) {
+		t.Fatal("expected case-insensitive bearer scheme to be authorized")
+	}
+	if !srv.AuthorizeRequest(newAuthTestRequest(t, "/ws?token=s3cr3t-token", "")) {
+		t.Fatal("expected valid query token to be authorized")
+	}
+	if srv.AuthorizeRequest(newAuthTestRequest(t, "/metrics", "Bearer wrong")) {
+		t.Fatal("expected invalid Bearer token to be rejected")
+	}
+	if srv.AuthorizeRequest(newAuthTestRequest(t, "/metrics", "")) {
+		t.Fatal("expected missing token to be rejected")
+	}
+}
+
+func TestPushReplayChunkedSplitsLargeAudio(t *testing.T) {
+	asr := &stubASR{}
+	samples := make([]int16, 4000)
+	if err := pushReplayChunked(asr, samples, 0); err != nil {
+		t.Fatalf("pushReplayChunked: %v", err)
+	}
+	asr.mu.Lock()
+	defer asr.mu.Unlock()
+	if asr.pushCount != 3 {
+		t.Fatalf("pushCount = %d, want 3", asr.pushCount)
+	}
+	if asr.pushedBytes != len(samples)*2 {
+		t.Fatalf("pushedBytes = %d, want %d", asr.pushedBytes, len(samples)*2)
+	}
+}
+
+func TestSwitchLanguageAsyncSupersedesStaleDial(t *testing.T) {
+	firstGate := make(chan struct{})
+	firstASR := &stubASR{}
+	secondASR := &stubASR{}
+
+	srv, err := New(Config{
+		Experiment: experiment.Default(),
+		NewASRWithLang: func(_ context.Context, lang string) (ASR, error) {
+			if lang == "ja" {
+				<-firstGate
+				return firstASR, nil
+			}
+			return secondASR, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	var sentMu sync.Mutex
+	var sentLangs []string
+	in := &callIngester{
+		srv: srv,
+		send: func(v any) {
+			if m, ok := v.(map[string]string); ok && m["type"] == "language" {
+				sentMu.Lock()
+				sentLangs = append(sentLangs, m["language"])
+				sentMu.Unlock()
+			}
+		},
+		asr:     newSwitchableASR(&stubASR{}),
+		curLang: "en-US",
+		clk:     clock.NewAnchored(),
+		log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	in.switchLanguage(context.Background(), "ja")
+	in.switchLanguage(context.Background(), "es")
+	close(firstGate)
+	in.waitASRReconnect()
+
+	if in.currentLang() != "es" {
+		t.Fatalf("currentLang() = %q, want %q", in.currentLang(), "es")
+	}
+	firstASR.mu.Lock()
+	firstClosed := firstASR.closed
+	firstASR.mu.Unlock()
+	if !firstClosed {
+		t.Fatal("expected stale language-switch ASR to be closed")
+	}
+	sentMu.Lock()
+	defer sentMu.Unlock()
+	if len(sentLangs) != 1 || sentLangs[0] != "es" {
+		t.Fatalf("sent language events = %v, want [es]", sentLangs)
+	}
+}
+
+func TestSameLanguageSwitchDoesNotDiscardInFlightReconnect(t *testing.T) {
+	reconnectStarted := make(chan struct{}, 1)
+	releaseReconnect := make(chan struct{})
+	reconnectedASR := &stubASR{}
+
+	srv, err := New(Config{
+		Experiment: experiment.Default(),
+		NewASRWithLang: func(_ context.Context, _ string) (ASR, error) {
+			select {
+			case reconnectStarted <- struct{}{}:
+			default:
+			}
+			<-releaseReconnect
+			return reconnectedASR, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	in := &callIngester{
+		srv:     srv,
+		send:    func(any) {},
+		asr:     newSwitchableASR(&stubASR{}),
+		curLang: "en-US",
+		clk:     clock.NewAnchored(),
+		log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	in.triggerASRReconnect(context.Background())
+	<-reconnectStarted
+	// Same-language control message while reconnect is in flight must not discard it.
+	in.switchLanguage(context.Background(), "en-US")
+	close(releaseReconnect)
+	in.waitASRReconnect()
+
+	reconnectedASR.mu.Lock()
+	closed := reconnectedASR.closed
+	reconnectedASR.mu.Unlock()
+	if closed {
+		t.Fatal("expected in-flight same-language reconnect ASR to stay active, not be closed")
+	}
+	if in.asrReconnects != 1 {
+		t.Fatalf("asrReconnects = %d, want 1", in.asrReconnects)
+	}
+}
+
+func TestFailedLanguageSwitchDuringReconnectRetriggersReconnect(t *testing.T) {
+	reconnectStarted := make(chan struct{}, 1)
+	releaseFirstReconnect := make(chan struct{})
+	failSwitch := make(chan struct{})
+	var enDials atomic.Int32
+	finalASR := &stubASR{}
+
+	srv, err := New(Config{
+		Experiment: experiment.Default(),
+		NewASRWithLang: func(_ context.Context, lang string) (ASR, error) {
+			if lang == "ja" {
+				<-failSwitch
+				return nil, errors.New("ja dial failed")
+			}
+			if enDials.Add(1) == 1 {
+				select {
+				case reconnectStarted <- struct{}{}:
+				default:
+				}
+				<-releaseFirstReconnect
+				return &stubASR{}, nil
+			}
+			return finalASR, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	in := &callIngester{
+		srv:     srv,
+		send:    func(any) {},
+		asr:     newSwitchableASR(&stubASR{}),
+		curLang: "en-US",
+		clk:     clock.NewAnchored(),
+		log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	in.triggerASRReconnect(context.Background())
+	<-reconnectStarted
+	in.switchLanguage(context.Background(), "ja")
+	// First reconnect finishes while "ja" switch is pending -> discarded.
+	close(releaseFirstReconnect)
+	// Wait briefly until the discarded reconnect clears reconnectingASR, then fail "ja".
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		in.asrRecMu.Lock()
+		reconn := in.reconnectingASR
+		in.asrRecMu.Unlock()
+		if !reconn {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(failSwitch)
+	in.waitASRReconnect()
+
+	if enDials.Load() != 2 {
+		t.Fatalf("en-US dials = %d, want 2 (initial discarded + retriggered after switch failure)", enDials.Load())
+	}
+	if in.asrReconnects != 1 {
+		t.Fatalf("asrReconnects = %d, want 1", in.asrReconnects)
+	}
+	finalASR.mu.Lock()
+	closed := finalASR.closed
+	finalASR.mu.Unlock()
+	if closed {
+		t.Fatal("expected retriggered reconnect ASR to remain open")
+	}
+}
+
+func TestSupersededLanguageSwitchFailureDoesNotEmitError(t *testing.T) {
+	failJa := make(chan struct{})
+	esASR := &stubASR{}
+
+	srv, err := New(Config{
+		Experiment: experiment.Default(),
+		NewASRWithLang: func(_ context.Context, lang string) (ASR, error) {
+			if lang == "ja" {
+				<-failJa
+				return nil, errors.New("ja dial timeout")
+			}
+			return esASR, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	var sentMu sync.Mutex
+	var sentLangs []string
+	var sentErrors []string
+	in := &callIngester{
+		srv: srv,
+		send: func(v any) {
+			if m, ok := v.(map[string]string); ok {
+				sentMu.Lock()
+				switch m["type"] {
+				case "language":
+					sentLangs = append(sentLangs, m["language"])
+				case "error":
+					sentErrors = append(sentErrors, m["message"])
+				}
+				sentMu.Unlock()
+			}
+		},
+		asr:     newSwitchableASR(&stubASR{}),
+		curLang: "en-US",
+		clk:     clock.NewAnchored(),
+		log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	in.switchLanguage(context.Background(), "ja")
+	in.switchLanguage(context.Background(), "es")
+	// Wait for "es" to apply, then let the superseded "ja" dial fail.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && in.currentLang() != "es" {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if in.currentLang() != "es" {
+		t.Fatalf("currentLang() = %q, want %q", in.currentLang(), "es")
+	}
+	close(failJa)
+	in.waitASRReconnect()
+
+	sentMu.Lock()
+	defer sentMu.Unlock()
+	if len(sentLangs) != 1 || sentLangs[0] != "es" {
+		t.Fatalf("sent language events = %v, want [es]", sentLangs)
+	}
+	if len(sentErrors) != 0 {
+		t.Fatalf("expected no error event for superseded language switch, got %v", sentErrors)
 	}
 }

@@ -21,6 +21,11 @@ import (
 // before ICE/DTLS completes) before its call slot and resources are reclaimed.
 const rtcConnectTimeout = 15 * time.Second
 
+// defaultRTCDisconnectGrace gives transient ICE disconnects (Wi-Fi/cellular
+// handoffs, brief NAT rebinds, or client-initiated /rtc/restart) time to
+// recover before tearing down the call.
+const defaultRTCDisconnectGrace = 12 * time.Second
+
 // ---- rtcTransport (implements live.CallTransport) --------------------------
 
 type rtcTransport struct {
@@ -36,8 +41,12 @@ type rtcTransport struct {
 	dcOpen    bool
 	pendingDC [][]byte
 
-	connected    atomic.Bool
-	connectTimer *time.Timer
+	connected       atomic.Bool
+	disconnectGrace time.Duration
+	stateMu         sync.Mutex
+	connectTimer    *time.Timer
+	disconnectTimer *time.Timer
+	disconnectSeq   uint64
 
 	inAudioCh  chan []int16
 	inCtrlCh   chan []byte
@@ -48,40 +57,40 @@ type rtcTransport struct {
 
 var _ live.CallTransport = (*rtcTransport)(nil)
 
-func newRTCTransport(pc *webrtc.PeerConnection, outTrack *webrtc.TrackLocalStaticSample, codec AudioCodec, remote string, log *slog.Logger) *rtcTransport {
+func newRTCTransport(pc *webrtc.PeerConnection, outTrack *webrtc.TrackLocalStaticSample, codec AudioCodec, remote string, disconnectGrace, connectTimeout time.Duration, log *slog.Logger) *rtcTransport {
+	if disconnectGrace <= 0 {
+		disconnectGrace = defaultRTCDisconnectGrace
+	}
+	if connectTimeout <= 0 {
+		connectTimeout = rtcConnectTimeout
+	}
 	tr := &rtcTransport{
-		pc:         pc,
-		outTrack:   outTrack,
-		codec:      codec,
-		fader:      NewGainFader(),
-		remote:     remote,
-		log:        log,
-		inAudioCh:  make(chan []int16, 128),
-		inCtrlCh:   make(chan []byte, 64),
-		outAudioCh: make(chan []int16, 64),
-		doneCh:     make(chan struct{}),
+		pc:              pc,
+		outTrack:        outTrack,
+		codec:           codec,
+		fader:           NewGainFader(),
+		remote:          remote,
+		log:             log,
+		disconnectGrace: disconnectGrace,
+		inAudioCh:       make(chan []int16, 128),
+		inCtrlCh:        make(chan []byte, 64),
+		outAudioCh:      make(chan []int16, 64),
+		doneCh:          make(chan struct{}),
 	}
 
-	tr.connectTimer = time.AfterFunc(rtcConnectTimeout, func() {
+	tr.stateMu.Lock()
+	tr.connectTimer = time.AfterFunc(connectTimeout, func() {
 		if !tr.connected.Load() {
 			tr.log.LogAttrs(context.Background(), slog.LevelWarn, "webrtc_connect_timeout",
 				slog.String("remote", tr.remote),
-				slog.Duration("timeout", rtcConnectTimeout),
+				slog.Duration("timeout", connectTimeout),
 			)
 			tr.Close()
 		}
 	})
+	tr.stateMu.Unlock()
 
-	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
-		switch st {
-		case webrtc.PeerConnectionStateConnected:
-			tr.markConnected()
-		case webrtc.PeerConnectionStateFailed,
-			webrtc.PeerConnectionStateClosed,
-			webrtc.PeerConnectionStateDisconnected:
-			tr.Close()
-		}
-	})
+	pc.OnConnectionStateChange(tr.handleConnectionState)
 
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		if dc.Label() != "voxflow" {
@@ -124,9 +133,81 @@ func newRTCTransport(pc *webrtc.PeerConnection, outTrack *webrtc.TrackLocalStati
 	return tr
 }
 
-func (tr *rtcTransport) markConnected() {
-	if tr.connected.CompareAndSwap(false, true) && tr.connectTimer != nil {
+func (tr *rtcTransport) handleConnectionState(st webrtc.PeerConnectionState) {
+	switch st {
+	case webrtc.PeerConnectionStateConnected:
+		tr.markConnected()
+		tr.cancelDisconnectTimer()
+	case webrtc.PeerConnectionStateDisconnected, webrtc.PeerConnectionStateFailed:
+		tr.armDisconnectTimer(st)
+	case webrtc.PeerConnectionStateClosed:
+		tr.Close()
+	}
+}
+
+func (tr *rtcTransport) armDisconnectTimer(st webrtc.PeerConnectionState) {
+	tr.stateMu.Lock()
+	defer tr.stateMu.Unlock()
+	select {
+	case <-tr.doneCh:
+		return
+	default:
+	}
+	if tr.disconnectTimer != nil {
+		return
+	}
+	grace := tr.disconnectGrace
+	if grace <= 0 {
+		grace = defaultRTCDisconnectGrace
+	}
+	tr.disconnectSeq++
+	seq := tr.disconnectSeq
+	tr.disconnectTimer = time.AfterFunc(grace, func() {
+		tr.stateMu.Lock()
+		stale := tr.disconnectSeq != seq || tr.disconnectTimer == nil
+		if !stale {
+			tr.disconnectTimer = nil
+		}
+		tr.stateMu.Unlock()
+		if stale {
+			return
+		}
+		select {
+		case <-tr.doneCh:
+			return
+		default:
+		}
+		tr.log.LogAttrs(context.Background(), slog.LevelWarn, "webrtc_disconnect_timeout",
+			slog.String("remote", tr.remote),
+			slog.String("state", st.String()),
+			slog.Duration("grace", grace),
+		)
+		tr.Close()
+	})
+}
+
+func (tr *rtcTransport) cancelDisconnectTimer() {
+	tr.stateMu.Lock()
+	tr.disconnectSeq++
+	if tr.disconnectTimer != nil {
+		tr.disconnectTimer.Stop()
+		tr.disconnectTimer = nil
+	}
+	tr.stateMu.Unlock()
+}
+
+func (tr *rtcTransport) stopConnectTimer() {
+	tr.stateMu.Lock()
+	if tr.connectTimer != nil {
 		tr.connectTimer.Stop()
+		tr.connectTimer = nil
+	}
+	tr.stateMu.Unlock()
+}
+
+func (tr *rtcTransport) markConnected() {
+	if tr.connected.CompareAndSwap(false, true) {
+		tr.stopConnectTimer()
 	}
 }
 
@@ -267,15 +348,18 @@ func (tr *rtcTransport) ReadLoop(ctx context.Context, onAudio func(pcm []int16) 
 
 func (tr *rtcTransport) Close() {
 	tr.closeOnce.Do(func() {
-		if tr.connectTimer != nil {
-			tr.connectTimer.Stop()
-		}
 		close(tr.doneCh)
+		tr.stopConnectTimer()
+		tr.cancelDisconnectTimer()
 		tr.dcMu.Lock()
 		tr.dcOpen = false
 		tr.dc = nil
 		tr.dcMu.Unlock()
-		_ = tr.pc.Close()
-		tr.codec.Close()
+		if tr.pc != nil {
+			_ = tr.pc.Close()
+		}
+		if tr.codec != nil {
+			tr.codec.Close()
+		}
 	})
 }

@@ -1,6 +1,7 @@
 package rtc
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pion/interceptor"
 	"github.com/pion/webrtc/v4"
 
 	"github.com/sayhi-captain/voxflow/internal/live"
@@ -43,7 +45,13 @@ type Config struct {
 	// TURNCredentialTTL controls the lifetime of generated TURN credentials
 	// when TURNSharedSecret is set (default 1 hour).
 	TURNCredentialTTL time.Duration
-	Log               *slog.Logger
+	// DisconnectGrace bounds how long a transient ICE disconnect/failure waits
+	// before tearing down the call (default 12 s when <= 0).
+	DisconnectGrace time.Duration
+	// ConnectTimeout bounds how long a newly accepted PeerConnection may stay
+	// unconnected before its call slot is reclaimed (default 15 s when <= 0).
+	ConnectTimeout time.Duration
+	Log            *slog.Logger
 }
 
 // Server accepts WebRTC SDP offers on POST /rtc/offer, ICE config requests on
@@ -60,7 +68,12 @@ type Server struct {
 	codecOK string
 
 	peersMu sync.Mutex
-	peers   map[string]*webrtc.PeerConnection
+	peers   map[string]*peerEntry
+}
+
+type peerEntry struct {
+	mu sync.Mutex
+	pc *webrtc.PeerConnection
 }
 
 // NewServer initializes Pion's MediaEngine, SettingEngine (single-port UDP/TCP
@@ -129,8 +142,20 @@ func NewServer(liveSrv *live.Server, cfg Config) (*Server, error) {
 		se.SetNAT1To1IPs([]string{ip}, webrtc.ICECandidateTypeHost)
 	}
 
+	ir := &interceptor.Registry{}
+	if err := webrtc.RegisterDefaultInterceptors(me, ir); err != nil {
+		if udpConn != nil {
+			_ = udpConn.Close()
+		}
+		if tcpLn != nil {
+			_ = tcpLn.Close()
+		}
+		return nil, fmt.Errorf("rtc: register default interceptors: %w", err)
+	}
+
 	api := webrtc.NewAPI(
 		webrtc.WithMediaEngine(me),
+		webrtc.WithInterceptorRegistry(ir),
 		webrtc.WithSettingEngine(se),
 	)
 	return &Server{
@@ -141,7 +166,7 @@ func NewServer(liveSrv *live.Server, cfg Config) (*Server, error) {
 		udpConn: udpConn,
 		tcpLn:   tcpLn,
 		codecOK: codecMime,
-		peers:   make(map[string]*webrtc.PeerConnection),
+		peers:   make(map[string]*peerEntry),
 	}, nil
 }
 
@@ -332,7 +357,7 @@ func (s *Server) ServeOffer(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	tr := newRTCTransport(pc, outTrack, codec, r.RemoteAddr, s.log)
+	tr := newRTCTransport(pc, outTrack, codec, r.RemoteAddr, s.cfg.DisconnectGrace, s.cfg.ConnectTimeout, s.log)
 
 	offer := webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
@@ -358,10 +383,7 @@ func (s *Server) ServeOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "set local SDP failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	select {
-	case <-gatherComplete:
-	case <-time.After(5 * time.Second):
-	case <-r.Context().Done():
+	if !waitGathering(r.Context(), gatherComplete) {
 		tr.Close()
 		release()
 		return
@@ -377,7 +399,7 @@ func (s *Server) ServeOffer(w http.ResponseWriter, r *http.Request) {
 
 	sessionID := newSessionToken()
 	s.peersMu.Lock()
-	s.peers[sessionID] = pc
+	s.peers[sessionID] = &peerEntry{pc: pc}
 	s.peersMu.Unlock()
 
 	go func() {
@@ -422,9 +444,9 @@ func (s *Server) ServeRestart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.peersMu.Lock()
-	pc := s.peers[sessionID]
+	entry := s.peers[sessionID]
 	s.peersMu.Unlock()
-	if pc == nil {
+	if entry == nil {
 		http.Error(w, "webrtc session not found", http.StatusNotFound)
 		return
 	}
@@ -434,6 +456,10 @@ func (s *Server) ServeRestart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid SDP offer", http.StatusBadRequest)
 		return
 	}
+
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	pc := entry.pc
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
 		SDP:  req.SDP,
@@ -451,10 +477,7 @@ func (s *Server) ServeRestart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "set local SDP failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	select {
-	case <-gatherComplete:
-	case <-time.After(5 * time.Second):
-	case <-r.Context().Done():
+	if !waitGathering(r.Context(), gatherComplete) {
 		return
 	}
 	localDesc := pc.LocalDescription()
@@ -469,6 +492,19 @@ func (s *Server) ServeRestart(w http.ResponseWriter, r *http.Request) {
 		Transport: "webrtc",
 		SessionID: sessionID,
 	})
+}
+
+func waitGathering(ctx context.Context, gatherComplete <-chan struct{}) bool {
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-gatherComplete:
+		return true
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // buildICEServers constructs Pion ICE server entries from raw URLs and optional

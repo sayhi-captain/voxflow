@@ -33,10 +33,17 @@ type CallTransport interface {
 	Close()
 }
 
-// AuthorizeRequest checks ?token= against Server's configured Token.
+// AuthorizeRequest checks Authorization: Bearer <token> or ?token= against
+// Server's configured Token using constant-time comparison.
 func (s *Server) AuthorizeRequest(r *http.Request) bool {
 	if s.cfg.Token == "" {
 		return true
+	}
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		tok := strings.TrimSpace(auth[7:])
+		if subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.Token)) == 1 {
+			return true
+		}
 	}
 	return subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(s.cfg.Token)) == 1
 }

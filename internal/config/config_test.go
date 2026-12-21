@@ -377,3 +377,37 @@ func TestTTSRegistrySelection(t *testing.T) {
 		t.Fatalf("expected unknown TTS provider error, got %v", err)
 	}
 }
+
+func TestWebRTCTimeoutConfigAndValidation(t *testing.T) {
+	cfg, err := Load("", mapGetter(baseEnv()))
+	if err != nil {
+		t.Fatalf("default Load failed: %v", err)
+	}
+	if cfg.WebRTC.DisconnectGraceMs != 12000 || cfg.WebRTC.ConnectTimeoutMs != 15000 {
+		t.Fatalf("default WebRTC timeouts = (%d, %d), want (12000, 15000)",
+			cfg.WebRTC.DisconnectGraceMs, cfg.WebRTC.ConnectTimeoutMs)
+	}
+
+	env := baseEnv()
+	env["VOXFLOW_WEBRTC_DISCONNECT_GRACE_MS"] = "8000"
+	env["VOXFLOW_WEBRTC_CONNECT_TIMEOUT_MS"] = "20000"
+	cfg, err = Load("", mapGetter(env))
+	if err != nil {
+		t.Fatalf("Load with WebRTC timeout overrides failed: %v", err)
+	}
+	if cfg.WebRTC.DisconnectGraceMs != 8000 || cfg.WebRTC.ConnectTimeoutMs != 20000 {
+		t.Fatalf("overridden WebRTC timeouts = (%d, %d), want (8000, 20000)",
+			cfg.WebRTC.DisconnectGraceMs, cfg.WebRTC.ConnectTimeoutMs)
+	}
+
+	bad := baseEnv()
+	bad["VOXFLOW_WEBRTC_DISCONNECT_GRACE_MS"] = "-1"
+	if _, err := Load("", mapGetter(bad)); err == nil {
+		t.Fatal("expected error for negative VOXFLOW_WEBRTC_DISCONNECT_GRACE_MS")
+	}
+	bad = baseEnv()
+	bad["VOXFLOW_WEBRTC_CONNECT_TIMEOUT_MS"] = "-1"
+	if _, err := Load("", mapGetter(bad)); err == nil {
+		t.Fatal("expected error for negative VOXFLOW_WEBRTC_CONNECT_TIMEOUT_MS")
+	}
+}

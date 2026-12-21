@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -22,6 +23,7 @@ const (
 	maxASRReconnectAttempts = 3
 	asrReplayPreDropSamples = 8000  // 500 ms @ 16 kHz before drop
 	asrReplayMaxSamples     = 48000 // 3000 ms @ 16 kHz max replay covering background redial
+	asrReplayChunkSamples   = 1600  // 100 ms @ 16 kHz (3,200 bytes) per replay frame
 )
 
 // callIngester feeds one call's microphone audio through the re-framer into
@@ -54,12 +56,17 @@ type callIngester struct {
 	silenceBuf     []byte
 	silenceSamples []int16
 
-	asrRecMu        sync.Mutex
-	asrReconnects   int
-	reconnectingASR bool
-	asrReconnectErr error
-	asrDropPts      int64
-	asrRecWg        sync.WaitGroup
+	asrRecMu             sync.Mutex
+	asrReconnects        int
+	reconnectingASR      bool
+	asrDisconnected      bool
+	asrReconnectErr      error
+	asrDropPts           int64
+	asrReconnectSeq      uint64
+	langSwitchSeq        uint64
+	pendingLangSwitchSeq uint64
+	langApplyMu          sync.Mutex
+	asrRecWg             sync.WaitGroup
 }
 
 func (in *callIngester) initVAD(cfg experiment.Config) error {
@@ -182,16 +189,19 @@ func (in *callIngester) triggerASRReconnect(ctx context.Context) {
 		return
 	}
 	in.asrRecMu.Lock()
+	in.asrDisconnected = true
 	if in.reconnectingASR || in.asrReconnectErr != nil {
 		in.asrRecMu.Unlock()
 		return
 	}
 	in.reconnectingASR = true
 	in.asrDropPts = in.curPts.Load()
+	in.asrReconnectSeq++
+	recSeq := in.asrReconnectSeq
 	in.asrRecWg.Add(1)
 	in.asrRecMu.Unlock()
 
-	go in.runASRReconnect(ctx)
+	go in.runASRReconnect(ctx, recSeq)
 }
 
 // waitASRReconnect waits for any in-flight background ASR reconnect goroutine
@@ -228,7 +238,17 @@ func (in *callIngester) readReplaySamples(dropPts int64) ([]int16, int64) {
 	return replay, startPts
 }
 
-func (in *callIngester) runASRReconnect(ctx context.Context) {
+type asrReconnectOutcome struct {
+	nextASR  ASR
+	fallback bool
+	attempt  int
+	replayed int
+	recSeq   uint64
+	dialLang string
+	err      error
+}
+
+func (in *callIngester) runASRReconnect(ctx context.Context, recSeq uint64) {
 	defer in.asrRecWg.Done()
 
 	in.asrRecMu.Lock()
@@ -244,12 +264,14 @@ func (in *callIngester) runASRReconnect(ctx context.Context) {
 	var lastErr error
 	for attempt := 0; attempt < maxASRReconnectAttempts; attempt++ {
 		if err := waitReconnectBackoff(ctx, backoffs[attempt], attempt > 0); err != nil {
-			in.finishASRReconnect(nil, false, attempt, 0, err)
+			in.finishASRReconnect(asrReconnectOutcome{attempt: attempt, recSeq: recSeq, err: err})
 			return
 		}
 		cand, replayed, lang, err := in.dialAndReplayASR(ctx, in.srv.openASR, dropPts)
 		if err == nil {
-			in.finishASRReconnect(cand, false, attempt+1, replayed, nil)
+			in.finishASRReconnect(asrReconnectOutcome{
+				nextASR: cand, attempt: attempt + 1, replayed: replayed, recSeq: recSeq, dialLang: lang,
+			})
 			return
 		}
 		lastErr = err
@@ -264,7 +286,10 @@ func (in *callIngester) runASRReconnect(ctx context.Context) {
 	if in.srv.hasFallbackASR() && ctx.Err() == nil {
 		cand, replayed, lang, err := in.dialAndReplayASR(ctx, in.srv.openFallbackASR, dropPts)
 		if err == nil {
-			in.finishASRReconnect(cand, true, maxASRReconnectAttempts+1, replayed, nil)
+			in.finishASRReconnect(asrReconnectOutcome{
+				nextASR: cand, fallback: true, attempt: maxASRReconnectAttempts + 1,
+				replayed: replayed, recSeq: recSeq, dialLang: lang,
+			})
 			return
 		}
 		lastErr = err
@@ -274,7 +299,7 @@ func (in *callIngester) runASRReconnect(ctx context.Context) {
 		)
 	}
 
-	in.finishASRReconnect(nil, false, maxASRReconnectAttempts, 0, lastErr)
+	in.finishASRReconnect(asrReconnectOutcome{attempt: maxASRReconnectAttempts, recSeq: recSeq, err: lastErr})
 }
 
 func waitReconnectBackoff(ctx context.Context, d time.Duration, wait bool) error {
@@ -308,11 +333,7 @@ func (in *callIngester) dialAndReplayASR(
 	}
 	replay, replayStartPts := in.readReplaySamples(dropPts)
 	if len(replay) > 0 {
-		replayBytes := make([]byte, len(replay)*2)
-		for i, v := range replay {
-			binary.LittleEndian.PutUint16(replayBytes[2*i:], uint16(v))
-		}
-		if err := cand.Push(replayBytes, replayStartPts); err != nil {
+		if err := pushReplayChunked(cand, replay, replayStartPts); err != nil {
 			_ = cand.Close()
 			return nil, 0, lang, err
 		}
@@ -320,33 +341,67 @@ func (in *callIngester) dialAndReplayASR(
 	return cand, len(replay), lang, nil
 }
 
-func (in *callIngester) finishASRReconnect(nextASR ASR, fallback bool, attempt, replayed int, err error) {
-	if err == nil && nextASR != nil {
-		in.asr.Swap(nextASR)
+// pushReplayChunked splits replay PCM into bounded 100 ms frames so downstream
+// ASR WebSocket servers do not reject oversized single binary messages.
+func pushReplayChunked(cand ASR, replay []int16, startPts int64) error {
+	buf := make([]byte, asrReplayChunkSamples*2)
+	for off := 0; off < len(replay); off += asrReplayChunkSamples {
+		end := off + asrReplayChunkSamples
+		if end > len(replay) {
+			end = len(replay)
+		}
+		chunk := replay[off:end]
+		need := len(chunk) * 2
+		for i, v := range chunk {
+			binary.LittleEndian.PutUint16(buf[2*i:], uint16(v))
+		}
+		if err := cand.Push(buf[:need], startPts+int64(off)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (in *callIngester) finishASRReconnect(out asrReconnectOutcome) {
+	if out.err == nil && out.nextASR != nil {
 		in.asrRecMu.Lock()
+		if out.recSeq != in.asrReconnectSeq || in.pendingLangSwitchSeq != 0 || out.dialLang != in.curLang {
+			if out.recSeq == in.asrReconnectSeq {
+				in.reconnectingASR = false
+			}
+			in.asrRecMu.Unlock()
+			_ = out.nextASR.Close()
+			return
+		}
+		in.asr.Swap(out.nextASR)
 		in.asrReconnects++
 		total := in.asrReconnects
 		lang := in.curLang
+		in.asrDisconnected = false
 		in.reconnectingASR = false
 		in.asrRecMu.Unlock()
 		in.log.LogAttrs(context.Background(), slog.LevelInfo, "asr_reconnected",
-			slog.Int("attempt", attempt),
+			slog.Int("attempt", out.attempt),
 			slog.Int("total_reconnects", total),
-			slog.Int("replayed_samples", replayed),
-			slog.Bool("provider_fallback", fallback),
+			slog.Int("replayed_samples", out.replayed),
+			slog.Bool("provider_fallback", out.fallback),
 			slog.String("language", lang),
 		)
 		return
 	}
 
 	in.asrRecMu.Lock()
+	if out.recSeq != in.asrReconnectSeq {
+		in.asrRecMu.Unlock()
+		return
+	}
 	in.reconnectingASR = false
-	if err != nil && err != context.Canceled {
-		in.asrReconnectErr = err
+	if out.err != nil && !errors.Is(out.err, context.Canceled) {
+		in.asrReconnectErr = out.err
 	}
 	in.asrRecMu.Unlock()
 
-	if err != nil && err != context.Canceled && in.send != nil {
+	if out.err != nil && !errors.Is(out.err, context.Canceled) && in.send != nil {
 		in.send(map[string]string{"type": "error", "message": "speech recognition connection lost"})
 	}
 }
@@ -413,24 +468,83 @@ func (in *callIngester) switchLanguage(ctx context.Context, nextLang string) {
 		in.send(map[string]string{"type": "error", "message": "invalid language: " + nextLang})
 		return
 	}
-	if nextLang == in.currentLang() {
-		in.send(map[string]string{"type": "language", "language": nextLang})
+	if ctx.Err() != nil {
 		return
 	}
+	in.asrRecMu.Lock()
+	in.langSwitchSeq++
+	seq := in.langSwitchSeq
+	if nextLang == in.curLang {
+		in.pendingLangSwitchSeq = 0
+		needReconnect := in.asrDisconnected && !in.reconnectingASR && in.asrReconnectErr == nil
+		in.asrRecMu.Unlock()
+		in.send(map[string]string{"type": "language", "language": nextLang})
+		if needReconnect {
+			in.triggerASRReconnect(ctx)
+		}
+		return
+	}
+	in.pendingLangSwitchSeq = seq
+	in.asrRecWg.Add(1)
+	in.asrRecMu.Unlock()
+
+	go in.runLanguageSwitch(ctx, nextLang, seq)
+}
+
+func (in *callIngester) runLanguageSwitch(ctx context.Context, nextLang string, seq uint64) {
+	defer in.asrRecWg.Done()
 	dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
 	nextASR, err := in.srv.openASR(dialCtx, nextLang)
 	dialCancel()
 	if err != nil {
-		in.log.LogAttrs(ctx, slog.LevelWarn, "asr_language_switch_failed",
-			slog.String("language", nextLang), slog.String("err", err.Error()))
-		in.send(map[string]string{"type": "error", "message": "failed to switch language: " + err.Error()})
+		in.handleLanguageSwitchError(ctx, nextLang, seq, err)
 		return
 	}
-	in.asr.Swap(nextASR)
-	in.sess.SetLanguage(nextLang)
+	in.applyLanguageSwitch(ctx, nextLang, seq, nextASR)
+}
+
+func (in *callIngester) handleLanguageSwitchError(ctx context.Context, nextLang string, seq uint64, err error) {
 	in.asrRecMu.Lock()
-	in.curLang = nextLang
+	stale := seq != in.langSwitchSeq
+	if in.pendingLangSwitchSeq == seq {
+		in.pendingLangSwitchSeq = 0
+	}
+	needReconnect := in.asrDisconnected && !in.reconnectingASR && in.asrReconnectErr == nil && in.pendingLangSwitchSeq == 0 && ctx.Err() == nil
 	in.asrRecMu.Unlock()
-	in.log.LogAttrs(ctx, slog.LevelInfo, "language_switched", slog.String("language", nextLang))
+	if !stale && !errors.Is(err, context.Canceled) {
+		in.log.LogAttrs(ctx, slog.LevelWarn, "asr_language_switch_failed",
+			slog.String("language", nextLang), slog.String("err", err.Error()))
+		if in.send != nil {
+			in.send(map[string]string{"type": "error", "message": "failed to switch language: " + err.Error()})
+		}
+	}
+	if needReconnect {
+		in.triggerASRReconnect(ctx)
+	}
+}
+
+func (in *callIngester) applyLanguageSwitch(ctx context.Context, nextLang string, seq uint64, nextASR ASR) {
+	in.langApplyMu.Lock()
+	in.asrRecMu.Lock()
+	if seq != in.langSwitchSeq || ctx.Err() != nil {
+		in.asrRecMu.Unlock()
+		in.langApplyMu.Unlock()
+		_ = nextASR.Close()
+		return
+	}
+	in.curLang = nextLang
+	in.pendingLangSwitchSeq = 0
+	in.asr.Swap(nextASR)
+	in.asrDisconnected = false
+	in.reconnectingASR = false
+	in.asrReconnectErr = nil
+	in.asrReconnectSeq++
+	in.asrRecMu.Unlock()
+
+	if in.sess != nil {
+		in.sess.SetLanguage(nextLang)
+	}
 	in.send(map[string]string{"type": "language", "language": nextLang})
+	in.langApplyMu.Unlock()
+	in.log.LogAttrs(ctx, slog.LevelInfo, "language_switched", slog.String("language", nextLang))
 }
