@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
+from dataclasses import dataclass
 import hashlib
 import http.server
 import json
@@ -96,6 +98,46 @@ def _measure_utterance_units(text: str) -> Tuple[int, int, int]:
         else:
             units += 2 if n > 8 else 1
     return units, compact_runes, total_runes
+
+
+@dataclass(frozen=True)
+class PredictResult:
+    """Immutable per-request EOU inference output with per-model timings."""
+
+    eou_prob: float
+    audio_prob: float
+    text_prob: float
+    audio_infer_ms: int = 0
+    text_infer_ms: int = 0
+    lock_wait_ms: float = 0.0
+
+
+_LOCK_WAIT_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def _timed_lock(lock: threading.Lock):
+    t0 = time.monotonic()
+    lock.acquire()
+    waited_ms = (time.monotonic() - t0) * 1000.0
+    acc = getattr(_LOCK_WAIT_TLS, "acc", None)
+    if acc is not None:
+        acc.append(waited_ms)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _run_tracking_lock_wait(fn):
+    prev = getattr(_LOCK_WAIT_TLS, "acc", None)
+    acc: List[float] = []
+    _LOCK_WAIT_TLS.acc = acc
+    try:
+        res = fn()
+        return res, sum(acc)
+    finally:
+        _LOCK_WAIT_TLS.acc = prev
 
 
 class BasePredictor:
@@ -335,6 +377,7 @@ class SmartTurnONNXPredictor(BasePredictor):
         import onnxruntime as ort  # type: ignore
 
         self._np = np
+        self._lock = threading.Lock()
         sess_opts = ort.SessionOptions()
         sess_opts.intra_op_num_threads = _resolve_threads("SMART_TURN_THREADS", parallel_models=parallel_models, workers=workers)
         sess_opts.inter_op_num_threads = 1
@@ -393,7 +436,8 @@ class SmartTurnONNXPredictor(BasePredictor):
             else:
                 arr = np.pad(arr, (max_len - arr.size, 0), mode="constant")
             inp = arr.reshape(1, -1)
-        outputs = self._sess.run(None, {self._input_name: inp})
+        with _timed_lock(self._lock):
+            outputs = self._sess.run(None, {self._input_name: inp})
         raw = float(np.squeeze(outputs[0]))
         prob = _sigmoid(raw) if self._output_logits else max(0.0, min(1.0, raw))
         return prob, prob, 0.0
@@ -525,6 +569,7 @@ class TextEOUONNXPredictor(BasePredictor):
         from tokenizers import Tokenizer  # type: ignore
 
         self._np = np
+        self._lock = threading.Lock()
         model_path = ""
         for cand in ("model_q8.onnx", "model_quantized.onnx", "model.onnx"):
             p = os.path.join(model_dir, cand)
@@ -607,7 +652,8 @@ class TextEOUONNXPredictor(BasePredictor):
         if "position_ids" in self._input_names:
             feeds["position_ids"] = np.arange(len(ids), dtype=np.int64).reshape(1, -1)
 
-        outputs = self._sess.run(None, feeds)
+        with _timed_lock(self._lock):
+            outputs = self._sess.run(None, feeds)
         out0 = outputs[0]
         if out0.ndim == 2:
             raw_p = float(out0[0, -1])
@@ -631,22 +677,96 @@ class TextEOUONNXPredictor(BasePredictor):
         return tp, 0.0, tp
 
 
+def _text_eou_on_partial() -> bool:
+    """Whether HybridEOUPredictor should invoke the 0.5B Text EOU model on
+    unfinalized streaming ASR partials (default False: skip Text EOU until
+    ASR Final so each turn runs Text EOU at most once on CPU)."""
+    return os.environ.get("INFER_TEXT_EOU_ON_PARTIAL", "0").strip().lower() in ("1", "true", "yes")
+
+
 class HybridEOUPredictor(BasePredictor):
     """Runs acoustic Smart Turn and semantic Text EOU in parallel and fuses them."""
 
     name = "voxflow-hybrid-eou"
     license_note = "BSD-2-Clause + LiveKit Model License"
 
-    def __init__(self, audio_pred: BasePredictor, text_pred: TextEOUONNXPredictor) -> None:
+    def __init__(
+        self,
+        audio_pred: BasePredictor,
+        text_pred: TextEOUONNXPredictor,
+        text_on_partial: Optional[bool] = None,
+    ) -> None:
         self._audio = audio_pred
         self._text = text_pred
-        self._pool = ThreadPoolExecutor(max_workers=2)
+        self._text_on_partial = _text_eou_on_partial() if text_on_partial is None else bool(text_on_partial)
+        self._pool = ThreadPoolExecutor(max_workers=4)
         self.version = f"{audio_pred.version}+{text_pred.version}"
         self.sha256 = audio_pred.sha256
         if getattr(text_pred, "languages", None):
             self.languages = list(text_pred.languages)
-        self.last_audio_infer_ms: int = 0
-        self.last_text_infer_ms: int = 0
+
+    def predict_detailed(
+        self,
+        pcm16: bytes,
+        agent_text: str,
+        user_text: str,
+        language: str,
+        asr_confidence: Optional[float] = None,
+        text_unfinalized: bool = False,
+    ) -> PredictResult:
+        has_text = bool((user_text or "").strip())
+        text_supported = self._text.supports_language(language) if hasattr(self._text, "supports_language") else True
+        skip_text = (not has_text) or (not text_supported) or (text_unfinalized and not self._text_on_partial)
+        if skip_text:
+            t0 = time.monotonic()
+            (eou_p, audio_p, text_p), wait_ms = _run_tracking_lock_wait(
+                lambda: self._audio.predict(pcm16, agent_text, user_text, language, asr_confidence)
+            )
+            audio_ms = max(0, int((time.monotonic() - t0) * 1000 - wait_ms))
+            if text_unfinalized and not self._text_on_partial:
+                return PredictResult(audio_p, audio_p, 0.0, audio_infer_ms=audio_ms, lock_wait_ms=wait_ms)
+            return PredictResult(eou_p, audio_p, text_p, audio_infer_ms=audio_ms, lock_wait_ms=wait_ms)
+
+        def _run_audio() -> Tuple[float, int, float]:
+            t0 = time.monotonic()
+            (_, ap, _), wait_ms = _run_tracking_lock_wait(
+                lambda: self._audio.predict(pcm16, agent_text, user_text, language, asr_confidence)
+            )
+            return ap, max(0, int((time.monotonic() - t0) * 1000 - wait_ms)), wait_ms
+
+        def _run_text() -> Tuple[float, int, float]:
+            t0 = time.monotonic()
+            tp, wait_ms = _run_tracking_lock_wait(
+                lambda: self._text.predict_text(agent_text, user_text, language)
+            )
+            return tp, max(0, int((time.monotonic() - t0) * 1000 - wait_ms)), wait_ms
+
+        fut_audio = self._pool.submit(_run_audio)
+        fut_text = self._pool.submit(_run_text)
+
+        audio_prob, audio_ms, audio_wait_ms = fut_audio.result()
+        try:
+            text_prob, text_ms, text_wait_ms = fut_text.result()
+        except Exception:
+            return PredictResult(
+                audio_prob, audio_prob, 0.0, audio_infer_ms=audio_ms, lock_wait_ms=audio_wait_ms
+            )
+        eou_prob = fuse_eou_probs(
+            audio_prob,
+            text_prob,
+            True,
+            asr_confidence=asr_confidence,
+            text_supported=text_supported,
+            text_unfinalized=text_unfinalized,
+        )
+        return PredictResult(
+            eou_prob=eou_prob,
+            audio_prob=audio_prob,
+            text_prob=text_prob,
+            audio_infer_ms=audio_ms,
+            text_infer_ms=text_ms,
+            lock_wait_ms=max(audio_wait_ms, text_wait_ms),
+        )
 
     def predict(
         self,
@@ -657,45 +777,41 @@ class HybridEOUPredictor(BasePredictor):
         asr_confidence: Optional[float] = None,
         text_unfinalized: bool = False,
     ) -> Tuple[float, float, float]:
-        self.last_audio_infer_ms = 0
-        self.last_text_infer_ms = 0
+        res = self.predict_detailed(pcm16, agent_text, user_text, language, asr_confidence, text_unfinalized)
+        return res.eou_prob, res.audio_prob, res.text_prob
+
+    def predict_with_cached_audio_detailed(
+        self,
+        cached_audio_prob: float,
+        agent_text: str,
+        user_text: str,
+        language: str,
+        asr_confidence: Optional[float] = None,
+        text_unfinalized: bool = False,
+    ) -> PredictResult:
+        """Run semantic Text EOU only and fuse with a cached acoustic probability."""
+        ap = max(0.0, min(1.0, float(cached_audio_prob)))
         has_text = bool((user_text or "").strip())
         text_supported = self._text.supports_language(language) if hasattr(self._text, "supports_language") else True
-        if not has_text or not text_supported:
-            t0 = time.monotonic()
-            res = self._audio.predict(pcm16, agent_text, user_text, language, asr_confidence)
-            self.last_audio_infer_ms = int((time.monotonic() - t0) * 1000)
-            return res
-
-        def _run_audio() -> Tuple[float, int]:
-            t0 = time.monotonic()
-            _, ap, _ = self._audio.predict(pcm16, agent_text, user_text, language, asr_confidence)
-            return ap, int((time.monotonic() - t0) * 1000)
-
-        def _run_text() -> Tuple[float, int]:
-            t0 = time.monotonic()
-            tp = self._text.predict_text(agent_text, user_text, language)
-            return tp, int((time.monotonic() - t0) * 1000)
-
-        fut_audio = self._pool.submit(_run_audio)
-        fut_text = self._pool.submit(_run_text)
-
-        audio_prob, audio_ms = fut_audio.result()
-        self.last_audio_infer_ms = audio_ms
+        if not has_text or not text_supported or (text_unfinalized and not self._text_on_partial):
+            return PredictResult(fuse_eou_probs(ap, 0.0, False), ap, 0.0)
+        t0 = time.monotonic()
         try:
-            text_prob, text_ms = fut_text.result()
-            self.last_text_infer_ms = text_ms
+            text_prob, wait_ms = _run_tracking_lock_wait(
+                lambda: self._text.predict_text(agent_text, user_text, language)
+            )
+            text_ms = max(0, int((time.monotonic() - t0) * 1000 - wait_ms))
         except Exception:
-            return audio_prob, audio_prob, 0.0
+            return PredictResult(fuse_eou_probs(ap, 0.0, False), ap, 0.0)
         eou_prob = fuse_eou_probs(
-            audio_prob,
+            ap,
             text_prob,
             True,
             asr_confidence=asr_confidence,
             text_supported=text_supported,
             text_unfinalized=text_unfinalized,
         )
-        return eou_prob, audio_prob, text_prob
+        return PredictResult(eou_prob, ap, text_prob, text_infer_ms=text_ms, lock_wait_ms=wait_ms)
 
     def predict_with_cached_audio(
         self,
@@ -706,29 +822,10 @@ class HybridEOUPredictor(BasePredictor):
         asr_confidence: Optional[float] = None,
         text_unfinalized: bool = False,
     ) -> Tuple[float, float, float]:
-        """Run semantic Text EOU only and fuse with a cached acoustic probability."""
-        self.last_audio_infer_ms = 0
-        self.last_text_infer_ms = 0
-        ap = max(0.0, min(1.0, float(cached_audio_prob)))
-        has_text = bool((user_text or "").strip())
-        text_supported = self._text.supports_language(language) if hasattr(self._text, "supports_language") else True
-        if not has_text or not text_supported:
-            return fuse_eou_probs(ap, 0.0, False), ap, 0.0
-        t0 = time.monotonic()
-        try:
-            text_prob = self._text.predict_text(agent_text, user_text, language)
-            self.last_text_infer_ms = int((time.monotonic() - t0) * 1000)
-        except Exception:
-            return fuse_eou_probs(ap, 0.0, False), ap, 0.0
-        eou_prob = fuse_eou_probs(
-            ap,
-            text_prob,
-            True,
-            asr_confidence=asr_confidence,
-            text_supported=text_supported,
-            text_unfinalized=text_unfinalized,
+        res = self.predict_with_cached_audio_detailed(
+            cached_audio_prob, agent_text, user_text, language, asr_confidence, text_unfinalized
         )
-        return eou_prob, ap, text_prob
+        return res.eou_prob, res.audio_prob, res.text_prob
 
 
 class BaseBackchannelClassifier:
@@ -824,6 +921,7 @@ class ONNXBackchannelClassifier(BaseBackchannelClassifier):
         from tokenizers import Tokenizer  # type: ignore
 
         self._np = np
+        self._lock = threading.Lock()
         model_path = ""
         for cand in ("model_q8.onnx", "model_quantized.onnx", "model.onnx"):
             p = os.path.join(model_dir, cand)
@@ -868,7 +966,8 @@ class ONNXBackchannelClassifier(BaseBackchannelClassifier):
             feeds["attention_mask"] = np.ones_like(input_ids, dtype=np.int64)
         if "token_type_ids" in self._input_names:
             feeds["token_type_ids"] = np.zeros_like(input_ids, dtype=np.int64)
-        logits = np.squeeze(self._sess.run(None, feeds)[0])
+        with _timed_lock(self._lock):
+            logits = np.squeeze(self._sess.run(None, feeds)[0])
         if logits.ndim == 0:
             bc_prob = _sigmoid(float(logits))
         else:
@@ -1063,7 +1162,6 @@ class WorkerState:
         self.predictor = predictor
         self.bc_classifier = bc_classifier or HeuristicBackchannelClassifier()
         self.metrics = metrics or MetricsCollector()
-        self.lock = threading.Lock()
         self.cpu_cores = _detect_cpu_cores()
         self.warmup_ms = 0
         try:
@@ -1075,19 +1173,30 @@ class WorkerState:
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     state: WorkerState  # attached on subclass
 
     def log_message(self, fmt: str, *args: Any) -> None:
         if os.environ.get("INFER_LOG_REQUESTS", "0") == "1":
             sys.stderr.write(f"[infer-worker] {fmt % args}\n")
 
-    def _send_json(self, status: int, payload: Dict[str, Any], endpoint: Optional[str] = None) -> None:
+    def _send_json(
+        self,
+        status: int,
+        payload: Dict[str, Any],
+        endpoint: Optional[str] = None,
+        close_connection: bool = False,
+    ) -> None:
         self.state.metrics.record_request(endpoint or self.path, status)
+        if close_connection:
+            self.close_connection = True
         body = json.dumps(payload).encode("utf-8")
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            if close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
@@ -1150,7 +1259,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if self.path not in ("/v1/predict_turn", "/v1/predict_turn_bin", "/v1/classify_backchannel"):
-            self._send_json(404, {"error": "not found"})
+            self._send_json(404, {"error": "not found"}, close_connection=True)
             return
         endpoint = self.path
         self.state.metrics.inc_inflight()
@@ -1161,21 +1270,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _handle_inference_post(self, endpoint: str) -> None:
         t_recv = time.monotonic()
+        if self.headers.get("Transfer-Encoding"):
+            self._send_json(400, {"error": "transfer-encoding is not supported"}, endpoint=endpoint, close_connection=True)
+            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as exc:
-            self._send_json(400, {"error": f"invalid content-length: {exc}"}, endpoint=endpoint)
+            self._send_json(400, {"error": f"invalid content-length: {exc}"}, endpoint=endpoint, close_connection=True)
             return
         if length < 0:
-            self._send_json(400, {"error": "negative content-length"}, endpoint=endpoint)
+            self._send_json(400, {"error": "negative content-length"}, endpoint=endpoint, close_connection=True)
             return
         if length > MAX_BODY_BYTES:
-            self._send_json(413, {"error": f"request body exceeds {MAX_BODY_BYTES} bytes"}, endpoint=endpoint)
+            self._send_json(413, {"error": f"request body exceeds {MAX_BODY_BYTES} bytes"}, endpoint=endpoint, close_connection=True)
             return
         try:
             raw = self.rfile.read(length)
         except Exception as exc:
-            self._send_json(400, {"error": f"read request failed: {exc}"}, endpoint=endpoint)
+            self._send_json(400, {"error": f"read request failed: {exc}"}, endpoint=endpoint, close_connection=True)
+            return
+        if len(raw) < length:
+            self._send_json(400, {"error": "incomplete request body"}, endpoint=endpoint, close_connection=True)
             return
 
         pcm = b""
@@ -1208,15 +1323,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             features = req.get("acoustic_features") or []
             language = req.get("language") or ""
             t_start = time.monotonic()
-            queue_wait_ms = (t_start - t_recv) * 1000.0
             try:
-                is_bc, conf, label = self.state.bc_classifier.classify(
-                    text, speech_ms, features, language, agent_text
+                (is_bc, conf, label), lock_wait_ms = _run_tracking_lock_wait(
+                    lambda: self.state.bc_classifier.classify(
+                        text, speech_ms, features, language, agent_text
+                    )
                 )
             except Exception as exc:
                 self._send_json(500, {"error": f"backchannel classification failed: {exc}"}, endpoint=endpoint)
                 return
-            duration_ms = (time.monotonic() - t_start) * 1000.0
+            queue_wait_ms = (t_start - t_recv) * 1000.0 + lock_wait_ms
+            duration_ms = max(0.0, (time.monotonic() - t_start) * 1000.0 - lock_wait_ms)
             infer_ms = int(duration_ms)
             self.state.metrics.observe_inference(endpoint, duration_ms, queue_wait_ms)
             self._send_json(
@@ -1253,30 +1370,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if isinstance(raw_cached_audio, (int, float)) and math.isfinite(raw_cached_audio):
             cached_audio_prob = max(0.0, min(1.0, float(raw_cached_audio)))
 
-        with self.state.lock:
-            t_start = time.monotonic()
-            queue_wait_ms = (t_start - t_recv) * 1000.0
-            queue_ms = int(queue_wait_ms)
-            try:
-                if cached_audio_prob is not None and hasattr(self.state.predictor, "predict_with_cached_audio"):
-                    eou_prob, audio_prob, text_prob = self.state.predictor.predict_with_cached_audio(
+        t_start = time.monotonic()
+        audio_infer_ms = 0
+        text_infer_ms = 0
+        lock_wait_ms = 0.0
+        try:
+            if cached_audio_prob is not None and hasattr(self.state.predictor, "predict_with_cached_audio_detailed"):
+                res = self.state.predictor.predict_with_cached_audio_detailed(
+                    cached_audio_prob, agent_text, user_text, language, asr_confidence, text_unfinalized
+                )
+                eou_prob, audio_prob, text_prob = res.eou_prob, res.audio_prob, res.text_prob
+                audio_infer_ms, text_infer_ms, lock_wait_ms = res.audio_infer_ms, res.text_infer_ms, res.lock_wait_ms
+            elif cached_audio_prob is not None and hasattr(self.state.predictor, "predict_with_cached_audio"):
+                (eou_prob, audio_prob, text_prob), lock_wait_ms = _run_tracking_lock_wait(
+                    lambda: self.state.predictor.predict_with_cached_audio(
                         cached_audio_prob, agent_text, user_text, language, asr_confidence, text_unfinalized
                     )
-                elif isinstance(self.state.predictor, HybridEOUPredictor):
-                    eou_prob, audio_prob, text_prob = self.state.predictor.predict(
-                        pcm, agent_text, user_text, language, asr_confidence, text_unfinalized
-                    )
-                else:
-                    eou_prob, audio_prob, text_prob = self.state.predictor.predict(
+                )
+            elif isinstance(self.state.predictor, HybridEOUPredictor):
+                res = self.state.predictor.predict_detailed(
+                    pcm, agent_text, user_text, language, asr_confidence, text_unfinalized
+                )
+                eou_prob, audio_prob, text_prob = res.eou_prob, res.audio_prob, res.text_prob
+                audio_infer_ms, text_infer_ms, lock_wait_ms = res.audio_infer_ms, res.text_infer_ms, res.lock_wait_ms
+            else:
+                (eou_prob, audio_prob, text_prob), lock_wait_ms = _run_tracking_lock_wait(
+                    lambda: self.state.predictor.predict(
                         pcm, agent_text, user_text, language, asr_confidence
                     )
-            except Exception as exc:
-                self._send_json(500, {"error": f"inference failed: {exc}"}, endpoint=endpoint)
-                return
-            duration_ms = (time.monotonic() - t_start) * 1000.0
-            infer_ms = int(duration_ms)
-            audio_infer_ms = int(getattr(self.state.predictor, "last_audio_infer_ms", 0))
-            text_infer_ms = int(getattr(self.state.predictor, "last_text_infer_ms", 0))
+                )
+        except Exception as exc:
+            self._send_json(500, {"error": f"inference failed: {exc}"}, endpoint=endpoint)
+            return
+        queue_wait_ms = (t_start - t_recv) * 1000.0 + lock_wait_ms
+        queue_ms = int(queue_wait_ms)
+        duration_ms = max(0.0, (time.monotonic() - t_start) * 1000.0 - lock_wait_ms)
+        infer_ms = int(duration_ms)
 
         self.state.metrics.observe_inference(endpoint, duration_ms, queue_wait_ms)
         resp: Dict[str, Any] = {
@@ -1315,11 +1444,23 @@ class ReusePortTCPHTTPServer(ThreadingTCPHTTPServer):
         super().server_bind()
 
 
+def _resolve_http_idle_timeout() -> float:
+    raw = os.environ.get("INFER_HTTP_IDLE_TIMEOUT_S", "60").strip()
+    try:
+        val = float(raw)
+        if math.isfinite(val) and val > 0:
+            return val
+    except ValueError:
+        sys.stderr.write(f"[infer-worker] invalid INFER_HTTP_IDLE_TIMEOUT_S={raw!r}, using 60s\n")
+    return 60.0
+
+
 def make_handler(state: WorkerState):
     class BoundHandler(Handler):
         pass
 
     BoundHandler.state = state
+    BoundHandler.timeout = _resolve_http_idle_timeout()
     return BoundHandler
 
 
@@ -1351,7 +1492,7 @@ def _serve_single_process(
         if os.path.exists(sock_path):
             os.unlink(sock_path)
         srv = ThreadingUnixHTTPServer(sock_path, handler_cls)
-        os.chmod(sock_path, 0o666)
+        os.chmod(sock_path, _resolve_socket_mode())
         sys.stderr.write(
             f"{tag} listening on unix://{sock_path} backend={predictor.name} "
             f"version={predictor.version} cpu_cores={state.cpu_cores} warmup_ms={state.warmup_ms}\n"
@@ -1467,7 +1608,19 @@ class _UDSProxyRequestHandler(socketserver.BaseRequestHandler):
             backend_sock.close()
 
 
-def _wait_for_uds_sockets(paths: List[str], timeout_s: float = 10.0) -> bool:
+def _resolve_socket_mode() -> int:
+    raw = os.environ.get("INFER_SOCKET_MODE", "0660").strip()
+    try:
+        mode = int(raw, 8)
+        if 0 <= mode <= 0o777:
+            return mode
+        sys.stderr.write(f"[infer-worker] invalid INFER_SOCKET_MODE={raw!r}, using 0660\n")
+    except ValueError:
+        sys.stderr.write(f"[infer-worker] invalid INFER_SOCKET_MODE={raw!r}, using 0660\n")
+    return 0o660
+
+
+def _wait_for_uds_sockets(paths: List[str], timeout_s: float = 30.0) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         ready = 0
@@ -1533,13 +1686,13 @@ def _serve_multi_process(tcp_addr: str, sock_path: str, workers: int) -> int:
             )
             p.start()
             procs.append(p)
-        if not _wait_for_uds_sockets(worker_sockets, timeout_s=15.0):
+        if not _wait_for_uds_sockets(worker_sockets, timeout_s=30.0):
             _stop_processes(procs)
             raise RuntimeError("timed out waiting for UDS worker pool to start")
         if os.path.exists(sock_path):
             os.unlink(sock_path)
         proxy = UDSPoolProxyServer(sock_path, worker_sockets)
-        os.chmod(sock_path, 0o666)
+        os.chmod(sock_path, _resolve_socket_mode())
         sys.stderr.write(
             f"[infer-worker] UDS pool listening on unix://{sock_path} across {workers} workers\n"
         )

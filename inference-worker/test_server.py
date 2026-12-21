@@ -130,11 +130,205 @@ class TestHeuristicPredictor(unittest.TestCase):
                 return 0.95
 
         hybrid = HybridEOUPredictor(_NeverCallAudio(), _FakeText())  # type: ignore[arg-type]
+        res = hybrid.predict_with_cached_audio_detailed(0.80, "Hi", "Hello. Nice to meet you.", "en-US")
+        self.assertAlmostEqual(res.audio_prob, 0.80, places=4)
+        self.assertAlmostEqual(res.text_prob, 0.95, places=4)
+        self.assertAlmostEqual(res.eou_prob, fuse_eou_probs(0.80, 0.95, True), places=4)
+        self.assertEqual(res.audio_infer_ms, 0)
+        with self.assertRaises(AttributeError):
+            res.eou_prob = 0.0  # type: ignore[misc]
+
         eou, ap, tp = hybrid.predict_with_cached_audio(0.80, "Hi", "Hello. Nice to meet you.", "en-US")
+        self.assertAlmostEqual(eou, res.eou_prob, places=4)
         self.assertAlmostEqual(ap, 0.80, places=4)
         self.assertAlmostEqual(tp, 0.95, places=4)
-        self.assertAlmostEqual(eou, fuse_eou_probs(0.80, 0.95, True), places=4)
-        self.assertEqual(hybrid.last_audio_infer_ms, 0)
+
+    def test_handler_protocol_version_and_socket_mode(self) -> None:
+        import os
+        from server import (
+            HeuristicPredictor,
+            UniversalBackchannelClassifier,
+            WorkerState,
+            _resolve_socket_mode,
+            make_handler,
+        )
+
+        handler_cls = make_handler(WorkerState(HeuristicPredictor(), UniversalBackchannelClassifier()))
+        self.assertEqual(handler_cls.protocol_version, "HTTP/1.1")
+
+        old = os.environ.get("INFER_SOCKET_MODE")
+        try:
+            os.environ.pop("INFER_SOCKET_MODE", None)
+            self.assertEqual(_resolve_socket_mode(), 0o660)
+            os.environ["INFER_SOCKET_MODE"] = "0600"
+            self.assertEqual(_resolve_socket_mode(), 0o600)
+            os.environ["INFER_SOCKET_MODE"] = "invalid"
+            self.assertEqual(_resolve_socket_mode(), 0o660)
+            os.environ["INFER_SOCKET_MODE"] = "-1"
+            self.assertEqual(_resolve_socket_mode(), 0o660)
+            os.environ["INFER_SOCKET_MODE"] = "04777"
+            self.assertEqual(_resolve_socket_mode(), 0o660)
+        finally:
+            if old is None:
+                os.environ.pop("INFER_SOCKET_MODE", None)
+            else:
+                os.environ["INFER_SOCKET_MODE"] = old
+
+    def test_oversized_body_returns_413_and_closes_connection(self) -> None:
+        import http.client
+        import threading
+        from server import (
+            HeuristicPredictor,
+            MAX_BODY_BYTES,
+            ThreadingTCPHTTPServer,
+            UniversalBackchannelClassifier,
+            WorkerState,
+            make_handler,
+        )
+
+        state = WorkerState(HeuristicPredictor(), UniversalBackchannelClassifier())
+        srv = ThreadingTCPHTTPServer(("127.0.0.1", 0), make_handler(state))
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.putrequest("POST", "/v1/predict_turn")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(MAX_BODY_BYTES + 1))
+            conn.endheaders()
+            r = conn.getresponse()
+            self.assertEqual(r.status, 413)
+            self.assertEqual((r.getheader("Connection") or "").lower(), "close")
+            r.read()
+            conn.close()
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.putrequest("POST", "/v1/predict_turn")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Transfer-Encoding", "chunked")
+            conn.endheaders()
+            r = conn.getresponse()
+            self.assertEqual(r.status, 400)
+            self.assertEqual((r.getheader("Connection") or "").lower(), "close")
+            r.read()
+            conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
+    def test_idle_keepalive_connection_times_out_and_closes(self) -> None:
+        import http.client
+        import os
+        import threading
+        import time
+        from server import (
+            HeuristicPredictor,
+            ThreadingTCPHTTPServer,
+            UniversalBackchannelClassifier,
+            WorkerState,
+            make_handler,
+        )
+
+        old = os.environ.get("INFER_HTTP_IDLE_TIMEOUT_S")
+        os.environ["INFER_HTTP_IDLE_TIMEOUT_S"] = "0.15"
+        try:
+            state = WorkerState(HeuristicPredictor(), UniversalBackchannelClassifier())
+            handler_cls = make_handler(state)
+            self.assertAlmostEqual(handler_cls.timeout, 0.15, places=3)
+            srv = ThreadingTCPHTTPServer(("127.0.0.1", 0), handler_cls)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                conn.request("GET", "/healthz")
+                r = conn.getresponse()
+                self.assertEqual(r.status, 200)
+                r.read()
+                time.sleep(0.30)
+                # Server must have closed the idle keep-alive socket.
+                self.assertEqual(conn.sock.recv(1), b"")
+                conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+        finally:
+            if old is None:
+                os.environ.pop("INFER_HTTP_IDLE_TIMEOUT_S", None)
+            else:
+                os.environ["INFER_HTTP_IDLE_TIMEOUT_S"] = old
+
+    def test_lock_contention_reported_in_queue_ms(self) -> None:
+        import http.client
+        import json
+        import threading
+        import time
+        from server import (
+            BasePredictor,
+            ThreadingTCPHTTPServer,
+            UniversalBackchannelClassifier,
+            WorkerState,
+            _timed_lock,
+            make_handler,
+        )
+
+        class _SlowLockedPredictor(BasePredictor):
+            name = "slow-locked"
+            version = "1.0"
+
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self.entered = threading.Event()
+                self.release = threading.Event()
+                self._first = True
+
+            def predict(self, pcm16, agent_text, user_text, language, asr_confidence=None):
+                with _timed_lock(self._lock):
+                    if self._first:
+                        self._first = False
+                        self.entered.set()
+                        self.release.wait(timeout=2.0)
+                    return 0.8, 0.8, 0.0
+
+        pred = _SlowLockedPredictor()
+        state = WorkerState(pred, UniversalBackchannelClassifier())
+        # Reset after warmup call in WorkerState.__init__
+        pred._first = True
+        pred.entered.clear()
+        pred.release.clear()
+        srv = ThreadingTCPHTTPServer(("127.0.0.1", 0), make_handler(state))
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            body = json.dumps({"user_text": "hello", "language": "en-US"}).encode("utf-8")
+            results: list = []
+
+            def _post() -> None:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("POST", "/v1/predict_turn", body=body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                results.append(json.loads(resp.read().decode("utf-8")))
+                conn.close()
+
+            t1 = threading.Thread(target=_post)
+            t1.start()
+            self.assertTrue(pred.entered.wait(timeout=2.0))
+            t2 = threading.Thread(target=_post)
+            t2.start()
+            time.sleep(0.08)
+            pred.release.set()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+            self.assertEqual(len(results), 2)
+            self.assertGreaterEqual(max(r["queue_ms"] for r in results), 40)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
 
     def test_auto_cpu_and_thread_resolution(self) -> None:
         import os
@@ -216,6 +410,66 @@ class TestHeuristicPredictor(unittest.TestCase):
         # Finalized high-confidence text still outweighs moderate audio_prob.
         fused_final = fuse_eou_probs(0.65, 0.93, True, asr_confidence=0.95, text_unfinalized=False)
         self.assertGreater(fused_final, 0.80)
+
+    def test_hybrid_skips_text_eou_on_unfinalized_partial_by_default(self) -> None:
+        from server import BasePredictor, HybridEOUPredictor, fuse_eou_probs
+
+        class _FakeAudio(BasePredictor):
+            version = "fake-audio"
+            sha256 = ""
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def predict(self, pcm16, agent_text, user_text, language, asr_confidence=None):
+                self.calls += 1
+                return 0.72, 0.72, 0.0
+
+        class _CountingText:
+            version = "fake-text"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def predict_text(self, agent_text, user_text, language):
+                self.calls += 1
+                return 0.94
+
+        audio = _FakeAudio()
+        text = _CountingText()
+        hybrid = HybridEOUPredictor(audio, text)  # type: ignore[arg-type]
+
+        # 1. Initial unfinalized partial: runs audio only, skips 0.5B TextEOU.
+        res1 = hybrid.predict_detailed(b"\x00\x00" * 320, "Hi", "Hello there", "en-US", text_unfinalized=True)
+        self.assertEqual(audio.calls, 1)
+        self.assertEqual(text.calls, 0)
+        self.assertAlmostEqual(res1.eou_prob, 0.72, places=4)
+        self.assertAlmostEqual(res1.audio_prob, 0.72, places=4)
+        self.assertEqual(res1.text_prob, 0.0)
+
+        # 2. Cached-audio partial re-eval: skips both audio and TextEOU (0 ms).
+        res2 = hybrid.predict_with_cached_audio_detailed(0.72, "Hi", "Hello there friend", "en-US", text_unfinalized=True)
+        self.assertEqual(audio.calls, 1)
+        self.assertEqual(text.calls, 0)
+        self.assertAlmostEqual(res2.eou_prob, 0.72, places=4)
+        self.assertEqual(res2.text_prob, 0.0)
+
+        # 3. Finalized transcript: runs TextEOU once, reusing cached audio_prob.
+        res3 = hybrid.predict_with_cached_audio_detailed(
+            0.72, "Hi", "Hello there friend.", "en-US", asr_confidence=0.95, text_unfinalized=False
+        )
+        self.assertEqual(audio.calls, 1)
+        self.assertEqual(text.calls, 1)
+        self.assertAlmostEqual(res3.text_prob, 0.94, places=4)
+        self.assertAlmostEqual(
+            res3.eou_prob, fuse_eou_probs(0.72, 0.94, True, asr_confidence=0.95, text_unfinalized=False), places=4
+        )
+
+        # 4. Explicit opt-in (text_on_partial=True, e.g. GPU deployments) invokes TextEOU on partial.
+        hybrid_gpu = HybridEOUPredictor(audio, text, text_on_partial=True)  # type: ignore[arg-type]
+        res4 = hybrid_gpu.predict_detailed(b"\x00\x00" * 320, "Hi", "Hello there", "en-US", text_unfinalized=True)
+        self.assertEqual(text.calls, 2)
+        self.assertAlmostEqual(res4.text_prob, 0.94, places=4)
 
 
 class TestMetricsAndMultiWorker(unittest.TestCase):

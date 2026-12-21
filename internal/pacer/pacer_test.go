@@ -121,6 +121,21 @@ func TestPacerAdvanceAllocs(t *testing.T) {
 	}
 }
 
+func TestExtremeStallIsCapped(t *testing.T) {
+	p := New()
+	n := 0
+	p.Add(0, 0, func(Due) { n++ })
+	p.Advance(ms(5))
+	// Simulate a 10 s VM pause; catch-up must be bounded to maxCatchUpTicks (50 frames).
+	p.Advance(10*time.Second + ms(5))
+	if n > 1+maxCatchUpTicks/FramePeriodTicks+1 {
+		t.Fatalf("extreme stall emitted %d frames, expected bounded catch-up", n)
+	}
+	if n < 10 {
+		t.Fatalf("expected bounded catch-up frames to still emit, got %d", n)
+	}
+}
+
 func BenchmarkAdvance1000Sessions(b *testing.B) {
 	p := New()
 	sink := func(Due) {}

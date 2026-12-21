@@ -146,6 +146,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -155,22 +156,55 @@ func init() {
 	RegisterSileroRunner(newONNXSileroRunner)
 }
 
-type onnxSileroShared struct {
-	mu  sync.Mutex
-	ctx *C.voxflow_silero_ctx
+const maxSileroPoolSize = 4
+
+// onnxSileroPool holds a bounded pool of independent ONNX Runtime sessions for
+// a given model path. Each session is checked out exclusively for the duration
+// of one RunStep call, enabling parallel VAD inference across concurrent calls
+// without sharing a single OrtSession::Run across threads.
+type onnxSileroPool struct {
+	slots chan *C.voxflow_silero_ctx
 }
 
 var (
 	sileroCacheMu sync.Mutex
-	sileroCache   = map[string]*onnxSileroShared{}
+	sileroCache   = map[string]*onnxSileroPool{}
 )
 
 // onnxSileroRunner is a lightweight per-call handle to a process-wide cached
-// ONNX Runtime session (OrtEnv is a process singleton and Silero's LSTM state
-// is supplied externally per call, so sessions are safely reused across calls).
+// ONNX Runtime session pool (OrtEnv is a process singleton and Silero's LSTM
+// state is supplied externally per call, so pooled sessions are safely reused).
 type onnxSileroRunner struct {
-	shared *onnxSileroShared
+	pool   *onnxSileroPool
 	closed atomic.Bool
+}
+
+func sileroPoolSize() int {
+	n := runtime.GOMAXPROCS(0)
+	if n < 1 {
+		return 1
+	}
+	if n > maxSileroPoolSize {
+		return maxSileroPoolSize
+	}
+	return n
+}
+
+func openSileroCtx(key string) (*C.voxflow_silero_ctx, error) {
+	cPath := C.CString(key)
+	defer C.free(unsafe.Pointer(cPath))
+
+	var cErr *C.char
+	ctx := C.voxflow_silero_open(cPath, &cErr)
+	if ctx == nil {
+		msg := "unknown error"
+		if cErr != nil {
+			msg = C.GoString(cErr)
+			C.free(unsafe.Pointer(cErr))
+		}
+		return nil, fmt.Errorf("silero_onnx: open session: %s", msg)
+	}
+	return ctx, nil
 }
 
 func newONNXSileroRunner(modelPath string) (SileroRunner, error) {
@@ -187,26 +221,26 @@ func newONNXSileroRunner(modelPath string) (SileroRunner, error) {
 
 	sileroCacheMu.Lock()
 	defer sileroCacheMu.Unlock()
-	if shared, ok := sileroCache[key]; ok {
-		return &onnxSileroRunner{shared: shared}, nil
+	if pool, ok := sileroCache[key]; ok {
+		return &onnxSileroRunner{pool: pool}, nil
 	}
 
-	cPath := C.CString(key)
-	defer C.free(unsafe.Pointer(cPath))
-
-	var cErr *C.char
-	ctx := C.voxflow_silero_open(cPath, &cErr)
-	if ctx == nil {
-		msg := "unknown error"
-		if cErr != nil {
-			msg = C.GoString(cErr)
-			C.free(unsafe.Pointer(cErr))
+	size := sileroPoolSize()
+	slots := make(chan *C.voxflow_silero_ctx, size)
+	for i := 0; i < size; i++ {
+		ctx, err := openSileroCtx(key)
+		if err != nil {
+			// If at least one session opened, run with the reduced pool size.
+			if i == 0 {
+				return nil, err
+			}
+			break
 		}
-		return nil, fmt.Errorf("silero_onnx: open session: %s", msg)
+		slots <- ctx
 	}
-	shared := &onnxSileroShared{ctx: ctx}
-	sileroCache[key] = shared
-	return &onnxSileroRunner{shared: shared}, nil
+	pool := &onnxSileroPool{slots: slots}
+	sileroCache[key] = pool
+	return &onnxSileroRunner{pool: pool}, nil
 }
 
 func (r *onnxSileroRunner) RunStep(input []float32, state []float32) (float32, error) {
@@ -216,19 +250,16 @@ func (r *onnxSileroRunner) RunStep(input []float32, state []float32) (float32, e
 	if len(state) != sileroStateLen {
 		return 0, fmt.Errorf("silero_onnx: state len %d, want %d", len(state), sileroStateLen)
 	}
-	if r.closed.Load() || r.shared == nil {
+	if r.closed.Load() || r.pool == nil {
 		return 0, errors.New("silero_onnx: runner closed")
 	}
 
-	r.shared.mu.Lock()
-	defer r.shared.mu.Unlock()
-	if r.shared.ctx == nil {
-		return 0, errors.New("silero_onnx: runner closed")
-	}
+	ctx := <-r.pool.slots
+	defer func() { r.pool.slots <- ctx }()
 
 	var prob C.float
 	cErr := C.voxflow_silero_step(
-		r.shared.ctx,
+		ctx,
 		(*C.float)(unsafe.Pointer(&input[0])),
 		(*C.float)(unsafe.Pointer(&state[0])),
 		&prob,
