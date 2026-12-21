@@ -521,10 +521,11 @@ func TestToolCallIdempotencyKeyAndSideEffectBargeInAuditNote(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("side-effect tool never started")
 	}
-	wantKey := "11111111-2222-4333-8444-555555555555:1:1:call_pay_1"
-	if gotCall.IdempotencyKey != wantKey {
-		t.Fatalf("IdempotencyKey = %q, want %q", gotCall.IdempotencyKey, wantKey)
+	wantPrefix := "11111111-2222-4333-8444-555555555555:charge_card:"
+	if !strings.HasPrefix(gotCall.IdempotencyKey, wantPrefix) || len(gotCall.IdempotencyKey) != len(wantPrefix)+16 {
+		t.Fatalf("IdempotencyKey = %q, want prefix %q + 16 hex chars", gotCall.IdempotencyKey, wantPrefix)
 	}
+	wantKey := gotCall.IdempotencyKey
 
 	// Barge in while side-effect tool is in flight.
 	r.s.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: r.now, PtsSamples: r.now})
@@ -548,5 +549,114 @@ func TestToolCallIdempotencyKeyAndSideEffectBargeInAuditNote(t *testing.T) {
 		!strings.Contains(hist[0].Content, "charge_card") ||
 		!strings.Contains(hist[0].Content, wantKey) {
 		t.Fatalf("expected side-effect audit note in history, got %+v", hist)
+	}
+}
+
+func TestCompletedSideEffectPreservedAcrossRollbackAndReusesIdempotencyKey(t *testing.T) {
+	tools := []provider.ToolDef{
+		{Name: "book_table", SideEffect: true},
+	}
+	var keys []string
+	var mu sync.Mutex
+	exec := funcToolExecutor{fn: func(_ context.Context, call provider.ToolCall) (string, error) {
+		mu.Lock()
+		keys = append(keys, call.IdempotencyKey)
+		mu.Unlock()
+		return `{"reservation_id":"res_777","time":"19:00"}`, nil
+	}}
+
+	r := newToolRig(t, tools, exec, 4)
+	r.s.mu.Lock()
+	r.s.d.CallUUID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	r.s.mu.Unlock()
+
+	r.speakAndCommit("book a table for 7")
+	r.llm.waitCalls(t, 1)
+	r.llm.sink(0)(provider.LLMChunk{
+		ToolCalls: []provider.ToolCall{{ID: "call_1", Name: "book_table", Arguments: `{"party":2,"time":"19:00"}`}},
+		Final:     true,
+	})
+	// Tool completes and follow-up LLM is now thinking.
+	r.llm.waitCalls(t, 2)
+
+	// User adds a late continuation before agent speaks -> triggers dropTurnHistoryLocked.
+	r.s.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: r.now, PtsSamples: r.now})
+	r.s.OnASR(provider.ASRResult{Text: "actually make it 8", Final: true})
+
+	hist := r.s.History()
+	if len(hist) != 1 || hist[0].Role != "assistant" ||
+		!strings.Contains(hist[0].Content, "book_table") ||
+		!strings.Contains(hist[0].Content, "already completed before turn rollback") ||
+		!strings.Contains(hist[0].Content, "res_777") {
+		t.Fatalf("expected completed side-effect audit note preserved across rollback, got %+v", hist)
+	}
+
+	// Now commit the merged utterance and simulate a retry with a new ToolCall.ID
+	// and reordered JSON keys -> must derive the exact same IdempotencyKey.
+	endTs := r.now + 16000
+	r.stepTo(endTs)
+	r.s.OnVAD(vad.Result{Event: vad.EventSpeechEnd, EventTs: endTs, PtsSamples: endTs})
+	r.stepTo(endTs + clock.MsToSamples(int64(r.cfg.Endpoint.FixedSilenceMs)) + 10*blk)
+	r.llm.waitCalls(t, 3)
+
+	// The audit note must be visible to the LLM on the re-sent turn.
+	req2 := r.llm.req(2)
+	if len(req2.History) < 2 || !strings.Contains(req2.History[0].Content, "book_table") {
+		t.Fatalf("expected audit note in re-sent LLM history, got %+v", req2.History)
+	}
+
+	r.llm.sink(2)(provider.LLMChunk{
+		ToolCalls: []provider.ToolCall{{ID: "call_999_new", Name: "book_table", Arguments: `{ "time": "19:00", "party": 2 }`}},
+		Final:     true,
+	})
+	r.llm.waitCalls(t, 4)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(keys) != 2 {
+		t.Fatalf("expected 2 tool executions, got %d", len(keys))
+	}
+	if keys[0] != keys[1] {
+		t.Fatalf("idempotency keys differed across rollback retry: %q vs %q", keys[0], keys[1])
+	}
+}
+
+func TestSideEffectToolTimeoutWarnsLLMAndPreservesAuditOnRollback(t *testing.T) {
+	tools := []provider.ToolDef{
+		{Name: "charge_card", SideEffect: true, TimeoutMs: 40},
+	}
+	exec := funcToolExecutor{fn: func(ctx context.Context, _ provider.ToolCall) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}}
+
+	r := newToolRig(t, tools, exec, 4)
+	r.s.mu.Lock()
+	r.s.d.CallUUID = "22222222-3333-4444-8555-666666666666"
+	r.s.mu.Unlock()
+
+	r.speakAndCommit("charge fifty dollars")
+	r.llm.waitCalls(t, 1)
+	r.llm.sink(0)(provider.LLMChunk{
+		ToolCalls: []provider.ToolCall{{ID: "c_se_to", Name: "charge_card", Arguments: `{"amount":50}`}},
+		Final:     true,
+	})
+	r.llm.waitCalls(t, 2)
+
+	h := r.llm.req(1).History
+	last := h[len(h)-1]
+	if last.Role != "tool" ||
+		!strings.Contains(last.Content, "may have already completed") ||
+		!strings.Contains(last.Content, "idempotency_key=22222222-3333-4444-8555-666666666666:charge_card:") {
+		t.Fatalf("expected side-effect timeout warning to LLM, got %+v", last)
+	}
+
+	// Follow-up LLM fails -> rollback must preserve a timed-out side-effect audit note.
+	r.llm.sink(1)(provider.LLMChunk{Err: errors.New("upstream 502")})
+	hist := r.s.History()
+	if len(hist) != 1 || hist[0].Role != "assistant" ||
+		!strings.Contains(hist[0].Content, "charge_card") ||
+		!strings.Contains(hist[0].Content, "timed out before turn rollback") {
+		t.Fatalf("expected timed-out side-effect audit note after rollback, got %+v", hist)
 	}
 }

@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 
@@ -315,27 +316,8 @@ func (s *Session) failGenLocked(gen uint64, component string, err error) {
 	endCall := s.endCallPending
 	switch s.m.State() {
 	case state.Thinking:
-		if !endCall && !s.firstFrame && len(s.pcm) == 0 && s.d.Fillers != nil && s.d.Out != nil {
-			langTag := s.effectiveLanguageLocked()
-			if clip, ok := s.d.Fillers.PickError(langTag); ok && len(clip.PCM) > 0 {
-				s.stopFillerTimerLocked()
-				if s.route != nil {
-					s.route.Stop()
-				}
-				s.genFailed = true
-				s.ttsDone = true
-				s.genCancel()
-				s.pcm = append(s.pcm, clip.PCM...)
-				if s.genLog != nil {
-					s.genLog.LogAttrs(s.genCtx, slog.LevelWarn, "error_fallback_played",
-						slog.String("component", component),
-						slog.String("clip", clip.Name),
-						slog.String("language", langTag),
-						slog.Int("samples", len(clip.PCM)),
-					)
-				}
-				return
-			}
+		if !endCall && s.tryPlayErrorFallbackLocked(component) {
+			return
 		}
 		if _, e := s.m.Apply(state.LateContinuation); e != nil {
 			return
@@ -360,12 +342,51 @@ func (s *Session) failGenLocked(gen uint64, component string, err error) {
 	}
 }
 
+func (s *Session) tryPlayErrorFallbackLocked(component string) bool {
+	if s.firstFrame || len(s.pcm) > 0 || s.d.Fillers == nil || s.d.Out == nil {
+		return false
+	}
+	langTag := s.effectiveLanguageLocked()
+	clip, ok := s.d.Fillers.PickError(langTag)
+	if !ok || len(clip.PCM) == 0 {
+		return false
+	}
+	s.stopFillerTimerLocked()
+	if s.route != nil {
+		s.route.Stop()
+	}
+	s.genFailed = true
+	s.ttsDone = true
+	s.genCancel()
+	s.pcm = append(s.pcm, clip.PCM...)
+	if s.genLog != nil {
+		s.genLog.LogAttrs(s.genCtx, slog.LevelWarn, "error_fallback_played",
+			slog.String("component", component),
+			slog.String("clip", clip.Name),
+			slog.String("language", langTag),
+			slog.Int("samples", len(clip.PCM)),
+		)
+	}
+	return true
+}
+
 func (s *Session) dropTurnHistoryLocked() {
 	if s.genHistStart >= 0 && s.genHistStart <= len(s.hist) {
 		s.hist = s.hist[:s.genHistStart]
-		return
-	}
-	if n := len(s.hist); n > 0 && s.hist[n-1].Role == "user" {
+	} else if n := len(s.hist); n > 0 && s.hist[n-1].Role == "user" {
 		s.hist = s.hist[:n-1]
 	}
+	for _, se := range s.turnSideEffects {
+		var note string
+		if se.outcome == "timed_out" {
+			note = fmt.Sprintf("[note: side-effect tool %s (idempotency_key=%s) timed out before turn rollback and may have completed; verify status before retrying]", se.name, se.idempotencyKey)
+		} else {
+			note = fmt.Sprintf("[note: side-effect tool %s (idempotency_key=%s) already completed before turn rollback (result: %s); do not execute again unless user asks for a new action]", se.name, se.idempotencyKey, se.summary)
+		}
+		s.hist = append(s.hist, provider.Message{
+			Role:    "assistant",
+			Content: note,
+		})
+	}
+	s.turnSideEffects = nil
 }

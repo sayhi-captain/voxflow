@@ -2,6 +2,9 @@ package session
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,14 +17,22 @@ import (
 )
 
 const (
-	defaultMaxToolRounds = 4
-	defaultToolTimeout   = 10 * time.Second
+	defaultMaxToolRounds      = 4
+	defaultToolTimeout        = 10 * time.Second
+	maxSideEffectSummaryRunes = 160
 )
 
 var (
 	errNoToolExecutor = errors.New("llm requested tool calls but no ToolExecutor is configured")
 	errMaxToolRounds  = errors.New("llm exceeded maximum tool calling rounds")
 )
+
+type sideEffectAudit struct {
+	name           string
+	idempotencyKey string
+	outcome        string // "completed" or "timed_out"
+	summary        string
+}
 
 func resolveMaxToolRounds(n int) int {
 	if n <= 0 {
@@ -49,22 +60,65 @@ func (s *Session) resolveToolTimeoutLocked(td provider.ToolDef) time.Duration {
 	return defaultToolTimeout
 }
 
-func (s *Session) toolIdempotencyKeyLocked(turn uint64, round int, callID string) string {
+// canonicalToolArgs normalizes JSON tool arguments so semantically identical
+// argument objects with different key ordering or whitespace hash identically.
+func canonicalToolArgs(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var v any
+	if err := json.Unmarshal([]byte(trimmed), &v); err == nil {
+		if b, mErr := json.Marshal(v); mErr == nil {
+			return string(b)
+		}
+	}
+	return trimmed
+}
+
+func compactAuditSummary(s string) string {
+	s = strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+	runes := []rune(s)
+	if len(runes) <= maxSideEffectSummaryRunes {
+		return s
+	}
+	return string(runes[:maxSideEffectSummaryRunes]) + "..."
+}
+
+// toolIdempotencyKeyLocked derives a deterministic idempotency key from the
+// call UUID, tool name, and canonicalized arguments so retries after history
+// rollbacks or late continuations reuse the same key instead of duplicating
+// state-mutating side effects.
+func (s *Session) toolIdempotencyKeyLocked(name, arguments string) string {
 	prefix := s.d.CallUUID
 	if prefix == "" {
 		prefix = fmt.Sprintf("s%d", s.d.ID)
 	}
-	return fmt.Sprintf("%s:%d:%d:%s", prefix, turn, round, callID)
+	sum := sha256.Sum256([]byte(name + "\x00" + canonicalToolArgs(arguments)))
+	return fmt.Sprintf("%s:%s:%s", prefix, name, hex.EncodeToString(sum[:8]))
 }
 
 type toolExecResult struct {
-	output string
+	output   string
+	ok       bool
+	timedOut bool
 }
 
 type toolExecSpec struct {
 	call       provider.ToolCall
 	sideEffect bool
 	timeout    time.Duration
+}
+
+type toolRoundReq struct {
+	gen              uint64
+	round            int
+	ctx              context.Context
+	log              *slog.Logger
+	exec             provider.ToolExecutor
+	assistantContent string
+	calls            []provider.ToolCall
+	specs            []toolExecSpec
 }
 
 func (s *Session) handleToolCalls(gen uint64, c provider.LLMChunk) {
@@ -101,11 +155,7 @@ func (s *Session) handleToolCalls(gen uint64, c provider.LLMChunk) {
 
 	s.toolRound++
 	round := s.toolRound
-	turn := s.id.Turn()
 	s.genStage = "tool_call"
-	ctx := s.genCtx
-	glog := s.genLog
-	exec := s.d.ToolExecutor
 	specs := make([]toolExecSpec, len(c.ToolCalls))
 	calls := make([]provider.ToolCall, len(c.ToolCalls))
 	now := s.now()
@@ -114,7 +164,7 @@ func (s *Session) handleToolCalls(gen uint64, c provider.LLMChunk) {
 		calls[i] = tc
 		execCall := tc
 		if execCall.IdempotencyKey == "" {
-			execCall.IdempotencyKey = s.toolIdempotencyKeyLocked(turn, round, tc.ID)
+			execCall.IdempotencyKey = s.toolIdempotencyKeyLocked(tc.Name, tc.Arguments)
 		}
 		specs[i] = toolExecSpec{
 			call:       execCall,
@@ -129,129 +179,167 @@ func (s *Session) handleToolCalls(gen uint64, c provider.LLMChunk) {
 			"idempotency_key": execCall.IdempotencyKey,
 		})
 	}
+	req := toolRoundReq{
+		gen:              gen,
+		round:            round,
+		ctx:              s.genCtx,
+		log:              s.genLog,
+		exec:             s.d.ToolExecutor,
+		assistantContent: assistantContent,
+		calls:            calls,
+		specs:            specs,
+	}
 	s.mu.Unlock()
 
-	go s.runToolRound(gen, round, ctx, glog, exec, assistantContent, calls, specs)
+	go s.runToolRound(req)
 }
 
-func (s *Session) runToolRound(
-	gen uint64,
-	round int,
-	ctx context.Context,
-	glog *slog.Logger,
-	exec provider.ToolExecutor,
-	assistantContent string,
-	calls []provider.ToolCall,
-	specs []toolExecSpec,
-) {
-	results := make([]toolExecResult, len(specs))
+func (s *Session) executeToolSpec(req toolRoundReq, spec toolExecSpec) toolExecResult {
+	call := spec.call
+	if req.log != nil {
+		req.log.LogAttrs(req.ctx, slog.LevelInfo, "tool_call_started",
+			slog.Int("round", req.round),
+			slog.String("tool_call_id", call.ID),
+			slog.String("tool_name", call.Name),
+			slog.Bool("side_effect", spec.sideEffect),
+			slog.String("idempotency_key", call.IdempotencyKey),
+		)
+	}
+	toolCtx, toolCancel := context.WithTimeout(req.ctx, spec.timeout)
+	defer toolCancel()
+
+	start := time.Now()
+	out, err := req.exec.Execute(toolCtx, call)
+	durMs := float64(time.Since(start).Microseconds()) / 1000.0
+
+	// Distinguish per-tool timeout (parent genCtx still active -> report
+	// timeout error to LLM) from parent generation cancellation (barge-in).
+	if req.ctx.Err() != nil || (errors.Is(err, context.Canceled) && toolCtx.Err() != context.DeadlineExceeded) {
+		s.handleCancelledTool(req, spec, err, durMs)
+		return toolExecResult{}
+	}
+
+	res := formatToolExecResult(spec, toolCtx.Err(), out, err)
+	if req.log != nil {
+		attrs := []slog.Attr{
+			slog.Int("round", req.round),
+			slog.String("tool_call_id", call.ID),
+			slog.String("tool_name", call.Name),
+			slog.Bool("side_effect", spec.sideEffect),
+			slog.String("idempotency_key", call.IdempotencyKey),
+			slog.Float64("duration_ms", round1(durMs)),
+			slog.Bool("ok", err == nil),
+		}
+		if err != nil {
+			attrs = append(attrs, slog.String("error", err.Error()))
+		}
+		req.log.LogAttrs(req.ctx, slog.LevelInfo, "tool_call_completed", attrs...)
+	}
+	return res
+}
+
+func (s *Session) handleCancelledTool(req toolRoundReq, spec toolExecSpec, err error, durMs float64) {
+	cancelErr := err
+	if cancelErr == nil {
+		cancelErr = req.ctx.Err()
+	}
+	call := spec.call
+	if req.log != nil {
+		req.log.LogAttrs(req.ctx, slog.LevelWarn, "tool_call_cancelled",
+			slog.Int("round", req.round),
+			slog.String("tool_call_id", call.ID),
+			slog.String("tool_name", call.Name),
+			slog.Bool("side_effect", spec.sideEffect),
+			slog.String("idempotency_key", call.IdempotencyKey),
+			slog.Float64("duration_ms", round1(durMs)),
+			slog.String("error", cancelErr.Error()),
+		)
+	}
+	if !spec.sideEffect {
+		return
+	}
+	// Preserve a compact audit note in conversation history so the LLM knows
+	// a state-mutating call was already dispatched before barge-in.
+	s.mu.Lock()
+	if !s.closed {
+		s.hist = append(s.hist, provider.Message{
+			Role:    "assistant",
+			Content: fmt.Sprintf("[note: side-effect tool %s (idempotency_key=%s) was already dispatched before user interrupted; verify status before retrying]", call.Name, call.IdempotencyKey),
+		})
+	}
+	s.mu.Unlock()
+}
+
+func formatToolExecResult(spec toolExecSpec, toolCtxErr error, out string, err error) toolExecResult {
+	if err == nil {
+		return toolExecResult{output: out, ok: true}
+	}
+	if errors.Is(toolCtxErr, context.DeadlineExceeded) {
+		msg := fmt.Sprintf("error: tool %s timed out after %dms", spec.call.Name, spec.timeout.Milliseconds())
+		if spec.sideEffect {
+			msg = fmt.Sprintf("error: side-effect tool %s (idempotency_key=%s) timed out after %dms; the action may have already completed on the remote system — verify status before retrying", spec.call.Name, spec.call.IdempotencyKey, spec.timeout.Milliseconds())
+		}
+		return toolExecResult{output: msg, timedOut: true}
+	}
+	return toolExecResult{output: fmt.Sprintf("error: %s", err.Error())}
+}
+
+func (s *Session) runToolRound(req toolRoundReq) {
+	results := make([]toolExecResult, len(req.specs))
 	var wg sync.WaitGroup
-	wg.Add(len(specs))
-	for i, sp := range specs {
+	wg.Add(len(req.specs))
+	for i, sp := range req.specs {
 		go func(idx int, spec toolExecSpec) {
 			defer wg.Done()
-			call := spec.call
-			if glog != nil {
-				glog.LogAttrs(ctx, slog.LevelInfo, "tool_call_started",
-					slog.Int("round", round),
-					slog.String("tool_call_id", call.ID),
-					slog.String("tool_name", call.Name),
-					slog.Bool("side_effect", spec.sideEffect),
-					slog.String("idempotency_key", call.IdempotencyKey),
-				)
-			}
-			toolCtx, toolCancel := context.WithTimeout(ctx, spec.timeout)
-			defer toolCancel()
-
-			start := time.Now()
-			out, err := exec.Execute(toolCtx, call)
-			durMs := float64(time.Since(start).Microseconds()) / 1000.0
-
-			// Distinguish per-tool timeout (parent genCtx still active -> report
-			// timeout error to LLM) from parent generation cancellation (barge-in).
-			if ctx.Err() != nil || (errors.Is(err, context.Canceled) && toolCtx.Err() != context.DeadlineExceeded) {
-				cancelErr := err
-				if cancelErr == nil {
-					cancelErr = ctx.Err()
-				}
-				if glog != nil {
-					glog.LogAttrs(ctx, slog.LevelWarn, "tool_call_cancelled",
-						slog.Int("round", round),
-						slog.String("tool_call_id", call.ID),
-						slog.String("tool_name", call.Name),
-						slog.Bool("side_effect", spec.sideEffect),
-						slog.String("idempotency_key", call.IdempotencyKey),
-						slog.Float64("duration_ms", round1(durMs)),
-						slog.String("error", cancelErr.Error()),
-					)
-				}
-				if spec.sideEffect {
-					// Preserve a compact audit note in conversation history so the
-					// LLM knows a state-mutating call was already dispatched before
-					// barge-in and avoids blindly executing it twice.
-					s.mu.Lock()
-					if !s.closed {
-						s.hist = append(s.hist, provider.Message{
-							Role:    "assistant",
-							Content: fmt.Sprintf("[note: side-effect tool %s (idempotency_key=%s) was already dispatched before user interrupted; verify status before retrying]", call.Name, call.IdempotencyKey),
-						})
-					}
-					s.mu.Unlock()
-				}
-				return
-			}
-
-			if err != nil {
-				if errors.Is(toolCtx.Err(), context.DeadlineExceeded) {
-					results[idx] = toolExecResult{output: fmt.Sprintf("error: tool %s timed out after %dms", call.Name, spec.timeout.Milliseconds())}
-				} else {
-					results[idx] = toolExecResult{output: fmt.Sprintf("error: %s", err.Error())}
-				}
-			} else {
-				results[idx] = toolExecResult{output: out}
-			}
-			if glog != nil {
-				attrs := []slog.Attr{
-					slog.Int("round", round),
-					slog.String("tool_call_id", call.ID),
-					slog.String("tool_name", call.Name),
-					slog.Bool("side_effect", spec.sideEffect),
-					slog.String("idempotency_key", call.IdempotencyKey),
-					slog.Float64("duration_ms", round1(durMs)),
-					slog.Bool("ok", err == nil),
-				}
-				if err != nil {
-					attrs = append(attrs, slog.String("error", err.Error()))
-				}
-				glog.LogAttrs(ctx, slog.LevelInfo, "tool_call_completed", attrs...)
-			}
+			results[idx] = s.executeToolSpec(req, spec)
 		}(i, sp)
 	}
 	wg.Wait()
 
 	s.mu.Lock()
-	if s.closed || !s.id.AcceptAgent(gen) || ctx.Err() != nil {
+	if s.closed || !s.id.AcceptAgent(req.gen) || req.ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
+	s.recordToolRoundLocked(req, results)
+	s.genStage = "llm_headers"
+	llmReq := s.buildLLMRequestLocked(s.id.Turn(), req.gen, s.userText, false, s.toolRound < s.maxToolRounds)
+	s.mu.Unlock()
+
+	sink := func(c provider.LLMChunk) { s.onLLM(req.gen, c) }
+	if err := s.d.LLM.Generate(req.ctx, llmReq, sink); err != nil {
+		sink(provider.LLMChunk{Err: err})
+	}
+}
+
+func (s *Session) recordToolRoundLocked(req toolRoundReq, results []toolExecResult) {
 	s.hist = append(s.hist, provider.Message{
 		Role:      "assistant",
-		Content:   assistantContent,
-		ToolCalls: calls,
+		Content:   req.assistantContent,
+		ToolCalls: req.calls,
 	})
-	for i, tc := range calls {
+	for i, tc := range req.calls {
 		s.hist = append(s.hist, provider.Message{
 			Role:       "tool",
 			Content:    results[i].output,
 			ToolCallID: tc.ID,
 		})
-	}
-	s.genStage = "llm_headers"
-	req := s.buildLLMRequestLocked(s.id.Turn(), gen, s.userText, false, s.toolRound < s.maxToolRounds)
-	s.mu.Unlock()
-
-	sink := func(c provider.LLMChunk) { s.onLLM(gen, c) }
-	if err := s.d.LLM.Generate(ctx, req, sink); err != nil {
-		sink(provider.LLMChunk{Err: err})
+		if !req.specs[i].sideEffect {
+			continue
+		}
+		if results[i].ok {
+			s.turnSideEffects = append(s.turnSideEffects, sideEffectAudit{
+				name:           req.specs[i].call.Name,
+				idempotencyKey: req.specs[i].call.IdempotencyKey,
+				outcome:        "completed",
+				summary:        compactAuditSummary(results[i].output),
+			})
+		} else if results[i].timedOut {
+			s.turnSideEffects = append(s.turnSideEffects, sideEffectAudit{
+				name:           req.specs[i].call.Name,
+				idempotencyKey: req.specs[i].call.IdempotencyKey,
+				outcome:        "timed_out",
+			})
+		}
 	}
 }

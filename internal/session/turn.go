@@ -63,6 +63,7 @@ func (s *Session) resetGenLocked() {
 	s.genHistStart = -1
 	s.genFailed = false
 	s.toolRound = 0
+	s.turnSideEffects = nil
 	s.genLog = nil
 	s.sentSamples = 0
 	s.ackedGen = 0

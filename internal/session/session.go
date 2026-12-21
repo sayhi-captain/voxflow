@@ -273,16 +273,17 @@ type Session struct {
 	hist []provider.Message
 
 	// agent side (one generation at a time)
-	gen          uint64
-	genCtx       context.Context
-	genCancel    context.CancelFunc
-	genLog       *slog.Logger
-	genStage     string // "llm_headers", "llm_stream", "tool_call", or "tts"
-	genHistStart int    // len(s.hist) before committing the active generation's user message (-1 = unset)
-	genFailed    bool   // true if provider failed after playback started (e.g. during filler)
-	toolRound    int
-	route        clock.Timer
-	done         clock.Timer
+	gen             uint64
+	genCtx          context.Context
+	genCancel       context.CancelFunc
+	genLog          *slog.Logger
+	genStage        string // "llm_headers", "llm_stream", "tool_call", or "tts"
+	genHistStart    int    // len(s.hist) before committing the active generation's user message (-1 = unset)
+	genFailed       bool   // true if provider failed after playback started (e.g. during filler)
+	toolRound       int
+	turnSideEffects []sideEffectAudit // completed/timed-out side-effect tools preserved across rollback
+	route           clock.Timer
+	done            clock.Timer
 
 	speechEndTs      int64
 	commitTs         int64
