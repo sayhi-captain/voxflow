@@ -21,11 +21,8 @@
 ## 整体架构
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/architecture-zh-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/architecture-zh-light.svg">
-    <img alt="voxflow 整体架构图" src="./docs/assets/architecture-zh-light.svg" width="100%">
-  </picture>
+  <img alt="voxflow 整体架构图" src="./docs/assets/architecture-zh-light.svg#gh-light-mode-only" width="100%">
+  <img alt="voxflow 整体架构图" src="./docs/assets/architecture-zh-dark.svg#gh-dark-mode-only" width="100%">
 </p>
 
 **一图读懂全双工通话闭环：**
@@ -33,69 +30,6 @@
 - **听清并判断说完没（`01 → 02 → 03`）**：客户端音频经回声门控与进程内 Silero VAD 过滤后进入流式 ASR；核心仲裁通过本地二进制 UDS 并行调用 Python 推理 Worker，结合声音停顿韵律与语义完整度动态决定何时接话，避免慢语速或报号时误抢话。
 - **随时打断不误伤（`03 ↔ 05 → 01`）**：AI 播报期间若检测到持续人声，先下发 `duck` 轻柔压低音量；若判定为“嗯/对”等附和词则 `resume` 无缝续播，若确认为真实打断则立刻 `flush` 停播、取消上游生成并按词级播报进度截断历史上下文。
 - **削平外部接口抖动（`03 → 04 → 01`）**：通过严格零副作用的推测式 LLM 预取、`0 ms` 预缓存填充语与匀速哈希时间轮播控，将上游 ASR / LLM / TTS 的网络抖动与用户体感彻底解耦。
-
-<details>
-<summary>展开详细模块与内部信号流图（开发者视图）</summary>
-
-```mermaid
-flowchart TB
-    subgraph Client["客户端与电话网入口"]
-        Mic["音频入口：WebRTC Opus+AEC3 / WS 16kHz FIR / 8kHz G.711 Twilio"]
-        Spk["音频播控：WebRTC 远端音轨 / AudioWorklet (Duck / Resume / Fade+Flush / PlayoutAck)"]
-    end
-
-    subgraph Frontend["声学前端与弹性 ASR (Go)"]
-        Reframe["32ms 重分帧器 + 16s PCM 环形缓冲"]
-        EchoGate["SNR 自适应 EchoGate (AEC Warmup + 播报参考能量比)"]
-        VAD["Silero VAD v5 (进程内 CGO ONNX 有界会话池) / Energy VAD"]
-        ASR["流式 ASR (Gladia / Deepgram) + asrRing 异步重连与主备切换"]
-    end
-
-    subgraph Arb["轮次判停与全双工打断仲裁 (Go)"]
-        EOU["EOU 仲裁器：dynamic_prob W(p) + 450ms 音文同步屏障 + SessionAdapter"]
-        Barge["两阶段 BargeArbiter：OnsetGate -> duck -> 逃生词 / BC / DLong -> resume | flush"]
-        Session["会话状态机 + 词级时间戳上下文截断器 (slog + Prometheus)"]
-    end
-
-    subgraph Worker["inference-worker (Python 多进程 HTTP/1.1 二进制 UDS)"]
-        ST["Smart Turn v3.2 int8 ONNX (audio_prob，23 语种)"]
-        TextEOU["LiveKit Turn Detector v0.4.1-intl INT8 ONNX (text_prob，14 语种)"]
-        BC["ClassifyBackchannel (语言无关声学/结构 或 多语言 ONNX)"]
-    end
-
-    subgraph Outbound["低延迟生成与抗抖动播报管线 (Go)"]
-        Prefetch["推测式 LLM 预取 (eou_prob >= 0.60，严格零副作用)"]
-        LLM["流式 LLM + 可打断工具调用 (同步副作用回滚审计)"]
-        Filler["0ms 预缓存 PCM 填充语 (FillerManager)"]
-        Chunker["全 Unicode 流式分句器 -> TTS (Cartesia Sonic-3 + 词级时间戳)"]
-        Pacer["空闲挂起哈希时间轮 Pacer (有界追赶)"]
-    end
-
-    Mic --> Reframe
-    Reframe --> EchoGate --> VAD
-    Reframe --> ASR
-    VAD -->|"SpeechStart / SpeechEnd"| Session
-    ASR -->|"Partial / Final + 置信度 + 语种"| Session
-
-    Session -->|"PredictTurnBin (零 Base64 二进制 UDS)"| ST
-    ST <-->|"并行推理 + 置信度与语种感知动态融合"| TextEOU
-    ST -->|"eou_prob"| EOU
-    EOU -->|"TurnCommitted / LateContinuation"| Session
-
-    Session <-->|"VAD + 叠声 ASR"| Barge
-    Barge <-->|"ClassifyBackchannel (<=80ms)"| BC
-    Barge -->|"duck / resume / flush"| Spk
-    Spk -->|"PlayoutAck (played_samples)"| Session
-
-    Session -.->|"EvaluatingEOU 推测触发"| Prefetch
-    Prefetch -.->|"文本匹配即晋升 / 分歧即取消"| LLM
-    Session --> LLM --> Chunker --> Pacer
-    Session -.->|"长尾 > FillerDelayMs"| Filler --> Pacer
-    Pacer -->|"20ms 匀速 PCM 帧"| Spk
-    Pacer -.->|"参考播报能量"| EchoGate
-```
-
-</details>
 
 ### 核心机制
 

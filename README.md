@@ -24,11 +24,8 @@ baselines.
 ## Overall Architecture
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/architecture-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/architecture-light.svg">
-    <img alt="voxflow Overall Architecture" src="./docs/assets/architecture-light.svg" width="100%">
-  </picture>
+  <img alt="voxflow Overall Architecture" src="./docs/assets/architecture-light.svg#gh-light-mode-only" width="100%">
+  <img alt="voxflow Overall Architecture" src="./docs/assets/architecture-dark.svg#gh-dark-mode-only" width="100%">
 </p>
 
 **How the full-duplex loop works at a glance:**
@@ -36,69 +33,6 @@ baselines.
 - **Listen & Detect Turn End (`01 → 02 → 03`)**: Incoming audio passes through echo gating and in-process Silero VAD into streaming ASR; the core arbiter queries the Python inference worker over zero-Base64 binary UDS, fusing acoustic prosody and semantic completeness to avoid premature interruptions on slow speakers or dictated numbers.
 - **Interrupt Without False Triggers (`03 ↔ 05 → 01`)**: Sustained speech during AI playout immediately ducks output volume (`duck`); backchannels or noise resume cleanly (`resume`), while real interruptions flush playback (`flush`), cancel upstream generation, and truncate conversation history by word-level spoken progress.
 - **Smooth Out Upstream Jitter (`03 → 04 → 01`)**: Side-effect-free speculative LLM prefetch, `0 ms` pre-cached PCM fillers, and a hashed-wheel audio pacer decouple perceived responsiveness from upstream ASR / LLM / TTS latency spikes.
-
-<details>
-<summary>Expand detailed component &amp; signal-flow diagram (Developer View)</summary>
-
-```mermaid
-flowchart TB
-    subgraph Client["Client & Telephony Ingress"]
-        Mic["Mic Ingress: WebRTC Opus+AEC3 / WS 16kHz FIR / 8kHz G.711 Twilio"]
-        Spk["Playout: WebRTC Remote Audio / AudioWorklet (Duck / Resume / Fade+Flush / PlayoutAck)"]
-    end
-
-    subgraph Frontend["Acoustic Frontend & Resilient ASR (Go)"]
-        Reframe["32ms Re-framer + 16s PCM Ring"]
-        EchoGate["SNR-Adaptive EchoGate (AEC Warmup + Ref/Mic Ratio)"]
-        VAD["Silero VAD v5 (In-Process CGO ONNX Pool) / Energy VAD"]
-        ASR["Streaming ASR (Gladia / Deepgram) + asrRing Async Reconnect & Fallback"]
-    end
-
-    subgraph Arb["Turn-Taking & Full-Duplex Arbitration (Go)"]
-        EOU["EOU Arbiter: dynamic_prob W(p) + 450ms Audio-Text Sync Barrier + SessionAdapter"]
-        Barge["Two-Stage BargeArbiter: OnsetGate -> duck -> Escape / BC / DLong -> resume | flush"]
-        Session["Session State Machine + Word-Timestamp Context Truncator (slog + Prometheus)"]
-    end
-
-    subgraph Worker["inference-worker (Python Multi-Process HTTP/1.1 Binary UDS)"]
-        ST["Smart Turn v3.2 int8 ONNX (audio_prob, 23 langs)"]
-        TextEOU["LiveKit Turn Detector v0.4.1-intl INT8 ONNX (text_prob, 14 langs)"]
-        BC["ClassifyBackchannel (Universal Acoustic/Structural or Multilingual ONNX)"]
-    end
-
-    subgraph Outbound["Low-Latency Generation & Playout Pipeline (Go)"]
-        Prefetch["Speculative LLM Prefetch (eou_prob >= 0.60, Side-Effect-Free)"]
-        LLM["Streaming LLM + Interruptible Tools (Sync Side-Effect Rollback Audit)"]
-        Filler["0ms Pre-Cached PCM Fillers (FillerManager)"]
-        Chunker["Unicode Streaming Chunker -> TTS (Cartesia Sonic-3 + Word Timestamps)"]
-        Pacer["Idle-Parked Hashed-Wheel Pacer (Bounded Catch-up)"]
-    end
-
-    Mic --> Reframe
-    Reframe --> EchoGate --> VAD
-    Reframe --> ASR
-    VAD -->|"SpeechStart / SpeechEnd"| Session
-    ASR -->|"Partial / Final + Confidence + Lang"| Session
-
-    Session -->|"PredictTurnBin (Zero-Base64 UDS)"| ST
-    ST <-->|"Parallel Confidence & Lang-Aware Fusion"| TextEOU
-    ST -->|"eou_prob"| EOU
-    EOU -->|"TurnCommitted / LateContinuation"| Session
-
-    Session <-->|"VAD + Overlap ASR"| Barge
-    Barge <-->|"ClassifyBackchannel (<=80ms)"| BC
-    Barge -->|"duck / resume / flush"| Spk
-    Spk -->|"PlayoutAck (played_samples)"| Session
-
-    Session -.->|"EvaluatingEOU Speculation"| Prefetch
-    Prefetch -.->|"Promote on Match / Cancel"| LLM
-    Session --> LLM --> Chunker --> Pacer
-    Session -.->|"Tail > FillerDelayMs"| Filler --> Pacer
-    Pacer -->|"20ms Paced PCM"| Spk
-    Pacer -.->|"Ref Energy"| EchoGate
-```
-
-</details>
 
 ### Core Mechanisms
 
