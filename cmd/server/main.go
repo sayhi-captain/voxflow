@@ -145,6 +145,7 @@ func run() error {
 		System:                  cfg.Session.SystemPrompt,
 		DefaultLanguage:         cfg.Session.DefaultLanguage,
 		NewASRWithLang:          newASRFactory(cfg.ASR),
+		NewFallbackASRWithLang:  newFallbackASRFactory(cfg.ASR),
 		LLM:                     llm,
 		TTS:                     tts,
 		NewVADModel:             cfg.NewVADModel,
@@ -175,12 +176,14 @@ func run() error {
 	}
 
 	rtcSrv, err := rtc.NewServer(srv, rtc.Config{
-		Port:           cfg.WebRTC.Port,
-		NAT1To1IP:      cfg.WebRTC.NAT1To1IP,
-		ICEServers:     cfg.WebRTC.ICEServers,
-		TURNUsername:   cfg.WebRTC.TURNUsername,
-		TURNCredential: string(cfg.WebRTC.TURNCredential),
-		Log:            log,
+		Port:              cfg.WebRTC.Port,
+		NAT1To1IP:         cfg.WebRTC.NAT1To1IP,
+		ICEServers:        cfg.WebRTC.ICEServers,
+		TURNUsername:      cfg.WebRTC.TURNUsername,
+		TURNCredential:    string(cfg.WebRTC.TURNCredential),
+		TURNSharedSecret:  string(cfg.WebRTC.TURNSharedSecret),
+		TURNCredentialTTL: time.Duration(cfg.WebRTC.TURNCredentialTTLSec) * time.Second,
+		Log:               log,
 	})
 	if err != nil {
 		return err
@@ -231,6 +234,32 @@ func newASRFactory(asrCfg config.ASRConfig) func(context.Context, string) (live.
 			return nil, fmt.Errorf("unknown ASR provider %q", asrCfg.Provider)
 		}
 		return spec.Dial(ctx, asrreg.Params{APIKey: string(asrCfg.APIKey), Model: asrCfg.Model, Language: lang, URL: asrCfg.URL})
+	}
+}
+
+func newFallbackASRFactory(asrCfg config.ASRConfig) func(context.Context, string) (live.ASR, error) {
+	prov := strings.TrimSpace(asrCfg.FallbackProvider)
+	if prov == "" {
+		return nil
+	}
+	spec, ok := asrreg.Lookup(prov)
+	if !ok {
+		return nil
+	}
+	apiKey := string(asrCfg.FallbackAPIKey)
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(os.Getenv(spec.EnvPrefix() + "_API_KEY"))
+	}
+	model := strings.TrimSpace(asrCfg.FallbackModel)
+	if model == "" {
+		model = spec.DefaultModel
+	}
+	url := strings.TrimSpace(asrCfg.FallbackURL)
+	if url == "" {
+		url = spec.DefaultURL
+	}
+	return func(ctx context.Context, lang string) (live.ASR, error) {
+		return spec.Dial(ctx, asrreg.Params{APIKey: apiKey, Model: model, Language: lang, URL: url})
 	}
 }
 
@@ -287,7 +316,9 @@ func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, rtcSrv 
 	mux := http.NewServeMux()
 	mux.Handle("/", http.FileServer(http.FS(static)))
 	mux.HandleFunc("/ws", srv.ServeWS)
+	mux.HandleFunc("/rtc/ice", rtcSrv.ServeICE)
 	mux.HandleFunc("/rtc/offer", rtcSrv.ServeOffer)
+	mux.HandleFunc("/rtc/restart", rtcSrv.ServeRestart)
 	mux.Handle("/metrics", prom.Handler())
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		if srv.IsDraining() {
@@ -321,14 +352,26 @@ func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, rtcSrv 
 		}
 	case <-ctx.Done():
 		srv.StartDrain()
-		drainTimeout := cfg.ShutdownTimeout()
+		preStop := cfg.PreStopDelay()
+		shutdownTimeout := cfg.ShutdownTimeout()
+		drainTimeout := cfg.DrainTimeout()
 		log.LogAttrs(context.Background(), slog.LevelInfo, "server_draining",
-			slog.Int64("timeout_ms", drainTimeout.Milliseconds()),
+			slog.Int64("pre_stop_delay_ms", preStop.Milliseconds()),
+			slog.Int64("http_shutdown_timeout_ms", shutdownTimeout.Milliseconds()),
+			slog.Int64("drain_timeout_ms", drainTimeout.Milliseconds()),
 		)
-		sctx, c := context.WithTimeout(context.Background(), drainTimeout)
-		defer c()
-		_ = hs.Shutdown(sctx)
-		drainErr := srv.Drain(sctx)
+		if preStop > 0 {
+			// Keep the HTTP listener open briefly after StartDrain so load
+			// balancers observe /healthz returning 503 before de-registration.
+			time.Sleep(preStop)
+		}
+		httpCtx, httpCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		_ = hs.Shutdown(httpCtx)
+		httpCancel()
+
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), drainTimeout)
+		drainErr := srv.Drain(drainCtx)
+		drainCancel()
 		log.LogAttrs(context.Background(), slog.LevelInfo, "server_drained",
 			slog.Bool("timed_out", drainErr != nil),
 		)

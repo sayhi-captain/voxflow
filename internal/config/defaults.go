@@ -29,12 +29,15 @@ func Default() Config {
 			MaxCallMinutes:      10,
 			MaxSilenceTimeouts:  3,
 			ReadHeaderTimeoutMs: 10000,
+			PreStopDelayMs:      5000,
 			ShutdownTimeoutMs:   30000,
+			DrainTimeoutMs:      0, // 0 = align with MaxCallMinutes
 			LogLevel:            "info",
 			LogFormat:           "text",
 		},
 		WebRTC: WebRTCConfig{
-			Port: 8081,
+			Port:                 8081,
+			TURNCredentialTTLSec: 3600,
 		},
 		Session: SessionConfig{
 			SystemPrompt:            DefaultSystemPrompt,

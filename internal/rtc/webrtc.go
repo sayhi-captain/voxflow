@@ -1,6 +1,11 @@
 package rtc
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,12 +13,15 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pion/webrtc/v4"
 
 	"github.com/sayhi-captain/voxflow/internal/live"
 )
+
+const defaultTURNCredentialTTL = time.Hour
 
 // Config configures the Pion WebRTC server endpoint.
 type Config struct {
@@ -25,14 +33,21 @@ type Config struct {
 	NAT1To1IP string
 	// ICEServers lists optional STUN/TURN URLs (e.g. "stun:stun.l.google.com:19302", "turn:turn.example.com:3478").
 	ICEServers []string
-	// TURNUsername and TURNCredential supply optional password credentials for
-	// turn:/turns: entries in ICEServers.
+	// TURNUsername and TURNCredential supply optional static password credentials
+	// for turn:/turns: entries in ICEServers.
 	TURNUsername   string
 	TURNCredential string
-	Log            *slog.Logger
+	// TURNSharedSecret enables coturn REST API time-limited HMAC-SHA1 credentials
+	// (preferred over static credentials for browser clients via GET /rtc/ice).
+	TURNSharedSecret string
+	// TURNCredentialTTL controls the lifetime of generated TURN credentials
+	// when TURNSharedSecret is set (default 1 hour).
+	TURNCredentialTTL time.Duration
+	Log               *slog.Logger
 }
 
-// Server accepts WebRTC SDP offers on POST /rtc/offer and bridges each
+// Server accepts WebRTC SDP offers on POST /rtc/offer, ICE config requests on
+// GET /rtc/ice, and ICE restarts on POST /rtc/restart, bridging each
 // PeerConnection into live.Server via live.CallTransport.
 type Server struct {
 	liveSrv *live.Server
@@ -43,6 +58,9 @@ type Server struct {
 	udpConn *net.UDPConn
 	tcpLn   net.Listener
 	codecOK string
+
+	peersMu sync.Mutex
+	peers   map[string]*webrtc.PeerConnection
 }
 
 // NewServer initializes Pion's MediaEngine, SettingEngine (single-port UDP/TCP
@@ -123,6 +141,7 @@ func NewServer(liveSrv *live.Server, cfg Config) (*Server, error) {
 		udpConn: udpConn,
 		tcpLn:   tcpLn,
 		codecOK: codecMime,
+		peers:   make(map[string]*webrtc.PeerConnection),
 	}, nil
 }
 
@@ -147,8 +166,90 @@ type offerPayload struct {
 type answerPayload struct {
 	SDP       string `json:"sdp"`
 	Type      string `json:"type"`
-	Codec     string `json:"codec"`
+	Codec     string `json:"codec,omitempty"`
 	Transport string `json:"transport"`
+	SessionID string `json:"session_id,omitempty"`
+}
+
+type clientICEServer struct {
+	URLs       []string `json:"urls"`
+	Username   string   `json:"username,omitempty"`
+	Credential string   `json:"credential,omitempty"`
+}
+
+type iceConfigResponse struct {
+	ICEServers []clientICEServer `json:"iceServers"`
+	TTL        int               `json:"ttl,omitempty"`
+}
+
+func newSessionToken() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// generateCoturnCredentials mints short-lived TURN REST API credentials using
+// coturn's HMAC-SHA1 shared-secret scheme (draft-uberti-behave-turn-rest).
+func generateCoturnCredentials(secret string, now time.Time, ttl time.Duration) (username, credential string) {
+	if ttl <= 0 {
+		ttl = defaultTURNCredentialTTL
+	}
+	username = fmt.Sprintf("%d:voxflow", now.Add(ttl).Unix())
+	mac := hmac.New(sha1.New, []byte(secret))
+	_, _ = mac.Write([]byte(username))
+	credential = base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	return username, credential
+}
+
+func resolveTURNCreds(cfg Config, now time.Time) (username, credential string, ttlSec int) {
+	if secret := strings.TrimSpace(cfg.TURNSharedSecret); secret != "" {
+		ttl := cfg.TURNCredentialTTL
+		if ttl <= 0 {
+			ttl = defaultTURNCredentialTTL
+		}
+		u, c := generateCoturnCredentials(secret, now, ttl)
+		return u, c, int(ttl.Seconds())
+	}
+	return cfg.TURNUsername, cfg.TURNCredential, 0
+}
+
+func buildClientICEServers(cfg Config, now time.Time) iceConfigResponse {
+	username, credential, ttlSec := resolveTURNCreds(cfg, now)
+	pionServers := buildICEServers(cfg.ICEServers, username, credential)
+	out := make([]clientICEServer, 0, len(pionServers))
+	for _, srv := range pionServers {
+		cred, _ := srv.Credential.(string)
+		out = append(out, clientICEServer{
+			URLs:       srv.URLs,
+			Username:   srv.Username,
+			Credential: cred,
+		})
+	}
+	return iceConfigResponse{
+		ICEServers: out,
+		TTL:        ttlSec,
+	}
+}
+
+// ServeICE handles GET /rtc/ice?token=... and returns W3C RTCIceServer entries
+// (with short-lived coturn HMAC-SHA1 credentials when TURNSharedSecret is set)
+// so browser peers behind NAT/firewalls can configure RTCPeerConnection.
+func (s *Server) ServeICE(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.liveSrv.CheckOrigin(r) {
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
+	if !s.liveSrv.AuthorizeRequest(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(buildClientICEServers(s.cfg, time.Now()))
 }
 
 // ServeOffer handles POST /rtc/offer?lang=...&token=... using non-trickle SDP
@@ -187,8 +288,9 @@ func (s *Server) ServeOffer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	turnUser, turnCred, _ := resolveTURNCreds(s.cfg, time.Now())
 	pcCfg := webrtc.Configuration{
-		ICEServers: buildICEServers(s.cfg.ICEServers, s.cfg.TURNUsername, s.cfg.TURNCredential),
+		ICEServers: buildICEServers(s.cfg.ICEServers, turnUser, turnCred),
 	}
 	pc, err := s.api.NewPeerConnection(pcCfg)
 	if err != nil {
@@ -273,8 +375,18 @@ func (s *Server) ServeOffer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	sessionID := newSessionToken()
+	s.peersMu.Lock()
+	s.peers[sessionID] = pc
+	s.peersMu.Unlock()
+
 	go func() {
-		defer release()
+		defer func() {
+			s.peersMu.Lock()
+			delete(s.peers, sessionID)
+			s.peersMu.Unlock()
+			release()
+		}()
 		s.liveSrv.RunTransportCall(tr, lang)
 	}()
 
@@ -284,6 +396,78 @@ func (s *Server) ServeOffer(w http.ResponseWriter, r *http.Request) {
 		Type:      localDesc.Type.String(),
 		Codec:     codec.MimeType(),
 		Transport: "webrtc",
+		SessionID: sessionID,
+	})
+}
+
+// ServeRestart handles POST /rtc/restart?id=<session_id>&token=... to perform
+// non-trickle ICE restart on an active PeerConnection when network connectivity
+// changes or ICE fails mid-call.
+func (s *Server) ServeRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.liveSrv.CheckOrigin(r) {
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
+	if !s.liveSrv.AuthorizeRequest(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	sessionID := strings.TrimSpace(r.URL.Query().Get("id"))
+	if sessionID == "" {
+		http.Error(w, "missing session id", http.StatusBadRequest)
+		return
+	}
+	s.peersMu.Lock()
+	pc := s.peers[sessionID]
+	s.peersMu.Unlock()
+	if pc == nil {
+		http.Error(w, "webrtc session not found", http.StatusNotFound)
+		return
+	}
+
+	var req offerPayload
+	if err := json.NewDecoder(io.LimitReader(r.Body, 128<<10)).Decode(&req); err != nil || strings.TrimSpace(req.SDP) == "" {
+		http.Error(w, "invalid SDP offer", http.StatusBadRequest)
+		return
+	}
+	if err := pc.SetRemoteDescription(webrtc.SessionDescription{
+		Type: webrtc.SDPTypeOffer,
+		SDP:  req.SDP,
+	}); err != nil {
+		http.Error(w, "invalid remote SDP: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	answer, err := pc.CreateAnswer(nil)
+	if err != nil {
+		http.Error(w, "create SDP answer failed: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	gatherComplete := webrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(answer); err != nil {
+		http.Error(w, "set local SDP failed: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	select {
+	case <-gatherComplete:
+	case <-time.After(5 * time.Second):
+	case <-r.Context().Done():
+		return
+	}
+	localDesc := pc.LocalDescription()
+	if localDesc == nil {
+		http.Error(w, "local SDP unavailable", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(answerPayload{
+		SDP:       localDesc.SDP,
+		Type:      localDesc.Type.String(),
+		Transport: "webrtc",
+		SessionID: sessionID,
 	})
 }
 

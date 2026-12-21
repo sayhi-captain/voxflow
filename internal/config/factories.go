@@ -152,12 +152,35 @@ func (c Config) ReadHeaderTimeout() time.Duration {
 	return time.Duration(c.Server.ReadHeaderTimeoutMs) * time.Millisecond
 }
 
+// PreStopDelay returns the delay between StartDrain (which makes /healthz
+// return 503) and closing the HTTP listener so load balancers can de-register
+// the instance before connections stop being accepted.
+func (c Config) PreStopDelay() time.Duration {
+	if c.Server.PreStopDelayMs <= 0 {
+		return 0
+	}
+	return time.Duration(c.Server.PreStopDelayMs) * time.Millisecond
+}
+
 // ShutdownTimeout returns the HTTP server graceful Shutdown timeout.
 func (c Config) ShutdownTimeout() time.Duration {
 	if c.Server.ShutdownTimeoutMs <= 0 {
 		return 5 * time.Second
 	}
 	return time.Duration(c.Server.ShutdownTimeoutMs) * time.Millisecond
+}
+
+// DrainTimeout returns the budget for waiting on active voice calls to finish
+// before cancelling them. When DrainTimeoutMs is unset (0), it aligns with
+// MaxCallMinutes (default 10m) so active long calls are not prematurely cut.
+func (c Config) DrainTimeout() time.Duration {
+	if c.Server.DrainTimeoutMs > 0 {
+		return time.Duration(c.Server.DrainTimeoutMs) * time.Millisecond
+	}
+	if c.Server.MaxCallMinutes > 0 {
+		return time.Duration(c.Server.MaxCallMinutes) * time.Minute
+	}
+	return 10 * time.Minute
 }
 
 // NewInferenceClient returns the inference-worker Client when

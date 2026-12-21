@@ -63,3 +63,44 @@ func TestDeepgramTTSConfigReusesDeepgramAPIKeyAndDefaultsToAura1(t *testing.T) {
 		t.Fatalf("TTS.Model = %q, want aura-asteria-en", cfg.TTS.Model)
 	}
 }
+
+func TestDrainAndPreStopDefaultsAndTURNSharedSecretRedacted(t *testing.T) {
+	cfg := Default()
+	if cfg.PreStopDelay() != 5*1e9 {
+		t.Fatalf("PreStopDelay() = %v, want 5s", cfg.PreStopDelay())
+	}
+	if cfg.DrainTimeout() != 10*60*1e9 {
+		t.Fatalf("DrainTimeout() = %v, want 10m (aligned with MaxCallMinutes)", cfg.DrainTimeout())
+	}
+	env := map[string]string{
+		"DEEPGRAM_API_KEY":                  "dg-test",
+		"OPENAI_API_KEY":                    "oa-test",
+		"OPENAI_MODEL":                      "gpt-4o-mini",
+		"CARTESIA_API_KEY":                  "ct-test",
+		"CARTESIA_VOICE_ID":                 "voice-test",
+		"VOXFLOW_PRESTOP_DELAY_MS":          "2500",
+		"VOXFLOW_DRAIN_TIMEOUT_MS":          "120000",
+		"VOXFLOW_WEBRTC_TURN_SHARED_SECRET": "coturn-hmac-secret",
+		"VOXFLOW_WEBRTC_TURN_TTL_SEC":       "1800",
+	}
+	loaded, err := Load("", func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.PreStopDelay().Milliseconds() != 2500 {
+		t.Fatalf("PreStopDelay = %v, want 2500ms", loaded.PreStopDelay())
+	}
+	if loaded.DrainTimeout().Milliseconds() != 120000 {
+		t.Fatalf("DrainTimeout = %v, want 120000ms", loaded.DrainTimeout())
+	}
+	if loaded.WebRTC.TURNCredentialTTLSec != 1800 {
+		t.Fatalf("TURNCredentialTTLSec = %d, want 1800", loaded.WebRTC.TURNCredentialTTLSec)
+	}
+	raw, err := json.Marshal(loaded)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if strings.Contains(string(raw), "coturn-hmac-secret") {
+		t.Fatalf("TURNSharedSecret leaked into JSON: %s", string(raw))
+	}
+}

@@ -62,10 +62,20 @@ type Config struct {
 	DefaultLanguage string
 	// NewASRWithLang opens a recognizer configured for lang. Preferred over NewASR.
 	NewASRWithLang func(ctx context.Context, lang string) (ASR, error)
+	// NewFallbackASRWithLang opens an optional secondary ASR provider when
+	// primary ASR reconnect attempts are exhausted.
+	NewFallbackASRWithLang func(ctx context.Context, lang string) (ASR, error)
 	// NewASR opens a recognizer for one call (used when NewASRWithLang is nil).
 	NewASR func(ctx context.Context) (ASR, error)
 	LLM    provider.LLM
 	TTS    provider.StreamingTTS
+
+	// Tools, ToolExecutor, MaxToolRounds, and ToolTimeout wire optional
+	// interruptible function calling into every live session.
+	Tools         []provider.ToolDef
+	ToolExecutor  provider.ToolExecutor
+	MaxToolRounds int
+	ToolTimeout   time.Duration
 
 	// NewVADModel builds the per-call VAD model strategy (defaults to energy).
 	NewVADModel func() (vad.Model, error)
@@ -124,6 +134,7 @@ type Server struct {
 	up     ws.Upgrader
 	log    *slog.Logger
 
+	drainMu     sync.Mutex
 	draining    atomic.Bool
 	activeWg    sync.WaitGroup
 	callsMu     sync.Mutex

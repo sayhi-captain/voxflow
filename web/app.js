@@ -1221,7 +1221,66 @@
     });
   }
 
+  let rtcSessionId = "";
+  let iceRestartAttempts = 0;
+  let iceRestartInFlight = false;
+  let iceDisconnectTimer = 0;
+
+  async function fetchIceServers(qs) {
+    try {
+      const iceQs = new URLSearchParams();
+      if (qs.get("token")) iceQs.set("token", qs.get("token"));
+      const qstr = iceQs.toString();
+      const resp = await fetch(`/rtc/ice` + (qstr ? `?${qstr}` : ""), { cache: "no-store" });
+      if (!resp.ok) return [];
+      const data = await resp.json();
+      return Array.isArray(data.iceServers) ? data.iceServers : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function attemptIceRestart(qs) {
+    if (!pc || !rtcSessionId || iceRestartInFlight || iceRestartAttempts >= 2) {
+      stop(false);
+      return;
+    }
+    iceRestartInFlight = true;
+    iceRestartAttempts++;
+    try {
+      setStatus(`Reconnecting WebRTC (${iceRestartAttempts}/2)…`);
+      const offer = await pc.createOffer({ iceRestart: true });
+      await pc.setLocalDescription(offer);
+      await waitIceGathering(pc, 2500);
+      const rQs = new URLSearchParams();
+      rQs.set("id", rtcSessionId);
+      if (qs.get("token")) rQs.set("token", qs.get("token"));
+      const resp = await fetch(`/rtc/restart?${rQs.toString()}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sdp: pc.localDescription.sdp,
+          type: pc.localDescription.type,
+        }),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const ans = await resp.json();
+      await pc.setRemoteDescription({ type: ans.type || "answer", sdp: ans.sdp });
+      setStatus("Live · WebRTC", "live");
+    } catch {
+      stop(false);
+    } finally {
+      iceRestartInFlight = false;
+    }
+  }
+
   async function startWebRTC(trackSettings, audioConstraints, qs) {
+    rtcSessionId = "";
+    iceRestartAttempts = 0;
+    iceRestartInFlight = false;
+    clearTimeout(iceDisconnectTimer);
+    iceDisconnectTimer = 0;
+
     ctx = new AudioContext({ latencyHint: "interactive" });
     const micSrc = ctx.createMediaStreamSource(stream);
     micAnalyser = ctx.createAnalyser();
@@ -1239,7 +1298,8 @@
       resampler: "webrtc-opus",
     };
 
-    pc = new RTCPeerConnection();
+    const iceServers = await fetchIceServers(qs);
+    pc = new RTCPeerConnection(iceServers.length ? { iceServers } : {});
     stream.getAudioTracks().forEach((track) => pc.addTrack(track, stream));
 
     dc = pc.createDataChannel("voxflow", { ordered: true });
@@ -1274,10 +1334,33 @@
       }
     };
 
+    pc.oniceconnectionstatechange = () => {
+      if (!pc) return;
+      const st = pc.iceConnectionState;
+      if (st === "connected" || st === "completed") {
+        clearTimeout(iceDisconnectTimer);
+        iceDisconnectTimer = 0;
+        iceRestartAttempts = 0;
+      } else if (st === "failed") {
+        clearTimeout(iceDisconnectTimer);
+        iceDisconnectTimer = 0;
+        attemptIceRestart(qs);
+      } else if (st === "disconnected") {
+        clearTimeout(iceDisconnectTimer);
+        iceDisconnectTimer = setTimeout(() => {
+          if (pc && (pc.iceConnectionState === "disconnected" || pc.iceConnectionState === "failed")) {
+            attemptIceRestart(qs);
+          }
+        }, 3000);
+      }
+    };
+
     pc.onconnectionstatechange = () => {
       if (!pc) return;
-      if (pc.connectionState === "failed" || pc.connectionState === "closed" || pc.connectionState === "disconnected") {
+      if (pc.connectionState === "closed") {
         stop(false);
+      } else if (pc.connectionState === "failed") {
+        attemptIceRestart(qs);
       }
     };
 
@@ -1300,6 +1383,7 @@
       throw new Error(msg);
     }
     const ans = await resp.json();
+    rtcSessionId = ans.session_id || "";
     await pc.setRemoteDescription({ type: ans.type || "answer", sdp: ans.sdp });
 
     playoutAckTimer = setInterval(() => {
@@ -1450,8 +1534,13 @@
     state.agentSpeaking = false;
     clearInterval(timerId);
     clearInterval(playoutAckTimer);
+    clearTimeout(iceDisconnectTimer);
     timerId = 0;
     playoutAckTimer = 0;
+    iceDisconnectTimer = 0;
+    rtcSessionId = "";
+    iceRestartAttempts = 0;
+    iceRestartInFlight = false;
     callStartedAt = 0;
     agentSpeakingSince = 0;
     try { dc && dc.close(); } catch {}

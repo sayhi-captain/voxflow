@@ -93,8 +93,6 @@ func newCallUUID() string {
 }
 
 func (s *Server) RunTransportCall(tr CallTransport, initialLang string) {
-	s.activeWg.Add(1)
-	defer s.activeWg.Done()
 	defer tr.Close()
 	if s.cfg.Prom != nil {
 		s.cfg.Prom.ActiveCalls.Inc()
@@ -163,7 +161,11 @@ func (s *Server) RunTransportCall(tr CallTransport, initialLang string) {
 	ing := &callIngester{
 		srv: s, send: c.sendJSON, sess: sess, asr: asr, curLang: initialLang,
 		clk: clk, log: c.log, ring: ring, ringMu: &ringMu,
+		asrRing: audio.NewRing(asrReplayMaxSamples, 0),
 	}
+	asr.SetOnDisconnect(func() {
+		ing.triggerASRReconnect(ctx)
+	})
 	var ingestErr error
 	if ingestErr = ing.initVAD(s.cfg.Experiment); ingestErr == nil {
 		defer ing.closeVAD()
@@ -173,11 +175,12 @@ func (s *Server) RunTransportCall(tr CallTransport, initialLang string) {
 		)
 	}
 
+	cancel()
+	ing.waitASRReconnect()
 	s.cfg.Pacer.Remove(id)
 	sess.Close()
 	_ = asr.Close()
 	<-asrDone
-	cancel()
 	c.wg.Wait()
 	c.logEnded(sess.Stats(), ingestErr)
 }
@@ -241,6 +244,10 @@ func (c *call) newSession(clk *clock.Anchored, policy arbiter.Endpoint, asr *swi
 		EnablePrefetch:          s.cfg.EnablePrefetch,
 		Fillers:                 s.cfg.Fillers,
 		FillerDelayMs:           s.cfg.FillerDelayMs,
+		Tools:                   s.cfg.Tools,
+		ToolExecutor:            s.cfg.ToolExecutor,
+		MaxToolRounds:           s.cfg.MaxToolRounds,
+		ToolTimeout:             s.cfg.ToolTimeout,
 		OnHangup: func(reason string) {
 			select {
 			case c.hangupCh <- reason:

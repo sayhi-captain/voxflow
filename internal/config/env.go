@@ -102,6 +102,7 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 	str("VOXFLOW_WEBRTC_NAT_1TO1_IP", &cfg.WebRTC.NAT1To1IP)
 	str("VOXFLOW_WEBRTC_TURN_USERNAME", &cfg.WebRTC.TURNUsername)
 	sec("VOXFLOW_WEBRTC_TURN_CREDENTIAL", &cfg.WebRTC.TURNCredential)
+	sec("VOXFLOW_WEBRTC_TURN_SHARED_SECRET", &cfg.WebRTC.TURNSharedSecret)
 	if raw := strings.TrimSpace(getenv("VOXFLOW_WEBRTC_ICE_SERVERS")); raw != "" {
 		var list []string
 		for _, item := range strings.Split(raw, ",") {
@@ -111,11 +112,19 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 		}
 		cfg.WebRTC.ICEServers = list
 	}
+	str("VOXFLOW_ASR_FALLBACK_PROVIDER", &cfg.ASR.FallbackProvider)
+	str("VOXFLOW_ASR_FALLBACK_MODEL", &cfg.ASR.FallbackModel)
+	str("VOXFLOW_ASR_FALLBACK_URL", &cfg.ASR.FallbackURL)
+	sec("VOXFLOW_ASR_FALLBACK_API_KEY", &cfg.ASR.FallbackAPIKey)
 
 	for _, fn := range []func() error{
 		func() error { return num("VOXFLOW_WEBRTC_PORT", &cfg.WebRTC.Port) },
+		func() error { return num("VOXFLOW_WEBRTC_TURN_TTL_SEC", &cfg.WebRTC.TURNCredentialTTLSec) },
 		func() error { return num("VOXFLOW_MAX_CALLS", &cfg.Server.MaxCalls) },
 		func() error { return num("VOXFLOW_MAX_CALL_MINUTES", &cfg.Server.MaxCallMinutes) },
+		func() error { return num("VOXFLOW_PRESTOP_DELAY_MS", &cfg.Server.PreStopDelayMs) },
+		func() error { return num("VOXFLOW_SHUTDOWN_TIMEOUT_MS", &cfg.Server.ShutdownTimeoutMs) },
+		func() error { return num("VOXFLOW_DRAIN_TIMEOUT_MS", &cfg.Server.DrainTimeoutMs) },
 		func() error { return num("VOXFLOW_MAX_SILENCE_TIMEOUTS", &cfg.Server.MaxSilenceTimeouts) },
 		func() error { return num("VOXFLOW_FIXED_SILENCE_MS", &cfg.Endpoint.FixedSilenceMs) },
 		func() error { return num("VOXFLOW_TERMINAL_SILENCE_MS", &cfg.Endpoint.TerminalSilenceMs) },

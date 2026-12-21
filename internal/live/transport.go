@@ -72,7 +72,9 @@ func (s *Server) IsDraining() bool {
 // StartDrain marks the server as draining so health checks return 503 and new
 // WebSocket / WebRTC call attempts are rejected immediately.
 func (s *Server) StartDrain() {
+	s.drainMu.Lock()
 	s.draining.Store(true)
+	s.drainMu.Unlock()
 }
 
 // Drain marks the server as draining and waits for all active calls to finish
@@ -102,17 +104,26 @@ func (s *Server) Drain(ctx context.Context) error {
 	}
 }
 
-// TryAcquireCall reserves a concurrent call slot. The caller must invoke the
-// returned release function exactly once when the call ends. Returns ok=false
-// when the server is draining or at MaxCalls capacity.
+// TryAcquireCall reserves a concurrent call slot and registers the call with
+// activeWg atomically under drainMu so Drain() cannot race with newly accepted
+// calls. The caller must invoke the returned release function exactly once
+// when the call ends. Returns ok=false when draining or at MaxCalls capacity.
 func (s *Server) TryAcquireCall() (release func(), ok bool) {
+	s.drainMu.Lock()
+	defer s.drainMu.Unlock()
 	if s.draining.Load() {
 		return nil, false
 	}
 	select {
 	case s.sem <- struct{}{}:
+		s.activeWg.Add(1)
 		var once sync.Once
-		return func() { once.Do(func() { <-s.sem }) }, true
+		return func() {
+			once.Do(func() {
+				s.activeWg.Done()
+				<-s.sem
+			})
+		}, true
 	default:
 		return nil, false
 	}

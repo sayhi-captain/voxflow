@@ -52,11 +52,13 @@ type Config struct {
 }
 
 type WebRTCConfig struct {
-	Port           int      `json:"port"`
-	NAT1To1IP      string   `json:"nat_1to1_ip,omitempty"`
-	ICEServers     []string `json:"ice_servers,omitempty"`
-	TURNUsername   string   `json:"turn_username,omitempty"`
-	TURNCredential Secret   `json:"-"`
+	Port                 int      `json:"port"`
+	NAT1To1IP            string   `json:"nat_1to1_ip,omitempty"`
+	ICEServers           []string `json:"ice_servers,omitempty"`
+	TURNUsername         string   `json:"turn_username,omitempty"`
+	TURNCredential       Secret   `json:"-"`
+	TURNSharedSecret     Secret   `json:"-"`
+	TURNCredentialTTLSec int      `json:"turn_credential_ttl_sec,omitempty"`
 }
 
 type BargeInConfig struct {
@@ -81,7 +83,9 @@ type ServerConfig struct {
 	MaxCallMinutes      int    `json:"max_call_minutes"`
 	MaxSilenceTimeouts  int    `json:"max_silence_timeouts"`
 	ReadHeaderTimeoutMs int    `json:"read_header_timeout_ms"`
+	PreStopDelayMs      int    `json:"pre_stop_delay_ms,omitempty"`
 	ShutdownTimeoutMs   int    `json:"shutdown_timeout_ms"`
+	DrainTimeoutMs      int    `json:"drain_timeout_ms,omitempty"`
 	LogLevel            string `json:"log_level"`
 	LogFormat           string `json:"log_format"`
 }
@@ -137,11 +141,15 @@ type ChunkerConfig struct {
 }
 
 type ASRConfig struct {
-	Provider string `json:"provider,omitempty"`
-	APIKey   Secret `json:"-"`
-	Model    string `json:"model,omitempty"`
-	Language string `json:"language,omitempty"`
-	URL      string `json:"url,omitempty"`
+	Provider         string `json:"provider,omitempty"`
+	APIKey           Secret `json:"-"`
+	Model            string `json:"model,omitempty"`
+	Language         string `json:"language,omitempty"`
+	URL              string `json:"url,omitempty"`
+	FallbackProvider string `json:"fallback_provider,omitempty"`
+	FallbackAPIKey   Secret `json:"-"`
+	FallbackModel    string `json:"fallback_model,omitempty"`
+	FallbackURL      string `json:"fallback_url,omitempty"`
 }
 
 type LLMConfig struct {

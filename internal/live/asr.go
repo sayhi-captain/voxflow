@@ -63,15 +63,27 @@ func (s *Server) openASR(ctx context.Context, lang string) (ASR, error) {
 	return nil, errors.New("asr factory not configured")
 }
 
+func (s *Server) hasFallbackASR() bool {
+	return s.cfg.NewFallbackASRWithLang != nil
+}
+
+func (s *Server) openFallbackASR(ctx context.Context, lang string) (ASR, error) {
+	if s.cfg.NewFallbackASRWithLang == nil {
+		return nil, errors.New("fallback asr factory not configured")
+	}
+	return s.cfg.NewFallbackASRWithLang(ctx, lang)
+}
+
 // switchableASR wraps a live ASR connection so it can be hot-swapped mid-call
-// (for example when the user switches recognition language) without tearing
-// down the session or closing the shared results channel.
+// (for example when the user switches recognition language or reconnects)
+// without tearing down the session or closing the shared results channel.
 type switchableASR struct {
-	mu      sync.Mutex
-	cur     ASR
-	closed  bool
-	results chan provider.ASRResult
-	wg      sync.WaitGroup
+	mu           sync.Mutex
+	cur          ASR
+	closed       bool
+	onDisconnect func()
+	results      chan provider.ASRResult
+	wg           sync.WaitGroup
 }
 
 func newSwitchableASR(initial ASR) *switchableASR {
@@ -81,6 +93,14 @@ func newSwitchableASR(initial ASR) *switchableASR {
 	}
 	sw.startForwarder(initial)
 	return sw
+}
+
+// SetOnDisconnect registers a callback invoked when the active ASR stream's
+// Results channel closes unexpectedly while switchableASR is still open.
+func (sw *switchableASR) SetOnDisconnect(fn func()) {
+	sw.mu.Lock()
+	sw.onDisconnect = fn
+	sw.mu.Unlock()
 }
 
 func (sw *switchableASR) startForwarder(a ASR) {
@@ -95,6 +115,13 @@ func (sw *switchableASR) startForwarder(a ASR) {
 				continue
 			}
 			sw.results <- r
+		}
+		sw.mu.Lock()
+		unexpected := !sw.closed && sw.cur == a
+		cb := sw.onDisconnect
+		sw.mu.Unlock()
+		if unexpected && cb != nil {
+			cb()
 		}
 	}()
 }
