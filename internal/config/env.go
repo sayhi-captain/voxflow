@@ -100,6 +100,8 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 	str("VOXFLOW_SILERO_MODEL_PATH", &cfg.VAD.SileroModelPath)
 	str("VOXFLOW_INFER_SOCKET", &cfg.Inference.SocketPath)
 	str("VOXFLOW_WEBRTC_NAT_1TO1_IP", &cfg.WebRTC.NAT1To1IP)
+	str("VOXFLOW_WEBRTC_TURN_USERNAME", &cfg.WebRTC.TURNUsername)
+	sec("VOXFLOW_WEBRTC_TURN_CREDENTIAL", &cfg.WebRTC.TURNCredential)
 	if raw := strings.TrimSpace(getenv("VOXFLOW_WEBRTC_ICE_SERVERS")); raw != "" {
 		var list []string
 		for _, item := range strings.Split(raw, ",") {

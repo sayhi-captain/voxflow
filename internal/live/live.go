@@ -26,6 +26,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -122,6 +123,11 @@ type Server struct {
 	nextID atomic.Uint32
 	up     ws.Upgrader
 	log    *slog.Logger
+
+	draining    atomic.Bool
+	activeWg    sync.WaitGroup
+	callsMu     sync.Mutex
+	callCancels map[uint32]context.CancelFunc
 }
 
 // New validates cfg and returns a Server.
@@ -149,7 +155,8 @@ func New(cfg Config) (*Server, error) {
 	}
 	return &Server{
 		cfg: cfg, sem: make(chan struct{}, cfg.MaxCalls), log: cfg.Log,
-		up: ws.Upgrader{CheckOrigin: cfg.CheckOrigin, MaxMessage: 64 << 10},
+		up:          ws.Upgrader{CheckOrigin: cfg.CheckOrigin, MaxMessage: 64 << 10},
+		callCancels: make(map[uint32]context.CancelFunc),
 	}, nil
 }
 

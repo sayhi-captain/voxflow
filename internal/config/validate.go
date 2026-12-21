@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/sayhi-captain/voxflow/internal/provider/asrreg"
@@ -68,8 +69,10 @@ func (c Config) Validate() error {
 	if c.TTS.MaxBufferDelayMs < 0 {
 		errs = append(errs, errors.New("tts.max_buffer_delay_ms must be >= 0"))
 	}
-	if _, err := c.NewVADModel(); err != nil {
+	if m, err := c.NewVADModel(); err != nil {
 		errs = append(errs, err)
+	} else if cl, ok := m.(io.Closer); ok {
+		_ = cl.Close()
 	}
 	if _, err := c.NewEndpoint(); err != nil {
 		errs = append(errs, err)

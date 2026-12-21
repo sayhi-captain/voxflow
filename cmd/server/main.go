@@ -175,10 +175,12 @@ func run() error {
 	}
 
 	rtcSrv, err := rtc.NewServer(srv, rtc.Config{
-		Port:       cfg.WebRTC.Port,
-		NAT1To1IP:  cfg.WebRTC.NAT1To1IP,
-		ICEServers: cfg.WebRTC.ICEServers,
-		Log:        log,
+		Port:           cfg.WebRTC.Port,
+		NAT1To1IP:      cfg.WebRTC.NAT1To1IP,
+		ICEServers:     cfg.WebRTC.ICEServers,
+		TURNUsername:   cfg.WebRTC.TURNUsername,
+		TURNCredential: string(cfg.WebRTC.TURNCredential),
+		Log:            log,
 	})
 	if err != nil {
 		return err
@@ -287,7 +289,13 @@ func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, rtcSrv 
 	mux.HandleFunc("/ws", srv.ServeWS)
 	mux.HandleFunc("/rtc/offer", rtcSrv.ServeOffer)
 	mux.Handle("/metrics", prom.Handler())
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		if srv.IsDraining() {
+			http.Error(w, "draining", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, "ok")
+	})
 
 	host, _, _ := net.SplitHostPort(cfg.Server.Addr)
 	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) && cfg.Server.Token == "" {
@@ -312,9 +320,18 @@ func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, rtcSrv 
 			return err
 		}
 	case <-ctx.Done():
-		sctx, c := context.WithTimeout(context.Background(), cfg.ShutdownTimeout())
+		srv.StartDrain()
+		drainTimeout := cfg.ShutdownTimeout()
+		log.LogAttrs(context.Background(), slog.LevelInfo, "server_draining",
+			slog.Int64("timeout_ms", drainTimeout.Milliseconds()),
+		)
+		sctx, c := context.WithTimeout(context.Background(), drainTimeout)
 		defer c()
 		_ = hs.Shutdown(sctx)
+		drainErr := srv.Drain(sctx)
+		log.LogAttrs(context.Background(), slog.LevelInfo, "server_drained",
+			slog.Bool("timed_out", drainErr != nil),
+		)
 	}
 	return nil
 }

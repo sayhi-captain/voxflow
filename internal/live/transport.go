@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/subtle"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/session"
 )
@@ -39,6 +41,20 @@ func (s *Server) AuthorizeRequest(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(s.cfg.Token)) == 1
 }
 
+// CheckOrigin verifies that a browser Origin header is permitted (matching
+// ws.Upgrader's same-origin default when Config.CheckOrigin is nil).
+func (s *Server) CheckOrigin(r *http.Request) bool {
+	if s.cfg.CheckOrigin != nil {
+		return s.cfg.CheckOrigin(r)
+	}
+	o := r.Header.Get("Origin")
+	if o == "" {
+		return true
+	}
+	u, err := url.Parse(o)
+	return err == nil && strings.EqualFold(u.Host, r.Host)
+}
+
 // ResolveLanguage returns a validated language from ?lang= or DefaultLanguage.
 func (s *Server) ResolveLanguage(r *http.Request) string {
 	lang := strings.TrimSpace(r.URL.Query().Get("lang"))
@@ -48,9 +64,51 @@ func (s *Server) ResolveLanguage(r *http.Request) string {
 	return lang
 }
 
+// IsDraining reports whether the server is shutting down and rejecting new calls.
+func (s *Server) IsDraining() bool {
+	return s.draining.Load()
+}
+
+// StartDrain marks the server as draining so health checks return 503 and new
+// WebSocket / WebRTC call attempts are rejected immediately.
+func (s *Server) StartDrain() {
+	s.draining.Store(true)
+}
+
+// Drain marks the server as draining and waits for all active calls to finish
+// until ctx expires. If ctx expires with calls still active, those calls are
+// cancelled and Drain waits briefly for their cleanup to complete.
+func (s *Server) Drain(ctx context.Context) error {
+	s.StartDrain()
+	done := make(chan struct{})
+	go func() {
+		s.activeWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		s.callsMu.Lock()
+		for _, cancel := range s.callCancels {
+			cancel()
+		}
+		s.callsMu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+		return ctx.Err()
+	}
+}
+
 // TryAcquireCall reserves a concurrent call slot. The caller must invoke the
-// returned release function exactly once when the call ends.
+// returned release function exactly once when the call ends. Returns ok=false
+// when the server is draining or at MaxCalls capacity.
 func (s *Server) TryAcquireCall() (release func(), ok bool) {
+	if s.draining.Load() {
+		return nil, false
+	}
 	select {
 	case s.sem <- struct{}{}:
 		var once sync.Once

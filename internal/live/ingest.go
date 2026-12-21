@@ -36,9 +36,11 @@ type callIngester struct {
 	batch    []vad.Block
 	pts      int64
 
-	pcmBytes       []byte
-	silenceBuf     []byte
-	silenceSamples []int16
+	pcmBytes        []byte
+	silenceBuf      []byte
+	silenceSamples  []int16
+	asrReconnects   int
+	reconnectingASR bool
 }
 
 func (in *callIngester) initVAD(cfg experiment.Config) error {
@@ -99,13 +101,104 @@ func (in *callIngester) feed(ctx context.Context, samples []int16) error {
 	asrData, vadSamples := in.muteWhileSpeaking(data, samples)
 	if err := in.asr.Push(asrData, in.pts); err != nil {
 		in.log.LogAttrs(ctx, slog.LevelWarn, "asr_write_failed", slog.String("err", err.Error()))
-		in.send(map[string]string{"type": "error", "message": "speech recognition connection lost"})
-		return err
+		if rErr := in.reconnectASR(ctx, asrData, in.pts); rErr != nil {
+			in.send(map[string]string{"type": "error", "message": "speech recognition connection lost"})
+			return rErr
+		}
 	}
 	in.clk.Anchor(in.pts + int64(len(samples))) // stream time = end of this packet
 	_ = in.rf.Push(in.pts, vadSamples, in.onBlock)
 	in.pts += int64(len(samples))
 	return nil
+}
+
+const (
+	maxASRReconnectAttempts = 3
+	asrReplayWindowSamples  = 8000 // 500 ms @ 16 kHz
+)
+
+// reconnectASR attempts bounded redial + ring-buffer audio replay via
+// switchableASR.Swap when the active streaming ASR connection drops mid-call.
+func (in *callIngester) reconnectASR(ctx context.Context, currentPacket []byte, currentPts int64) error {
+	if in.reconnectingASR {
+		return context.Canceled
+	}
+	in.reconnectingASR = true
+	defer func() { in.reconnectingASR = false }()
+
+	backoffs := [maxASRReconnectAttempts]time.Duration{
+		100 * time.Millisecond,
+		300 * time.Millisecond,
+		700 * time.Millisecond,
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxASRReconnectAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if attempt > 0 {
+			timer := time.NewTimer(backoffs[attempt])
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
+		}
+		dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+		nextASR, err := in.srv.openASR(dialCtx, in.curLang)
+		dialCancel()
+		if err != nil {
+			lastErr = err
+			in.log.LogAttrs(ctx, slog.LevelWarn, "asr_reconnect_attempt_failed",
+				slog.Int("attempt", attempt+1),
+				slog.String("language", in.curLang),
+				slog.String("err", err.Error()),
+			)
+			continue
+		}
+		in.asr.Swap(nextASR)
+		in.asrReconnects++
+
+		// Replay the last <=500 ms of raw audio from the ring buffer so speech
+		// in progress across the socket drop is not lost.
+		var replay []int16
+		if in.ring != nil && in.ringMu != nil {
+			buf := make([]int16, asrReplayWindowSamples)
+			in.ringMu.Lock()
+			n, _ := in.ring.ReadLast(buf)
+			in.ringMu.Unlock()
+			replay = buf[:n]
+		}
+		replayStartPts := currentPts - int64(len(replay))
+		if replayStartPts < 0 {
+			replayStartPts = 0
+		}
+		if len(replay) > 0 {
+			replayBytes := make([]byte, len(replay)*2)
+			for i, v := range replay {
+				binary.LittleEndian.PutUint16(replayBytes[2*i:], uint16(v))
+			}
+			if err := in.asr.Push(replayBytes, replayStartPts); err != nil {
+				lastErr = err
+				continue
+			}
+		}
+		if len(currentPacket) > 0 {
+			if err := in.asr.Push(currentPacket, currentPts); err != nil {
+				lastErr = err
+				continue
+			}
+		}
+		in.log.LogAttrs(ctx, slog.LevelInfo, "asr_reconnected",
+			slog.Int("attempt", attempt+1),
+			slog.Int("total_reconnects", in.asrReconnects),
+			slog.Int("replayed_samples", len(replay)),
+			slog.String("language", in.curLang),
+		)
+		return nil
+	}
+	return lastErr
 }
 
 func (in *callIngester) muteWhileSpeaking(data []byte, samples []int16) ([]byte, []int16) {

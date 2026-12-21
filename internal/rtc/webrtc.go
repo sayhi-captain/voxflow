@@ -23,9 +23,13 @@ type Config struct {
 	// NAT1To1IP advertises a fixed host candidate IP (e.g. "127.0.0.1" for
 	// Docker Desktop on macOS or the public server IP in production).
 	NAT1To1IP string
-	// ICEServers lists optional STUN/TURN URLs (e.g. "stun:stun.l.google.com:19302").
+	// ICEServers lists optional STUN/TURN URLs (e.g. "stun:stun.l.google.com:19302", "turn:turn.example.com:3478").
 	ICEServers []string
-	Log        *slog.Logger
+	// TURNUsername and TURNCredential supply optional password credentials for
+	// turn:/turns: entries in ICEServers.
+	TURNUsername   string
+	TURNCredential string
+	Log            *slog.Logger
 }
 
 // Server accepts WebRTC SDP offers on POST /rtc/offer and bridges each
@@ -154,6 +158,10 @@ func (s *Server) ServeOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.liveSrv.CheckOrigin(r) {
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
 	if !s.liveSrv.AuthorizeRequest(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -179,9 +187,8 @@ func (s *Server) ServeOffer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pcCfg := webrtc.Configuration{}
-	if len(s.cfg.ICEServers) > 0 {
-		pcCfg.ICEServers = []webrtc.ICEServer{{URLs: s.cfg.ICEServers}}
+	pcCfg := webrtc.Configuration{
+		ICEServers: buildICEServers(s.cfg.ICEServers, s.cfg.TURNUsername, s.cfg.TURNCredential),
 	}
 	pc, err := s.api.NewPeerConnection(pcCfg)
 	if err != nil {
@@ -278,4 +285,42 @@ func (s *Server) ServeOffer(w http.ResponseWriter, r *http.Request) {
 		Codec:     codec.MimeType(),
 		Transport: "webrtc",
 	})
+}
+
+// buildICEServers constructs Pion ICE server entries from raw URLs and optional
+// TURN credentials. STUN URLs are grouped separately without credentials, while
+// turn:/turns: URLs carry Username and password Credential when configured.
+func buildICEServers(urls []string, username, credential string) []webrtc.ICEServer {
+	if len(urls) == 0 {
+		return nil
+	}
+	if username == "" && credential == "" {
+		return []webrtc.ICEServer{{URLs: append([]string(nil), urls...)}}
+	}
+	var stunURLs, turnURLs []string
+	for _, raw := range urls {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			continue
+		}
+		low := strings.ToLower(u)
+		if strings.HasPrefix(low, "turn:") || strings.HasPrefix(low, "turns:") {
+			turnURLs = append(turnURLs, u)
+		} else {
+			stunURLs = append(stunURLs, u)
+		}
+	}
+	var out []webrtc.ICEServer
+	if len(stunURLs) > 0 {
+		out = append(out, webrtc.ICEServer{URLs: stunURLs})
+	}
+	if len(turnURLs) > 0 {
+		out = append(out, webrtc.ICEServer{
+			URLs:           turnURLs,
+			Username:       username,
+			Credential:     credential,
+			CredentialType: webrtc.ICECredentialTypePassword,
+		})
+	}
+	return out
 }

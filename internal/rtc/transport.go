@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/webrtc/v4"
@@ -14,6 +15,11 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/live"
 	"github.com/sayhi-captain/voxflow/internal/session"
 )
+
+// rtcConnectTimeout bounds how long a newly accepted WebRTC PeerConnection may
+// remain unconnected (e.g. a client that POSTed /webrtc/offer and vanished
+// before ICE/DTLS completes) before its call slot and resources are reclaimed.
+const rtcConnectTimeout = 15 * time.Second
 
 // ---- rtcTransport (implements live.CallTransport) --------------------------
 
@@ -29,6 +35,9 @@ type rtcTransport struct {
 	dc        *webrtc.DataChannel
 	dcOpen    bool
 	pendingDC [][]byte
+
+	connected    atomic.Bool
+	connectTimer *time.Timer
 
 	inAudioCh  chan []int16
 	inCtrlCh   chan []byte
@@ -53,8 +62,20 @@ func newRTCTransport(pc *webrtc.PeerConnection, outTrack *webrtc.TrackLocalStati
 		doneCh:     make(chan struct{}),
 	}
 
+	tr.connectTimer = time.AfterFunc(rtcConnectTimeout, func() {
+		if !tr.connected.Load() {
+			tr.log.LogAttrs(context.Background(), slog.LevelWarn, "webrtc_connect_timeout",
+				slog.String("remote", tr.remote),
+				slog.Duration("timeout", rtcConnectTimeout),
+			)
+			tr.Close()
+		}
+	})
+
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
 		switch st {
+		case webrtc.PeerConnectionStateConnected:
+			tr.markConnected()
 		case webrtc.PeerConnectionStateFailed,
 			webrtc.PeerConnectionStateClosed,
 			webrtc.PeerConnectionStateDisconnected:
@@ -67,6 +88,7 @@ func newRTCTransport(pc *webrtc.PeerConnection, outTrack *webrtc.TrackLocalStati
 			return
 		}
 		dc.OnOpen(func() {
+			tr.markConnected()
 			tr.dcMu.Lock()
 			tr.dc = dc
 			tr.dcOpen = true
@@ -94,11 +116,18 @@ func newRTCTransport(pc *webrtc.PeerConnection, outTrack *webrtc.TrackLocalStati
 		if remoteTrack.Kind() != webrtc.RTPCodecTypeAudio {
 			return
 		}
+		tr.markConnected()
 		go tr.readRemoteTrack(remoteTrack)
 	})
 
 	go tr.writeAudioLoop()
 	return tr
+}
+
+func (tr *rtcTransport) markConnected() {
+	if tr.connected.CompareAndSwap(false, true) && tr.connectTimer != nil {
+		tr.connectTimer.Stop()
+	}
 }
 
 func (tr *rtcTransport) RemoteAddr() string    { return tr.remote }
@@ -238,6 +267,9 @@ func (tr *rtcTransport) ReadLoop(ctx context.Context, onAudio func(pcm []int16) 
 
 func (tr *rtcTransport) Close() {
 	tr.closeOnce.Do(func() {
+		if tr.connectTimer != nil {
+			tr.connectTimer.Stop()
+		}
 		close(tr.doneCh)
 		tr.dcMu.Lock()
 		tr.dcOpen = false

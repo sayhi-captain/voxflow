@@ -29,7 +29,7 @@ func Default() Config {
 			MaxCallMinutes:      10,
 			MaxSilenceTimeouts:  3,
 			ReadHeaderTimeoutMs: 10000,
-			ShutdownTimeoutMs:   5000,
+			ShutdownTimeoutMs:   30000,
 			LogLevel:            "info",
 			LogFormat:           "text",
 		},

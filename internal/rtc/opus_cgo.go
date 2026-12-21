@@ -27,9 +27,10 @@ import (
 // RFC 7587 mandates SDP clock rate 48000 / 2 channels for Opus RTP even when
 // the local encoder/decoder operates natively at 16 kHz (320 samples / 20 ms).
 type OpusCodec struct {
-	mu  sync.Mutex
-	enc *C.OpusEncoder
-	dec *C.OpusDecoder
+	encMu sync.Mutex
+	decMu sync.Mutex
+	enc   *C.OpusEncoder
+	dec   *C.OpusDecoder
 }
 
 // NewDefaultCodec returns the libopus codec when built with -tags webrtc_opus.
@@ -61,8 +62,8 @@ func (*OpusCodec) ClockRate() uint32 { return 48000 }
 func (*OpusCodec) Channels() uint16  { return 2 }
 
 func (o *OpusCodec) Encode(pcm16k []int16, dst []byte) (int, error) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
+	o.encMu.Lock()
+	defer o.encMu.Unlock()
 	if o.enc == nil {
 		return 0, fmt.Errorf("opus: encoder closed")
 	}
@@ -83,8 +84,8 @@ func (o *OpusCodec) Encode(pcm16k []int16, dst []byte) (int, error) {
 }
 
 func (o *OpusCodec) Decode(payload []byte, dst []int16) (int, error) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
+	o.decMu.Lock()
+	defer o.decMu.Unlock()
 	if o.dec == nil {
 		return 0, fmt.Errorf("opus: decoder closed")
 	}
@@ -110,14 +111,17 @@ func (o *OpusCodec) Decode(payload []byte, dst []int16) (int, error) {
 }
 
 func (o *OpusCodec) Close() {
-	o.mu.Lock()
-	defer o.mu.Unlock()
+	o.encMu.Lock()
 	if o.enc != nil {
 		C.opus_encoder_destroy(o.enc)
 		o.enc = nil
 	}
+	o.encMu.Unlock()
+
+	o.decMu.Lock()
 	if o.dec != nil {
 		C.opus_decoder_destroy(o.dec)
 		o.dec = nil
 	}
+	o.decMu.Unlock()
 }

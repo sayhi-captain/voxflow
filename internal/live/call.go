@@ -2,6 +2,8 @@ package live
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -21,6 +23,7 @@ import (
 type call struct {
 	srv   *Server
 	id    uint32
+	uuid  string
 	tr    CallTransport
 	start time.Time
 	log   *slog.Logger
@@ -80,19 +83,39 @@ func (s *Server) buildEndpointPolicy() (arbiter.Endpoint, error) {
 // RunTransportCall executes one full-duplex call over tr: ASR / VAD / EOU /
 // barge-in / LLM / TTS / pacer, identically for every transport. It blocks
 // until the call ends and closes tr.
+func newCallUUID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40 // UUID v4
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant
+	h := hex.EncodeToString(b[:])
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+}
+
 func (s *Server) RunTransportCall(tr CallTransport, initialLang string) {
+	s.activeWg.Add(1)
+	defer s.activeWg.Done()
 	defer tr.Close()
 	if s.cfg.Prom != nil {
 		s.cfg.Prom.ActiveCalls.Inc()
 		defer s.cfg.Prom.ActiveCalls.Dec()
 	}
 	id := s.nextID.Add(1)
+	callUUID := newCallUUID()
 	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.MaxCall)
-	defer cancel()
+	s.callsMu.Lock()
+	s.callCancels[id] = cancel
+	s.callsMu.Unlock()
+	defer func() {
+		s.callsMu.Lock()
+		delete(s.callCancels, id)
+		s.callsMu.Unlock()
+		cancel()
+	}()
 	c := &call{
-		srv: s, id: id, tr: tr, start: time.Now(), ctx: ctx, cancel: cancel,
+		srv: s, id: id, uuid: callUUID, tr: tr, start: time.Now(), ctx: ctx, cancel: cancel,
 		hangupCh: make(chan string, 1),
-		log:      s.log.With(slog.Int64("call_id", int64(id)), slog.String("transport", tr.TransportName())),
+		log:      s.log.With(slog.String("call_id", callUUID), slog.String("transport", tr.TransportName())),
 	}
 	c.log.LogAttrs(ctx, slog.LevelInfo, "call_started", append([]slog.Attr{
 		slog.String("remote", tr.RemoteAddr()),
@@ -135,7 +158,7 @@ func (s *Server) RunTransportCall(tr CallTransport, initialLang string) {
 	asrDone := startASRForwarder(asr, sess)
 
 	inHz, outHz := wireRatesOf(tr)
-	c.sendJSON(s.readyMessage(tr, initialLang, inHz, outHz))
+	c.sendJSON(s.readyMessage(c.uuid, tr, initialLang, inHz, outHz))
 
 	ing := &callIngester{
 		srv: s, send: c.sendJSON, sess: sess, asr: asr, curLang: initialLang,
@@ -159,11 +182,12 @@ func (s *Server) RunTransportCall(tr CallTransport, initialLang string) {
 	c.logEnded(sess.Stats(), ingestErr)
 }
 
-func (s *Server) readyMessage(tr CallTransport, lang string, inHz, outHz int) map[string]any {
+func (s *Server) readyMessage(callID string, tr CallTransport, lang string, inHz, outHz int) map[string]any {
 	ep := s.cfg.Experiment.Endpoint
 	caps := s.cfg.Capabilities
 	return map[string]any{
 		"type":        "ready",
+		"call_id":     callID,
 		"sample_rate": outHz,
 		"in_hz":       inHz,
 		"frame_ms":    20,
@@ -205,7 +229,7 @@ func (c *call) newSession(clk *clock.Anchored, policy arbiter.Endpoint, asr *swi
 		sessionLang = initialLang
 	}
 	return session.New(session.Deps{
-		ID: c.id, Clock: clk, Cfg: s.cfg.Experiment, Policy: policy, ASR: asr,
+		ID: c.id, CallUUID: c.uuid, Clock: clk, Cfg: s.cfg.Experiment, Policy: policy, ASR: asr,
 		Predictor: s.cfg.Predictor, Backchannel: s.cfg.Backchannel, BargeCfg: s.cfg.BargeCfg,
 		RawAudio: rawAudio, LLM: s.cfg.LLM, STTS: s.cfg.TTS,
 		Log: c.log, Caps: s.cfg.Capabilities, System: s.cfg.System, Language: sessionLang,

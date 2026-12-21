@@ -52,9 +52,11 @@ type Config struct {
 }
 
 type WebRTCConfig struct {
-	Port       int      `json:"port"`
-	NAT1To1IP  string   `json:"nat_1to1_ip,omitempty"`
-	ICEServers []string `json:"ice_servers,omitempty"`
+	Port           int      `json:"port"`
+	NAT1To1IP      string   `json:"nat_1to1_ip,omitempty"`
+	ICEServers     []string `json:"ice_servers,omitempty"`
+	TURNUsername   string   `json:"turn_username,omitempty"`
+	TURNCredential Secret   `json:"-"`
 }
 
 type BargeInConfig struct {
