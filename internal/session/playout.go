@@ -231,7 +231,13 @@ func (s *Session) logTurnSummaryLocked(reply string, interrupted bool) {
 	if s.llmTs > 0 {
 		s4LLMTtftMs = clock.SamplesToMs(s.llmTs - s.routeTs)
 	}
-	sumAttrs := append(s.d.Caps.LogAttrs(),
+	caps := s.d.Caps
+	if ac, ok := s.d.STTS.(interface{ ActiveCap() string }); ok {
+		if liveCap := ac.ActiveCap(); liveCap != "" {
+			caps.TTS = liveCap
+		}
+	}
+	sumAttrs := append(caps.LogAttrs(),
 		slog.Bool("interrupted", interrupted),
 		slog.Float64("e2e_ms", round1(clock.SamplesToMs(s.firstAudioTs-s.speechEndTs))),
 		slog.Float64("s1_endpoint_ms", round1(clock.SamplesToMs(s.commitTs-s.speechEndTs))),

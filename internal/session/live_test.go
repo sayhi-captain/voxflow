@@ -718,3 +718,31 @@ func TestASRFinalWithoutVADStillCommitsTurn(t *testing.T) {
 		t.Fatalf("UserText = %q", got)
 	}
 }
+
+func TestSileroVADDropsSilenceHallucinationASRFinal(t *testing.T) {
+	lr := newLiveRig(t)
+	lr.s.d.Caps.VAD = "silero"
+
+	// Before any VAD speech has occurred, an ASRFinal hallucination ("Thank you.")
+	// must be dropped rather than triggering a phantom turn commit.
+	lr.run(clock.MsToSamples(1500))
+	lr.s.OnASR(provider.ASRResult{Text: "Thank you.", Final: true, Confidence: 0.4})
+	lr.run(lr.now + clock.MsToSamples(1000))
+	if lr.llm.calls() != 0 {
+		t.Fatalf("LLM calls = %d, want 0 (phantom silence hallucination must be ignored)", lr.llm.calls())
+	}
+
+	// Once real speech is detected by Silero VAD, the first user sentence commits cleanly
+	// without the hallucinated "Thank you." prepended.
+	start := lr.now + 2*blk
+	lr.speechStart(start)
+	lr.s.OnASR(provider.ASRResult{Text: "Hello nice to meet you", Final: true, Confidence: 0.95})
+	lr.speechEnd(start + 8000)
+	lr.run(start + 8000 + 8000 + 3*blk)
+	if lr.llm.calls() != 1 {
+		t.Fatalf("LLM calls = %d, want 1", lr.llm.calls())
+	}
+	if got := lr.llm.last().UserText; got != "Hello nice to meet you" {
+		t.Fatalf("UserText = %q, want %q", got, "Hello nice to meet you")
+	}
+}

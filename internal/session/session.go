@@ -240,6 +240,7 @@ type genState struct {
 	firstChunkSentTs int64
 	firstAudioTs     int64
 	llmReasoningMs   float64
+	ttsOpenMs        float64
 	chunkIdx         int
 	llmSeen          bool
 	speechInThinking bool // VAD detected speech while Thinking; waits for ASR when RequireText
@@ -303,13 +304,14 @@ type Session struct {
 	discardedEmpty uint64
 
 	// user side
-	userSpeaking   bool
-	pendingEnd     bool // a speech end is waiting to be endpointed
-	endTs          int64
-	lastSpeechMs   float64
-	spokeThisTurn  bool
-	turnOpenedAt   int64
-	echoGuardUntil int64
+	userSpeaking    bool
+	pendingEnd      bool // a speech end is waiting to be endpointed
+	endTs           int64
+	lastVADSpeechAt int64 // latest VAD SpeechStart/SpeechEnd sample timestamp
+	lastSpeechMs    float64
+	spokeThisTurn   bool
+	turnOpenedAt    int64
+	echoGuardUntil  int64
 
 	// transcript of the turn in progress
 	finals              []string

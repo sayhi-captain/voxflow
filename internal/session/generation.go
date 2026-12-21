@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/lang"
@@ -206,7 +207,9 @@ func (s *Session) consumeLLMChunkLocked(gen uint64, c provider.LLMChunk) (llmStr
 }
 
 func (s *Session) ensureTTSOpen(gen uint64, ctx context.Context, req provider.TTSRequest) provider.TTSInput {
+	openStart := time.Now()
 	opened, err := s.d.STTS.Open(ctx, req, func(a provider.TTSAudio) { s.onTTSStream(gen, a) })
+	openMs := float64(time.Since(openStart).Microseconds()) / 1000.0
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
@@ -217,6 +220,7 @@ func (s *Session) ensureTTSOpen(gen uint64, ctx context.Context, req provider.TT
 		return nil
 	}
 	s.ttsIn = opened
+	s.ttsOpenMs = openMs
 	s.genStage = "tts"
 	return opened
 }
@@ -245,6 +249,7 @@ func (s *Session) pushOneTTSChunk(gen uint64, ctx context.Context, in provider.T
 	idx := s.chunkIdx
 	s.chunkIdx++
 	firstSentenceMs := s.recordTTSChunkSentLocked(gen, idx, len([]rune(ch)))
+	ttsOpenMs := s.ttsOpenMs
 	glog := s.genLog
 	s.mu.Unlock()
 
@@ -254,7 +259,10 @@ func (s *Session) pushOneTTSChunk(gen uint64, ctx context.Context, in provider.T
 			slog.Int("chars", len([]rune(ch))),
 		}
 		if idx == 0 {
-			attrs = append(attrs, slog.Float64("s4_first_sentence_ms", round1(firstSentenceMs)))
+			attrs = append(attrs,
+				slog.Float64("s4_first_sentence_ms", round1(firstSentenceMs)),
+				slog.Float64("tts_open_ms", round1(ttsOpenMs)),
+			)
 		}
 		glog.LogAttrs(ctx, slog.LevelInfo, "tts_request_sent", attrs...)
 	}

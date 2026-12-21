@@ -55,6 +55,7 @@ func (s *Session) OnVAD(r vad.Result) {
 		s.emit(telemetry.VADSpeechStart, r.EventTs, 0, 0, nil)
 		s.d.Policy.OnSpeechStart(r.EventTs)
 		s.userSpeaking = true
+		s.lastVADSpeechAt = s.now()
 		s.pendingEnd = false
 		s.spokeThisTurn = true
 		s.silenceTimeouts = 0
@@ -87,6 +88,7 @@ func (s *Session) OnVAD(r vad.Result) {
 		s.emit(telemetry.VADSpeechEnd, r.EventTs, 0, 0, map[string]any{"decided_at": r.PtsSamples + audio.VADBlock})
 		s.d.Policy.OnSpeechEnd(r.EventTs)
 		s.userSpeaking = false
+		s.lastVADSpeechAt = s.now()
 		s.pendingEnd = true
 		s.endTs = r.EventTs
 		s.lastSpeechMs = r.SpeechMs
@@ -257,10 +259,22 @@ func (s *Session) shouldIgnoreASRLocked(r provider.ASRResult) bool {
 			// Delayed echo trailing out of ASR right after TTSCompleted.
 			return true
 		}
-		if !s.userSpeaking && !s.spokeThisTurn && !r.Final {
-			// Drop stray interim results when no user speech has been detected
-			// yet in this turn (prevents delayed echo from polluting s.interim).
-			return true
+		if !s.userSpeaking && !s.spokeThisTurn {
+			if !r.Final {
+				// Drop stray interim results when no user speech has been detected
+				// yet in this turn (prevents delayed echo from polluting s.interim).
+				return true
+			}
+			// When neural Silero VAD is active and has not detected any speech
+			// recently, drop phantom ASRFinal hallucinations on pure silence
+			// (e.g. Whisper/Gladia "Thank you." / "Okay." at call startup).
+			if s.d.Caps.VAD == "silero" && (s.lastVADSpeechAt == 0 || s.now()-s.lastVADSpeechAt > 2*clock.SampleRate) {
+				s.emit(telemetry.StaleDropped, s.now(), 0, 0, map[string]any{
+					"kind": "asr_silence_hallucination",
+					"text": r.Text,
+				})
+				return true
+			}
 		}
 	case state.Thinking:
 		if !s.speechInThinking {

@@ -114,6 +114,7 @@ func TestTTSStreamSpeakFlushAndAudio(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tts.Close()
 
 	got := make(chan provider.TTSAudio, 8)
 	in, err := tts.Open(context.Background(), provider.TTSRequest{}, func(a provider.TTSAudio) {
@@ -157,5 +158,100 @@ func TestTTSStreamSpeakFlushAndAudio(t *testing.T) {
 	}
 	if len(received) < 2 || !strings.Contains(received[0], `"Speak"`) || !strings.Contains(received[1], `"Flush"`) {
 		t.Fatalf("received messages = %v", received)
+	}
+}
+
+func TestDeepgramTTSRetriesStalePooledConn(t *testing.T) {
+	var connNum int
+	var mu sync.Mutex
+	var up ws.Upgrader
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := up.Accept(w, r)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		mu.Lock()
+		connNum++
+		id := connNum
+		mu.Unlock()
+
+		// First connection simulates a stale pooled socket closed by upstream
+		// with policy violation / unexpected EOF before returning any audio.
+		if id == 1 {
+			_ = c.Close()
+			return
+		}
+		for {
+			op, data, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			if op != ws.OpText {
+				continue
+			}
+			var m struct {
+				Type string `json:"type"`
+			}
+			_ = json.Unmarshal(data, &m)
+			switch m.Type {
+			case "Speak":
+				buf := make([]byte, 4)
+				binary.LittleEndian.PutUint16(buf[0:], 42)
+				binary.LittleEndian.PutUint16(buf[2:], 99)
+				_ = c.WriteBinary(buf)
+			case "Flush":
+				_ = c.WriteText(`{"type":"Flushed","sequence_id":1}`)
+			case "Close":
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	tts, err := NewTTS(TTSConfig{
+		APIKey: "dg-secret",
+		URL:    "ws" + strings.TrimPrefix(srv.URL, "http"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tts.Close()
+
+	// Warm puts conn #1 (which closes immediately) into the pool.
+	if err := tts.Warm(context.Background()); err != nil {
+		t.Fatalf("Warm: %v", err)
+	}
+
+	got := make(chan provider.TTSAudio, 8)
+	in, err := tts.Open(context.Background(), provider.TTSRequest{}, func(a provider.TTSAudio) {
+		got <- a
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := in.Push("Retry me smoothly.", true); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+
+	var samples []int16
+	var sawFinal bool
+	deadline := time.After(2 * time.Second)
+	for !sawFinal {
+		select {
+		case a := <-got:
+			if a.Err != nil {
+				t.Fatalf("expected transparent stale-conn retry, got err: %v", a.Err)
+			}
+			samples = append(samples, a.PCM...)
+			if a.Final {
+				sawFinal = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for retried TTS audio")
+		}
+	}
+	if len(samples) != 2 || samples[0] != 42 || samples[1] != 99 {
+		t.Fatalf("samples = %v, want [42 99]", samples)
 	}
 }

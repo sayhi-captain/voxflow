@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/provider"
@@ -36,13 +37,15 @@ type TTSConfig struct {
 
 // TTS synthesizes speech via Deepgram's /v1/speak WebSocket API at 16 kHz
 // raw linear16 PCM (matching the kernel rate with zero resampling overhead).
+// It maintains a pre-warmed WebSocket pool so each turn skips TLS/WS handshake.
 type TTS struct {
-	cfg TTSConfig
+	cfg  TTSConfig
+	pool *ws.Pool
 }
 
 var _ provider.StreamingTTS = (*TTS)(nil)
 
-// NewTTS validates cfg and applies defaults.
+// NewTTS validates cfg, applies defaults, and initializes the WebSocket pool.
 func NewTTS(cfg TTSConfig) (*TTS, error) {
 	if strings.TrimSpace(cfg.APIKey) == "" {
 		return nil, errors.New("deepgram tts: APIKey is required")
@@ -61,11 +64,34 @@ func NewTTS(cfg TTSConfig) (*TTS, error) {
 	if strings.TrimSpace(cfg.URL) == "" {
 		cfg.URL = DefaultTTSURL
 	}
-	return &TTS{cfg: cfg}, nil
+	t := &TTS{cfg: cfg}
+	t.pool = ws.NewPool(ws.PoolConfig{
+		Dial:       t.dialConn,
+		Size:       2,
+		MaxIdleAge: 45 * time.Second,
+	})
+	return t, nil
 }
 
-// Close is a no-op (each generation opens and closes its own WebSocket).
-func (t *TTS) Close() error { return nil }
+func (t *TTS) dialConn(ctx context.Context) (*ws.Conn, error) {
+	h := http.Header{}
+	h.Set("Authorization", "Token "+t.cfg.APIKey)
+	conn, err := ws.Dial(ctx, t.dialURL(), h)
+	if err != nil {
+		return nil, fmt.Errorf("deepgram tts: %w", err)
+	}
+	return conn, nil
+}
+
+// Warm pre-warms the Deepgram TTS WebSocket pool ahead of the first turn.
+func (t *TTS) Warm(ctx context.Context) error {
+	return t.pool.Warm(ctx)
+}
+
+// Close shuts down the WebSocket pool and closes any idle connections.
+func (t *TTS) Close() error {
+	return t.pool.Close()
+}
 
 func (t *TTS) dialURL() string {
 	q := url.Values{}
@@ -75,34 +101,48 @@ func (t *TTS) dialURL() string {
 	return t.cfg.URL + "?" + q.Encode()
 }
 
+type speakChunk struct {
+	text string
+	last bool
+}
+
 type ttsGen struct {
+	t    *TTS
 	conn *ws.Conn
 	ctx  context.Context
 	sink func(provider.TTSAudio)
 
-	writeMu sync.Mutex
-	hasText atomic.Bool
-	flushed atomic.Bool
-	closed  atomic.Bool
-	done    chan struct{}
+	writeMu   sync.Mutex
+	pending   []speakChunk
+	audioSeen bool
+	retried   bool
+	hasText   atomic.Bool
+	flushed   atomic.Bool
+	closed    atomic.Bool
+	done      chan struct{}
+	doneOnce  sync.Once
 }
 
-// Open dials a fresh /v1/speak WebSocket for one generation turn so barge-in
-// cancellation tears down the stream immediately without cross-turn audio bleed.
+func (g *ttsGen) finishDone() {
+	g.doneOnce.Do(func() { close(g.done) })
+}
+
+// Open acquires a pre-warmed /v1/speak WebSocket for one generation turn so
+// barge-in cancellation tears down the stream immediately without cross-turn
+// audio bleed while avoiding per-turn handshake latency.
 func (t *TTS) Open(ctx context.Context, _ provider.TTSRequest, sink func(provider.TTSAudio)) (provider.TTSInput, error) {
-	h := http.Header{}
-	h.Set("Authorization", "Token "+t.cfg.APIKey)
-	conn, err := ws.Dial(ctx, t.dialURL(), h)
+	conn, err := t.pool.Acquire(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("deepgram tts: %w", err)
+		return nil, err
 	}
 	g := &ttsGen{
+		t:    t,
 		conn: conn,
 		ctx:  ctx,
 		sink: sink,
 		done: make(chan struct{}),
 	}
-	go g.readLoop()
+	go g.readLoop(conn)
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -125,6 +165,21 @@ func (g *ttsGen) Push(text string, last bool) error {
 	if g.closed.Load() {
 		return errors.New("deepgram tts: stream closed")
 	}
+	if !g.audioSeen {
+		g.pending = append(g.pending, speakChunk{text: trimmed, last: last})
+	}
+	if err := g.writeChunkLocked(g.conn, trimmed, last); err != nil {
+		if !g.audioSeen && !g.retried && g.ctx.Err() == nil {
+			if rerr := g.retryFreshLocked(); rerr == nil {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func (g *ttsGen) writeChunkLocked(conn *ws.Conn, trimmed string, last bool) error {
 	if trimmed != "" {
 		payload, err := json.Marshal(struct {
 			Type string `json:"type"`
@@ -133,7 +188,7 @@ func (g *ttsGen) Push(text string, last bool) error {
 		if err != nil {
 			return err
 		}
-		if err := g.conn.WriteText(string(payload)); err != nil {
+		if err := conn.WriteText(string(payload)); err != nil {
 			return fmt.Errorf("deepgram tts: write speak: %w", err)
 		}
 		g.hasText.Store(true)
@@ -142,18 +197,47 @@ func (g *ttsGen) Push(text string, last bool) error {
 		if !g.hasText.Load() {
 			// Nothing was sent to synthesize; finish cleanly without waiting for Flushed.
 			g.closed.Store(true)
-			_ = g.conn.WriteText(`{"type":"Close"}`)
-			_ = g.conn.Close()
+			_ = conn.WriteText(`{"type":"Close"}`)
+			_ = conn.Close()
 			if g.ctx.Err() == nil {
 				g.sink(provider.TTSAudio{Final: true})
 			}
 			return nil
 		}
 		g.flushed.Store(true)
-		if err := g.conn.WriteText(`{"type":"Flush"}`); err != nil {
+		if err := conn.WriteText(`{"type":"Flush"}`); err != nil {
 			return fmt.Errorf("deepgram tts: write flush: %w", err)
 		}
 	}
+	return nil
+}
+
+// retryFreshLocked discards a stale pooled connection that failed before any
+// audio was received, dials a fresh WebSocket, replays buffered chunks, and
+// starts a new reader goroutine. Caller must hold g.writeMu.
+func (g *ttsGen) retryFreshLocked() error {
+	if g.retried || g.audioSeen || g.closed.Load() || g.ctx.Err() != nil {
+		return errors.New("deepgram tts: retry unavailable")
+	}
+	g.retried = true
+	old := g.conn
+	if old != nil {
+		_ = old.Close()
+	}
+	fresh, err := g.t.dialConn(g.ctx)
+	if err != nil {
+		return err
+	}
+	g.conn = fresh
+	g.hasText.Store(false)
+	g.flushed.Store(false)
+	for _, ch := range g.pending {
+		if err := g.writeChunkLocked(fresh, ch.text, ch.last); err != nil {
+			_ = fresh.Close()
+			return err
+		}
+	}
+	go g.readLoop(fresh)
 	return nil
 }
 
@@ -162,8 +246,10 @@ func (g *ttsGen) closeSocket() {
 		return
 	}
 	g.writeMu.Lock()
-	_ = g.conn.WriteText(`{"type":"Close"}`)
-	_ = g.conn.Close()
+	if g.conn != nil {
+		_ = g.conn.WriteText(`{"type":"Close"}`)
+		_ = g.conn.Close()
+	}
 	g.writeMu.Unlock()
 }
 
@@ -174,14 +260,15 @@ type speakServerMsg struct {
 	ErrMsg      string `json:"err_msg"`
 }
 
-func (g *ttsGen) readLoop() {
-	defer close(g.done)
+func (g *ttsGen) readLoop(conn *ws.Conn) {
 	first := true
 	var odd []byte
 	for {
-		op, data, err := g.conn.ReadMessage()
+		op, data, err := conn.ReadMessage()
 		if err != nil {
-			g.handleReadErr(err)
+			if g.handleReadErr(conn, err) {
+				g.finishDone()
+			}
 			return
 		}
 		switch op {
@@ -192,27 +279,56 @@ func (g *ttsGen) readLoop() {
 			var pcm []int16
 			pcm, odd = decodeLinear16(odd, data)
 			if len(pcm) > 0 && g.ctx.Err() == nil {
+				if first {
+					g.writeMu.Lock()
+					g.audioSeen = true
+					g.pending = nil
+					g.writeMu.Unlock()
+				}
 				g.sink(provider.TTSAudio{First: first, PCM: pcm})
 				first = false
 			}
 		case ws.OpText:
 			if g.handleTextFrame(data) {
+				g.finishDone()
 				return
 			}
 		}
 	}
 }
 
-func (g *ttsGen) handleReadErr(err error) {
+// handleReadErr returns true when the generation is terminal (done should be
+// closed), or false when a stale pooled connection was transparently retried.
+func (g *ttsGen) handleReadErr(conn *ws.Conn, err error) bool {
 	if g.closed.Load() || g.ctx.Err() != nil {
-		return
+		return true
 	}
+
+	g.writeMu.Lock()
+	if g.conn != conn {
+		// Already replaced by a Push-triggered retry; ignore stale reader exit.
+		g.writeMu.Unlock()
+		return false
+	}
+	audioSeen := g.audioSeen
 	var ce *ws.CloseError
-	if errors.As(err, &ce) && ce.Code == ws.CloseNormal && g.flushed.Load() {
+	if errors.As(err, &ce) && ce.Code == ws.CloseNormal && g.flushed.Load() && (audioSeen || !g.hasText.Load()) {
+		g.writeMu.Unlock()
 		g.sink(provider.TTSAudio{Final: true})
-		return
+		return true
 	}
+	if !audioSeen && !g.retried {
+		rerr := g.retryFreshLocked()
+		g.writeMu.Unlock()
+		if rerr == nil {
+			return false
+		}
+	} else {
+		g.writeMu.Unlock()
+	}
+
 	g.sink(provider.TTSAudio{Final: true, Err: fmt.Errorf("deepgram tts: %w", err)})
+	return true
 }
 
 func (g *ttsGen) handleTextFrame(data []byte) (done bool) {

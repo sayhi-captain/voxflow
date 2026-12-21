@@ -172,6 +172,11 @@ type TTSConfig struct {
 	Version          string `json:"version,omitempty"`
 	URL              string `json:"url,omitempty"`
 	MaxBufferDelayMs int    `json:"max_buffer_delay_ms,omitempty"`
+	FallbackProvider string `json:"fallback_provider,omitempty"`
+	FallbackAPIKey   Secret `json:"-"`
+	FallbackVoiceID  string `json:"fallback_voice_id,omitempty"`
+	FallbackModel    string `json:"fallback_model,omitempty"`
+	FallbackURL      string `json:"fallback_url,omitempty"`
 }
 
 type InferenceConfig struct {

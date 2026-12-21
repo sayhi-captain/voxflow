@@ -279,12 +279,22 @@ func (s *Session) onTurnPrediction(turnID, seq uint64, res provider.TurnResult) 
 	if pa, ok := s.d.Policy.(arbiter.ProbAware); ok {
 		pa.OnEOUProb(res.EOUProb, turnID, now)
 	}
-	payload := map[string]any{"eou_prob": res.EOUProb}
+	payload := map[string]any{
+		"eou_prob":   res.EOUProb,
+		"audio_prob": res.AudioProb,
+		"text_prob":  res.TextProb,
+	}
 	if res.ModelVersion != "" {
 		payload["model_version"] = res.ModelVersion
 	}
 	if res.InferMs > 0 {
 		payload["infer_ms"] = res.InferMs
+	}
+	if res.AudioInferMs > 0 {
+		payload["audio_infer_ms"] = res.AudioInferMs
+	}
+	if res.TextInferMs > 0 {
+		payload["text_infer_ms"] = res.TextInferMs
 	}
 	if res.QueueMs > 0 {
 		payload["queue_ms"] = res.QueueMs

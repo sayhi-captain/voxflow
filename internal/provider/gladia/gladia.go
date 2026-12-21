@@ -32,6 +32,17 @@ const (
 
 var regionalFallbackURLs = []string{USURL, EUURL}
 
+var defaultInitHTTPClient = func() *http.Client {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr := base.Clone()
+		tr.MaxIdleConns = 32
+		tr.MaxIdleConnsPerHost = 16
+		tr.IdleConnTimeout = 90 * time.Second
+		return &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	}
+	return &http.Client{Timeout: 10 * time.Second}
+}()
+
 // Config selects the Gladia Live V2 model, language mode, and endpoint.
 // APIKey is required.
 type Config struct {
@@ -142,7 +153,7 @@ func Dial(ctx context.Context, cfg Config) (*ASR, error) {
 	}
 	httpClient := cfg.Client
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 10 * time.Second}
+		httpClient = defaultInitHTTPClient
 	}
 
 	reqBody, err := json.Marshal(initRequest{

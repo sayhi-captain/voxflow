@@ -115,10 +115,11 @@ func (s *Server) RunTransportCall(tr CallTransport, initialLang string) {
 		hangupCh: make(chan string, 1),
 		log:      s.log.With(slog.String("call_id", callUUID), slog.String("transport", tr.TransportName())),
 	}
+	caps := s.effectiveCapabilities()
 	c.log.LogAttrs(ctx, slog.LevelInfo, "call_started", append([]slog.Attr{
 		slog.String("remote", tr.RemoteAddr()),
 		slog.String("language", initialLang),
-	}, s.cfg.Capabilities.LogAttrs()...)...)
+	}, caps.LogAttrs()...)...)
 
 	rawASR, err := s.openASR(ctx, initialLang)
 	if err != nil {
@@ -185,9 +186,19 @@ func (s *Server) RunTransportCall(tr CallTransport, initialLang string) {
 	c.logEnded(sess.Stats(), ingestErr)
 }
 
+func (s *Server) effectiveCapabilities() session.Capabilities {
+	caps := s.cfg.Capabilities
+	if ac, ok := s.cfg.TTS.(interface{ ActiveCap() string }); ok {
+		if liveCap := ac.ActiveCap(); liveCap != "" {
+			caps.TTS = liveCap
+		}
+	}
+	return caps
+}
+
 func (s *Server) readyMessage(callID string, tr CallTransport, lang string, inHz, outHz int) map[string]any {
 	ep := s.cfg.Experiment.Endpoint
-	caps := s.cfg.Capabilities
+	caps := s.effectiveCapabilities()
 	return map[string]any{
 		"type":        "ready",
 		"call_id":     callID,

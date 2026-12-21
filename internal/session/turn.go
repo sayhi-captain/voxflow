@@ -147,6 +147,10 @@ func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.T
 	s1 := clock.SamplesToMs(now - speechEnd)
 	commitPayload := map[string]any{
 		"arm": s.d.Cfg.Endpoint.Arm, "reason": reason, "speech_end_ts": speechEnd,
+		"has_partial": hasPartial,
+	}
+	if s.hasLastEOUProb {
+		commitPayload["eou_prob"] = s.lastEOUProb
 	}
 	if adoptPF != nil {
 		commitPayload["speculative_hit"] = true

@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -87,6 +88,10 @@ func run() error {
 	}
 	defer tts.Close()
 
+	// Pre-warm upstream provider pools at startup and probe availability so
+	// unhealthy primaries fail over before the first call arrives.
+	warmProvidersAtStartup(ctx, llm, tts, log)
+
 	predictor, err := cfg.NewTurnPredictor()
 	if err != nil {
 		return err
@@ -115,6 +120,12 @@ func run() error {
 
 	asrProvider := cfg.ASR.Provider
 	ttsProvider := cfg.TTS.Provider
+	ttsCap := ttsProvider + "/" + cfg.TTS.Model
+	if ac, ok := tts.(interface{ ActiveCap() string }); ok {
+		if liveCap := ac.ActiveCap(); liveCap != "" {
+			ttsCap = liveCap
+		}
+	}
 	caps := session.Capabilities{
 		VAD:      cfg.VADStrategy(),
 		Endpoint: cfg.EndpointStrategy(),
@@ -122,7 +133,7 @@ func run() error {
 		Intent:   "direct_llm",
 		ASR:      asrProvider + "/" + cfg.ASR.Model,
 		LLM:      string(llm.Dialect()) + "/" + cfg.LLM.Model,
-		TTS:      ttsProvider + "/" + cfg.TTS.Model,
+		TTS:      ttsCap,
 	}
 
 	var fillers *session.FillerManager
@@ -226,7 +237,68 @@ func initProviders(ctx context.Context, cfg config.Config, log *slog.Logger) (*o
 	if err != nil {
 		return nil, nil, err
 	}
+	if fbName := strings.TrimSpace(cfg.TTS.FallbackProvider); fbName != "" && cfg.TTS.FallbackAPIKey != "" {
+		if fbSpec, fbOK := ttsreg.Lookup(fbName); fbOK {
+			fbTTS, fbErr := fbSpec.New(ttsreg.Params{
+				APIKey:  string(cfg.TTS.FallbackAPIKey),
+				VoiceID: cfg.TTS.FallbackVoiceID,
+				Model:   cfg.TTS.FallbackModel,
+				URL:     cfg.TTS.FallbackURL,
+			})
+			if fbErr != nil {
+				log.LogAttrs(ctx, slog.LevelWarn, "tts_fallback_init_failed",
+					slog.String("provider", fbName), slog.String("err", fbErr.Error()))
+			} else {
+				tts = ttsreg.NewFallback(cfg.TTS.Provider, tts, fbName, fbTTS, log).
+					WithCaps(cfg.TTS.Provider+"/"+cfg.TTS.Model, fbName+"/"+cfg.TTS.FallbackModel)
+			}
+		}
+	}
 	return llm, tts, nil
+}
+
+func warmProvidersAtStartup(ctx context.Context, llm *openai.LLM, tts ttsreg.Synth, log *slog.Logger) {
+	wctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	var (
+		wg     sync.WaitGroup
+		llmErr error
+		ttsErr error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		llmErr = llm.Warm(wctx)
+	}()
+	go func() {
+		defer wg.Done()
+		if w, ok := tts.(interface{ Warm(context.Context) error }); ok {
+			ttsErr = w.Warm(wctx)
+		}
+	}()
+	wg.Wait()
+
+	attrs := []slog.Attr{
+		slog.Bool("llm_ok", llmErr == nil),
+		slog.Bool("tts_ok", ttsErr == nil),
+		slog.Int64("elapsed_ms", time.Since(start).Milliseconds()),
+	}
+	if ac, ok := tts.(interface{ ActiveCap() string }); ok {
+		attrs = append(attrs, slog.String("active_tts_cap", ac.ActiveCap()))
+	}
+	if llmErr != nil {
+		attrs = append(attrs, slog.String("llm_err", llmErr.Error()))
+	}
+	if ttsErr != nil {
+		attrs = append(attrs, slog.String("tts_err", ttsErr.Error()))
+	}
+	lvl := slog.LevelInfo
+	if llmErr != nil || ttsErr != nil {
+		lvl = slog.LevelWarn
+	}
+	log.LogAttrs(ctx, lvl, "providers_warmed", attrs...)
 }
 
 func newASRFactory(asrCfg config.ASRConfig) func(context.Context, string) (live.ASR, error) {
@@ -396,6 +468,7 @@ func logListening(ctx context.Context, log *slog.Logger, cfg config.Config, rtcS
 		slog.String("language", cfg.Session.DefaultLanguage),
 		slog.String("asr_provider", cfg.ASR.Provider),
 		slog.String("tts_provider", cfg.TTS.Provider),
+		slog.String("tts_fallback_provider", cfg.TTS.FallbackProvider),
 		slog.String("vad_strategy", caps.VAD),
 		slog.String("endpoint_strategy", caps.Endpoint),
 		slog.String("barge_in_strategy", caps.BargeIn),

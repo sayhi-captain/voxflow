@@ -411,3 +411,47 @@ func TestWebRTCTimeoutConfigAndValidation(t *testing.T) {
 		t.Fatal("expected error for negative VOXFLOW_WEBRTC_CONNECT_TIMEOUT_MS")
 	}
 }
+
+func TestTTSFallbackAutoDetectAndOverrides(t *testing.T) {
+	// Cartesia primary + Deepgram key present -> auto-detects deepgram as TTS fallback.
+	env := baseEnv()
+	env["OPENAI_BASE_URL"] = "https://api.deepseek.com/v1"
+	cfg, err := Load("", mapGetter(env))
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.TTS.Provider != "cartesia" {
+		t.Fatalf("primary TTS = %q, want cartesia", cfg.TTS.Provider)
+	}
+	if cfg.TTS.FallbackProvider != "deepgram" || string(cfg.TTS.FallbackAPIKey) != "dg-secret" {
+		t.Fatalf("fallback TTS = %q (key=%q), want deepgram/dg-secret", cfg.TTS.FallbackProvider, cfg.TTS.FallbackAPIKey)
+	}
+
+	// Non-OpenAI LLM gateway without Deepgram or OPENAI_TTS_API_KEY must not auto-select openai TTS.
+	envNoDG := map[string]string{
+		"GLADIA_API_KEY":    "gl-secret",
+		"OPENAI_API_KEY":    "ds-secret",
+		"OPENAI_BASE_URL":   "https://api.deepseek.com/v1",
+		"OPENAI_MODEL":      "deepseek-chat",
+		"CARTESIA_API_KEY":  "ct-secret",
+		"CARTESIA_VOICE_ID": "voice-123",
+	}
+	cfg, err = Load("", mapGetter(envNoDG))
+	if err != nil {
+		t.Fatalf("Load(no deepgram) failed: %v", err)
+	}
+	if cfg.TTS.FallbackProvider != "" {
+		t.Fatalf("expected no auto fallback for non-OpenAI gateway, got %q", cfg.TTS.FallbackProvider)
+	}
+
+	// Explicit VOXFLOW_TTS_FALLBACK_PROVIDER=none disables fallback.
+	envOff := baseEnv()
+	envOff["VOXFLOW_TTS_FALLBACK_PROVIDER"] = "none"
+	cfg, err = Load("", mapGetter(envOff))
+	if err != nil {
+		t.Fatalf("Load(fallback=none) failed: %v", err)
+	}
+	if cfg.TTS.FallbackProvider != "" {
+		t.Fatalf("expected empty fallback when disabled, got %q", cfg.TTS.FallbackProvider)
+	}
+}

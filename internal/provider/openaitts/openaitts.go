@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/audio"
 	"github.com/sayhi-captain/voxflow/internal/provider"
@@ -56,9 +57,40 @@ func New(cfg Config) (*TTS, error) {
 		cfg.URL = DefaultURL
 	}
 	if cfg.Client == nil {
-		cfg.Client = http.DefaultClient
+		cfg.Client = defaultHTTPClient()
 	}
 	return &TTS{cfg: cfg}, nil
+}
+
+func defaultHTTPClient() *http.Client {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr := base.Clone()
+		tr.MaxIdleConns = 64
+		tr.MaxIdleConnsPerHost = 32
+		tr.IdleConnTimeout = 90 * time.Second
+		return &http.Client{Transport: tr}
+	}
+	return http.DefaultClient
+}
+
+// Warm opens a keep-alive TLS connection to the speech endpoint host ahead of
+// the first turn.
+func (t *TTS) Warm(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, t.cfg.URL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+t.cfg.APIKey)
+	resp, err := t.cfg.Client.Do(req)
+	if err != nil {
+		return fmt.Errorf("openaitts: warm: %w", err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired || resp.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("openaitts: warm: %s", resp.Status)
+	}
+	return nil
 }
 
 // Close is a no-op (HTTP connections are pooled by the client).
