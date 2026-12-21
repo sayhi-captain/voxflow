@@ -34,10 +34,8 @@ func (s *Session) PumpFrame() {
 			s.mu.Unlock()
 			return
 		}
-		n := copy(s.frame[:], s.pcm)
-		for i := n; i < audio.Frame20ms; i++ {
-			s.frame[i] = 0
-		}
+		var frame [audio.Frame20ms]int16
+		n := copy(frame[:], s.pcm)
 		s.pcm = s.pcm[n:]
 		if len(s.pcm) == 0 {
 			s.pcm = nil
@@ -48,11 +46,11 @@ func (s *Session) PumpFrame() {
 		}
 		s.sentSamples += int64(n)
 		if s.barge != nil && s.barge.Enabled() {
-			s.barge.OnAgentAudio(s.frame[:])
+			s.barge.OnAgentAudio(frame[:])
 		}
 		out := s.d.Out
 		s.mu.Unlock()
-		out(s.frame[:])
+		out(frame[:])
 		return
 	}
 	if s.ttsDone && avail == 0 {
@@ -157,6 +155,8 @@ func (s *Session) onTTSDone(gen uint64) {
 
 // completeLocked ends a reply: records it in history and opens the next turn.
 func (s *Session) completeLocked(gen uint64) {
+	wasPending := s.m.State() == state.InterruptPending
+	onsetTs := s.bargeStartTs
 	if _, err := s.m.Apply(state.TTSCompleted); err != nil {
 		return
 	}
@@ -188,23 +188,30 @@ func (s *Session) completeLocked(gen uint64) {
 	if s.barge != nil {
 		s.barge.OnAgentEnd()
 	}
-	s.clearBargeTextLocked()
 	s.bargeStartTs = 0
 	s.id.CancelGen(gen)
 	s.genCancel()
 	s.resetGenLocked()
 	s.userText = ""
 	if endCall {
+		s.clearBargeTextLocked()
 		s.requestHangupLocked("agent_hangup")
 		return
 	}
+	// If TTS finished while an echo-clean overlap utterance was already in
+	// InterruptPending, promote the overlap transcript into the next user turn
+	// instead of discarding it behind the post-playback echo guard.
+	if wasPending && (s.userSpeaking || len(s.bargeFinals) > 0 || s.bargeInterim != "") {
+		s.promoteOverlapToNextTurnLocked(now, onsetTs)
+		return
+	}
+	s.clearBargeTextLocked()
 	// Next user turn opens.
 	s.id.NextTurn()
 	s.turnOpenedAt = now
 	if s.d.RequireText {
-		// Live mode has no barge-in yet: clear any echo/noise speech state
-		// left over from playback so we don't fire a phantom empty
-		// TurnEvaluated immediately after TTSCompleted.
+		// Clear any echo/noise speech state left over from playback so we don't
+		// fire a phantom empty TurnEvaluated immediately after TTSCompleted.
 		s.pendingEnd = false
 		s.spokeThisTurn = false
 		s.clearUserTextLocked()

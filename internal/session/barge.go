@@ -330,6 +330,7 @@ func (s *Session) interruptLocked(now int64, d arbiter.BargeDecision) {
 
 	playedSamples := s.estimatePlayedSamplesLocked(gen, now)
 	truncated := s.commitTruncatedReplyLocked(playedSamples)
+	s.appendSideEffectAuditsLocked(false)
 	s.logTurnSummaryLocked(truncated, true)
 
 	s.cancelledCount++
@@ -390,6 +391,10 @@ func (s *Session) interruptLocked(now int64, d arbiter.BargeDecision) {
 
 	// Open the next user turn and promote any overlap transcript so the user's
 	// opening words are never lost.
+	s.promoteOverlapToNextTurnLocked(now, onsetTs)
+}
+
+func (s *Session) promoteOverlapToNextTurnLocked(now, onsetTs int64) {
 	s.id.NextTurn()
 	s.turnOpenedAt = now
 	s.echoGuardUntil = 0
@@ -398,9 +403,9 @@ func (s *Session) interruptLocked(now int64, d arbiter.BargeDecision) {
 	s.lastFinalEndSamples = s.bargeLastFinalEnd
 	s.carry = ""
 	if s.userSpeaking {
-		// User is still actively speaking after barge-in took the floor: arm
-		// the Audio-Text freshness barrier so pre-interruption text alone
-		// cannot trigger an early commit before trailing ASR arrives.
+		// User is still actively speaking after taking the floor: arm the
+		// Audio-Text freshness barrier so pre-interruption text alone cannot
+		// trigger an early commit before trailing ASR arrives.
 		s.speechStartNormText = normalizePrefetchText(s.peekUserTextLocked())
 	} else {
 		s.speechStartNormText = ""
@@ -412,10 +417,13 @@ func (s *Session) interruptLocked(now int64, d arbiter.BargeDecision) {
 
 	if s.userSpeaking {
 		s.pendingEnd = false
+		if onsetTs <= 0 {
+			onsetTs = now
+		}
 		s.d.Policy.OnSpeechStart(onsetTs)
 	} else {
-		// User already finished a short command (e.g. "stop", "wait") before
-		// resolution: arm endpointing from now so the new turn commits cleanly.
+		// User already finished a short utterance before transition: arm
+		// endpointing from now so the new turn commits cleanly.
 		s.pendingEnd = true
 		s.endTs = now
 		s.d.Policy.OnSpeechEnd(now)

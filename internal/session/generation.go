@@ -376,17 +376,30 @@ func (s *Session) dropTurnHistoryLocked() {
 	} else if n := len(s.hist); n > 0 && s.hist[n-1].Role == "user" {
 		s.hist = s.hist[:n-1]
 	}
-	for _, se := range s.turnSideEffects {
-		var note string
-		if se.outcome == "timed_out" {
-			note = fmt.Sprintf("[note: side-effect tool %s (idempotency_key=%s) timed out before turn rollback and may have completed; verify status before retrying]", se.name, se.idempotencyKey)
-		} else {
-			note = fmt.Sprintf("[note: side-effect tool %s (idempotency_key=%s) already completed before turn rollback (result: %s); do not execute again unless user asks for a new action]", se.name, se.idempotencyKey, se.summary)
+	s.appendSideEffectAuditsLocked(true)
+}
+
+func (s *Session) appendSideEffectAuditsLocked(includeCompleted bool) {
+	if includeCompleted {
+		for _, se := range s.turnSideEffects {
+			var note string
+			if se.outcome == "timed_out" {
+				note = fmt.Sprintf("[note: side-effect tool %s (idempotency_key=%s) timed out before turn rollback and may have completed; verify status before retrying]", se.name, se.idempotencyKey)
+			} else {
+				note = fmt.Sprintf("[note: side-effect tool %s (idempotency_key=%s) already completed before turn rollback (result: %s); do not execute again unless user asks for a new action]", se.name, se.idempotencyKey, se.summary)
+			}
+			s.hist = append(s.hist, provider.Message{
+				Role:    "assistant",
+				Content: note,
+			})
 		}
+	}
+	for _, se := range s.inFlightSideEffects {
 		s.hist = append(s.hist, provider.Message{
 			Role:    "assistant",
-			Content: note,
+			Content: fmt.Sprintf("[note: side-effect tool %s (idempotency_key=%s) was already dispatched before user interrupted; verify status before retrying]", se.name, se.idempotencyKey),
 		})
 	}
 	s.turnSideEffects = nil
+	s.inFlightSideEffects = nil
 }

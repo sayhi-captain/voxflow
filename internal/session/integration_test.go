@@ -17,7 +17,7 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/vad"
 )
 
-func TestPrefetchOmitsToolsWhileCommittedIncludesTools(t *testing.T) {
+func TestPrefetchSkippedWhenToolsConfigured(t *testing.T) {
 	vc := clock.NewVirtual()
 	cfg := experiment.Default()
 	cfg.Endpoint.Arm = "dynamic_prob"
@@ -75,42 +75,35 @@ func TestPrefetchOmitsToolsWhileCommittedIncludesTools(t *testing.T) {
 	s.Start(nil)
 	defer s.Close()
 
-	// User speaks "check weather" and pauses -> triggers prefetch (with Tools omitted).
+	// User speaks "check weather" and pauses -> predictor >= PPrefetch,
+	// but prefetch must be skipped when Tools are configured so a committed turn
+	// can never adopt a tool-less speculative stream.
 	s.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: vc.NowSamples()})
 	s.OnASR(provider.ASRResult{Text: "check weather", Final: true})
 	vc.Advance(200 * time.Millisecond)
 	s.OnVAD(vad.Result{Event: vad.EventSpeechEnd, EventTs: vc.NowSamples(), SpeechMs: 200})
 
-	// Advance past TTriggerMs -> EvaluatingEOU -> PredictTurn(0.80) -> speculative prefetch starts.
 	vc.Advance(120 * time.Millisecond)
 	s.Tick()
 
 	mu.Lock()
-	if len(reqs) != 1 {
+	if len(reqs) != 0 {
 		mu.Unlock()
-		t.Fatalf("expected 1 speculative prefetch LLM request, got %d", len(reqs))
-	}
-	if len(reqs[0].Tools) != 0 {
-		mu.Unlock()
-		t.Fatalf("speculative prefetch must omit Tools (side-effect-free), got %d tools", len(reqs[0].Tools))
+		t.Fatalf("expected speculative prefetch to be skipped when Tools are configured, got %d requests", len(reqs))
 	}
 	mu.Unlock()
 
-	// User adds more words ("in Tokyo") and predictor drops below PPrefetch so
-	// the earlier prefetch is cancelled and no new prefetch starts; committed turn
-	// must run via onRoute and include Tools.
-	pred.prob = 0.50
-	s.OnASR(provider.ASRResult{Text: "in Tokyo", Final: true})
+	// Commit turn after silence reaches WMax -> must run with configured Tools.
 	vc.Advance(600 * time.Millisecond)
 	s.Tick()
 	vc.Advance(time.Millisecond) // fire virtual-clock route timer (MockRouteMs=0)
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(reqs) < 2 {
-		t.Fatalf("expected committed LLM request after prefetch mismatch, got %d total requests", len(reqs))
+	if len(reqs) != 1 {
+		t.Fatalf("expected exactly 1 committed LLM request, got %d", len(reqs))
 	}
-	committedReq := reqs[len(reqs)-1]
+	committedReq := reqs[0]
 	if len(committedReq.Tools) != 1 || committedReq.Tools[0].Name != "get_weather" {
 		t.Fatalf("committed turn must include configured Tools, got %+v", committedReq.Tools)
 	}
@@ -242,6 +235,222 @@ func TestFillerCoversSlowToolCallAndBargeInCancelsTool(t *testing.T) {
 		t.Fatal("expected barge-in during filler playback to cancel in-flight tool execution")
 	}
 }
+
+func TestTTSCompletedDuringInterruptPendingPromotesOverlap(t *testing.T) {
+	vc := clock.NewVirtual()
+	cfg := experiment.Default()
+	cfg.Endpoint.Arm = "fixed"
+	cfg.Endpoint.TTriggerMs = 100
+	cfg.Endpoint.FixedSilenceMs = 200
+	cfg.Providers.MockRouteMs = 0
+	bcfg := arbiter.DefaultBargeConfig()
+	bcfg.Strategy = arbiter.BargeTwoStage
+	bcfg.OnsetGateMs = 32
+	bcfg.BoundaryStartMs = 0
+	bcfg.BoundaryEndMs = 0
+	bcfg.AECWarmupMs = 0
+	bcfg.DVerifyMs = 400
+
+	ttsCh := make(chan func(provider.TTSAudio), 1)
+	tts := &controlledSTTS{onOpen: func(sink func(provider.TTSAudio)) {
+		ttsCh <- sink
+	}}
+
+	s := New(Deps{
+		ID:     3,
+		Clock:  vc,
+		Cfg:    cfg,
+		Policy: arbiter.NewFixed(clock.MsToSamples(int64(cfg.Endpoint.FixedSilenceMs))),
+		LLM: &captureLLM{onGen: func(_ context.Context, _ provider.LLMRequest, sink func(provider.LLMChunk)) error {
+			sink(provider.LLMChunk{Text: "Sure, here is the answer.", Final: true})
+			return nil
+		}},
+		STTS:        tts,
+		Out:         func([]int16) {},
+		Rec:         telemetry.NewTimeline(),
+		RequireText: true,
+		BargeCfg:    bcfg,
+	})
+	s.Start(nil)
+	defer s.Close()
+
+	// Turn 1 -> Speaking.
+	s.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: vc.NowSamples()})
+	s.OnASR(provider.ASRResult{Text: "tell me something", Final: true})
+	vc.Advance(200 * time.Millisecond)
+	s.OnVAD(vad.Result{Event: vad.EventSpeechEnd, EventTs: vc.NowSamples(), SpeechMs: 200})
+	vc.Advance(100 * time.Millisecond)
+	s.Tick()
+	vc.Advance(200 * time.Millisecond)
+	s.Tick()
+	vc.Advance(time.Millisecond)
+
+	var sink func(provider.TTSAudio)
+	select {
+	case sink = <-ttsCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for TTS open")
+	}
+	// Deliver non-silent audio frames so state transitions to Speaking, without Final yet.
+	agentPCM := make([]int16, audio.Frame20ms*3)
+	for i := range agentPCM {
+		agentPCM[i] = 500
+	}
+	sink(provider.TTSAudio{PCM: agentPCM, Final: false})
+	s.PumpFrame()
+	if st := s.Stats().State; st != state.Speaking {
+		t.Fatalf("expected Speaking, got %v", st)
+	}
+
+	// User starts speaking -> InterruptPending (text_gated waits for classifier/text).
+	loudMic := make([]int16, audio.VADBlock)
+	for i := range loudMic {
+		loudMic[i] = 8000
+	}
+	s.OnMicBlock(loudMic)
+	s.OnVAD(vad.Result{
+		Event:      vad.EventSpeechStart,
+		EventTs:    vc.NowSamples(),
+		PtsSamples: vc.NowSamples(),
+		Speaking:   true,
+		PeakDB:     -10,
+	})
+	vc.Advance(64 * time.Millisecond)
+	s.OnMicBlock(loudMic)
+	s.Tick()
+	if st := s.Stats().State; st != state.InterruptPending {
+		t.Fatalf("expected InterruptPending, got %v", st)
+	}
+
+	// ASR arrives during InterruptPending, then TTS finishes naturally before
+	// barge-in is confirmed.
+	s.OnASR(provider.ASRResult{Text: "wait actually", Final: true})
+	sink(provider.TTSAudio{PCM: nil, Final: true})
+	for i := 0; i < 6; i++ {
+		vc.Advance(20 * time.Millisecond)
+		s.PumpFrame()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m.State() != state.Listening {
+		t.Fatalf("expected overlap promoted to Listening, got %v", s.m.State())
+	}
+	if s.echoGuardUntil != 0 {
+		t.Fatalf("expected echoGuardUntil=0 when promoting overlap, got %d", s.echoGuardUntil)
+	}
+	if len(s.finals) != 1 || s.finals[0] != "wait actually" {
+		t.Fatalf("expected promoted transcript [wait actually], got %v", s.finals)
+	}
+}
+
+func TestCancelledSideEffectToolRecordedSynchronouslyOnRollback(t *testing.T) {
+	vc := clock.NewVirtual()
+	cfg := experiment.Default()
+	cfg.Endpoint.Arm = "fixed"
+	cfg.Endpoint.TTriggerMs = 100
+	cfg.Endpoint.FixedSilenceMs = 200
+	cfg.Providers.MockRouteMs = 0
+
+	toolStarted := make(chan struct{}, 1)
+	releaseTool := make(chan struct{})
+	defer close(releaseTool)
+
+	llm := &captureLLM{
+		onGen: func(_ context.Context, _ provider.LLMRequest, sink func(provider.LLMChunk)) error {
+			sink(provider.LLMChunk{
+				ToolCalls: []provider.ToolCall{{
+					ID:        "call_se_1",
+					Name:      "place_order",
+					Arguments: `{"item":"coffee"}`,
+				}},
+				Final: true,
+			})
+			return nil
+		},
+	}
+	// Tool intentionally ignores ctx.Done() until releaseTool is closed, simulating
+	// a slow or stuck downstream RPC when the user interrupts.
+	exec := toolExecFunc(func(_ context.Context, _ provider.ToolCall) (string, error) {
+		select {
+		case toolStarted <- struct{}{}:
+		default:
+		}
+		<-releaseTool
+		return "ok", nil
+	})
+
+	s := New(Deps{
+		ID:          4,
+		Clock:       vc,
+		Cfg:         cfg,
+		Policy:      arbiter.NewFixed(clock.MsToSamples(int64(cfg.Endpoint.FixedSilenceMs))),
+		LLM:         llm,
+		STTS:        &stubSTTS{},
+		Out:         func([]int16) {},
+		Rec:         telemetry.NewTimeline(),
+		RequireText: true,
+		Tools: []provider.ToolDef{{
+			Name:        "place_order",
+			Description: "Place an order",
+			Parameters:  json.RawMessage(`{"type":"object"}`),
+			SideEffect:  true,
+		}},
+		ToolExecutor: exec,
+	})
+	s.Start(nil)
+	defer s.Close()
+
+	// Commit user turn -> Thinking -> tool call starts.
+	s.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: vc.NowSamples()})
+	s.OnASR(provider.ASRResult{Text: "order a coffee", Final: true})
+	vc.Advance(200 * time.Millisecond)
+	s.OnVAD(vad.Result{Event: vad.EventSpeechEnd, EventTs: vc.NowSamples(), SpeechMs: 200})
+	vc.Advance(100 * time.Millisecond)
+	s.Tick()
+	vc.Advance(200 * time.Millisecond)
+	s.Tick()
+	vc.Advance(time.Millisecond)
+
+	select {
+	case <-toolStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for side-effect tool to start")
+	}
+
+	// User speaks again during Thinking -> LateContinuation cancels the turn
+	// while the tool goroutine is still blocked.
+	s.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: vc.NowSamples()})
+	s.OnASR(provider.ASRResult{Text: "actually wait", Final: false})
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found := false
+	for _, msg := range s.hist {
+		if msg.Role == "assistant" && msg.Content != "" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected synchronous side-effect audit note in history immediately on rollback, got hist=%+v", s.hist)
+	}
+}
+
+type controlledSTTS struct {
+	onOpen func(sink func(provider.TTSAudio))
+}
+
+func (c *controlledSTTS) Open(_ context.Context, _ provider.TTSRequest, sink func(provider.TTSAudio)) (provider.TTSInput, error) {
+	if c.onOpen != nil {
+		c.onOpen(sink)
+	}
+	return noopTTSIn{}, nil
+}
+
+type noopTTSIn struct{}
+
+func (noopTTSIn) Push(_ string, _ bool) error { return nil }
 
 type toolExecFunc func(ctx context.Context, call provider.ToolCall) (string, error)
 

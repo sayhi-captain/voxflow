@@ -111,8 +111,10 @@ const minPrefetchAudioProb = 0.40
 
 // maybePreparePrefetchLocked starts a side-effect-free speculative LLM stream
 // when EnablePrefetch is true and eouProb >= PPrefetch during EvaluatingEOU.
+// Speculative prefetch is skipped when Tools are configured so committed turns
+// never silently adopt a tool-less stream.
 func (s *Session) maybePreparePrefetchLocked(eouProb, audioProb float64) (prefetchDispatch, bool) {
-	if !s.d.EnablePrefetch || s.d.LLM == nil || s.m.State() != state.EvaluatingEOU {
+	if !s.d.EnablePrefetch || s.d.LLM == nil || len(s.d.Tools) > 0 || s.m.State() != state.EvaluatingEOU {
 		return prefetchDispatch{}, false
 	}
 	if audioProb > 0 && audioProb < minPrefetchAudioProb {
@@ -217,7 +219,7 @@ func (s *Session) tryAdoptPrefetchLocked(userText string, gen uint64, now int64)
 		return nil, 0
 	}
 	norm := normalizePrefetchText(userText)
-	if pf.cancelled || pf.err != nil || pf.turnID != s.id.Turn() || norm == "" || pf.normText != norm {
+	if pf.cancelled || pf.err != nil || len(s.d.Tools) > 0 || pf.turnID != s.id.Turn() || norm == "" || pf.normText != norm {
 		s.cancelPrefetchLocked()
 		return nil, 0
 	}

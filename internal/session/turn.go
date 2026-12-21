@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/sayhi-captain/voxflow/internal/arbiter"
-	"github.com/sayhi-captain/voxflow/internal/chunker"
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/provider"
 	"github.com/sayhi-captain/voxflow/internal/state"
@@ -45,37 +44,8 @@ func (s *Session) handleNoSpeechTimeoutLocked(now int64) {
 // ---- commit and generation -------------------------------------------------
 
 func (s *Session) resetGenLocked() {
-	s.chunk = chunker.New(s.chunkCfg)
-	s.reply.Reset()
-	s.markerBuf = ""
-	s.endCallPending = false
-	s.ttsIn = nil
-	s.pcm = nil
-	s.ttsDone = false
-	s.firstFrame = false
-	s.llmSeen = false
-	s.speechInThinking = false
-	s.firstChunkSentTs = 0
-	s.firstAudioTs = 0
-	s.llmReasoningMs = 0
-	s.chunkIdx = 0
-	s.genStage = ""
-	s.genHistStart = -1
-	s.genFailed = false
-	s.toolRound = 0
-	s.turnSideEffects = nil
-	s.genLog = nil
-	s.sentSamples = 0
-	s.ackedGen = 0
-	s.ackedSamples = 0
-	s.wordSpans = nil
-	s.speculativeHit = false
-	s.speculativeSavedMs = 0
-	s.fillerPlayed = false
-	s.ttsAudioSeen = false
-	s.committedWithPendingASR = false
-	s.committedFinalPrefix = ""
 	s.stopFillerTimerLocked()
+	s.genState = newGenState(s.chunkCfg)
 }
 
 // stripEndCallMarkerLocked removes EndCallMarker and any hallucinated

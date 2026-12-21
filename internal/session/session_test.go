@@ -600,3 +600,52 @@ func TestTurnPredictorDefersTextReevalWhileInFlight(t *testing.T) {
 		t.Fatal("expected TurnCommitted after deferred text-only re-evaluation")
 	}
 }
+
+func TestTurnPredictorReevaluatesOnSameTextASRFinalAfterUnfinalizedPartial(t *testing.T) {
+	clk := clock.NewVirtual()
+	tl := telemetry.NewTimeline()
+	cfg := experiment.Default()
+	cfg.Endpoint.Arm = experiment.ArmDynamicProb
+	cfg.Endpoint.TTriggerMs = 128
+	cfg.Endpoint.WMinMs = 200
+	cfg.Endpoint.WMaxMs = 1200
+	cfg.Endpoint.FixedSilenceMs = 750
+
+	pred := &manualTurnPredictor{}
+	policy := arbiter.NewDynamicProb(arbiter.DynamicProbConfig{
+		FallbackSamples: clock.MsToSamples(int64(cfg.Endpoint.FixedSilenceMs)),
+		WMinSamples:     clock.MsToSamples(int64(cfg.Endpoint.WMinMs)),
+		WMaxSamples:     clock.MsToSamples(int64(cfg.Endpoint.WMaxMs)),
+		PHi:             cfg.Endpoint.PHi,
+		PLo:             cfg.Endpoint.PLo,
+	})
+	s := New(Deps{
+		ID: 1, Clock: clk, Cfg: cfg, Policy: policy,
+		ASR:       provider.NewNullASR(),
+		Predictor: pred,
+		LLM:       &provider.MockLLM{Clock: clk, FirstChunkIn: 5 * time.Millisecond, Reply: "ok"},
+		TTS:       &provider.MockTTS{Clock: clk, TTFB: 10 * time.Millisecond, ReplyDurMs: 500},
+		Rec:       tl,
+	})
+	s.Start(nil)
+	r := &rig{clk: clk, tl: tl, s: s, cfg: cfg}
+
+	// Initial PredictTurn runs while ASR only holds an unfinalized partial (TextEOU skipped on worker).
+	r.speechStart(0)
+	s.OnASR(provider.ASRResult{Text: "Hello there.", Final: false})
+	r.speechEnd(8000)
+	r.run(8000 + clock.MsToSamples(160))
+	if len(pred.reqs) != 1 || !pred.reqs[0].TextUnfinalized {
+		t.Fatalf("initial reqs = %+v, want 1 unfinalized req", pred.reqs)
+	}
+	pred.sinks[0](provider.TurnResult{EOUProb: 0.45, AudioProb: 0.45, TextProb: 0.0})
+
+	// ASR Final arrives with the EXACT same text -> must trigger a single finalized text-only re-eval.
+	s.OnASR(provider.ASRResult{Text: "Hello there.", Final: true, Confidence: 0.96})
+	if len(pred.reqs) != 2 {
+		t.Fatalf("expected finalized text re-eval for identical text after partial, got %d reqs", len(pred.reqs))
+	}
+	if pred.reqs[1].TextUnfinalized || !pred.reqs[1].HasCachedAudioProb || pred.reqs[1].CachedAudioProb != 0.45 {
+		t.Fatalf("finalized re-eval req = %+v, want TextUnfinalized=false HasCachedAudioProb=true CachedAudioProb=0.45", pred.reqs[1])
+	}
+}

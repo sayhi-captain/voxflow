@@ -171,6 +171,13 @@ func (s *Session) handleToolCalls(gen uint64, c provider.LLMChunk) {
 			sideEffect: td.SideEffect,
 			timeout:    s.resolveToolTimeoutLocked(td),
 		}
+		if td.SideEffect {
+			s.inFlightSideEffects = append(s.inFlightSideEffects, sideEffectAudit{
+				name:           execCall.Name,
+				idempotencyKey: execCall.IdempotencyKey,
+				outcome:        "dispatched",
+			})
+		}
 		s.emit(telemetry.ToolCallStarted, now, gen, 0, map[string]any{
 			"round":           round,
 			"tool_call_id":    execCall.ID,
@@ -255,19 +262,10 @@ func (s *Session) handleCancelledTool(req toolRoundReq, spec toolExecSpec, err e
 			slog.String("error", cancelErr.Error()),
 		)
 	}
-	if !spec.sideEffect {
-		return
-	}
-	// Preserve a compact audit note in conversation history so the LLM knows
-	// a state-mutating call was already dispatched before barge-in.
-	s.mu.Lock()
-	if !s.closed {
-		s.hist = append(s.hist, provider.Message{
-			Role:    "assistant",
-			Content: fmt.Sprintf("[note: side-effect tool %s (idempotency_key=%s) was already dispatched before user interrupted; verify status before retrying]", call.Name, call.IdempotencyKey),
-		})
-	}
-	s.mu.Unlock()
+	// Side-effect audit notes are recorded synchronously during turn rollback
+	// or barge-in (dropTurnHistoryLocked / interruptLocked) from
+	// inFlightSideEffects so a slow cancelled goroutine can never append out
+	// of order into a subsequent turn's history.
 }
 
 func formatToolExecResult(spec toolExecSpec, toolCtxErr error, out string, err error) toolExecResult {
@@ -313,6 +311,7 @@ func (s *Session) runToolRound(req toolRoundReq) {
 }
 
 func (s *Session) recordToolRoundLocked(req toolRoundReq, results []toolExecResult) {
+	s.inFlightSideEffects = nil
 	s.hist = append(s.hist, provider.Message{
 		Role:      "assistant",
 		Content:   req.assistantContent,

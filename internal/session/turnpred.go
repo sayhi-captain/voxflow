@@ -43,19 +43,12 @@ type turnPredDispatch struct {
 }
 
 func (s *Session) cancelPredictionLocked() {
+	seq := s.predSeq
 	if s.predCancel != nil {
 		s.predCancel()
-		s.predCancel = nil
-		s.predSeq++
+		seq++
 	}
-	s.predInFlight = false
-	s.predPendingTextReeval = false
-	s.hasPauseAudioProb = false
-	s.pauseAudioProb = 0
-	s.hasLastEOUProb = false
-	s.lastEOUProb = 0
-	s.lastPredText = ""
-	s.lastPartialReevalAt = 0
+	s.predState = predState{predSeq: seq}
 }
 
 func (s *Session) preparePredictionLocked() (turnPredDispatch, bool) {
@@ -85,6 +78,7 @@ func (s *Session) preparePredictionLocked() (turnPredDispatch, bool) {
 		textUnfinalized = false
 	}
 	s.lastPredText = userText
+	s.lastPredUnfinalized = textUnfinalized
 	req := provider.TurnRequest{
 		Tags:            state.Tags{Session: s.d.ID, TurnID: turn},
 		AgentText:       s.lastAgentText,
@@ -125,6 +119,7 @@ func (s *Session) prepareTextReevalLocked(cachedAudioProb float64) (turnPredDisp
 	userText := s.peekUserTextLocked()
 	s.lastPredText = userText
 	textUnfinalized := s.interim != ""
+	s.lastPredUnfinalized = textUnfinalized
 	asrConf := s.lastASRConfidence
 	if textUnfinalized {
 		asrConf = 0
@@ -261,7 +256,7 @@ func (s *Session) onTurnPrediction(turnID, seq uint64, res provider.TurnResult) 
 			)
 		}
 		if pendingReeval && s.m.State() == state.EvaluatingEOU && s.d.Predictor != nil {
-			if curText := s.peekUserTextLocked(); curText != "" && curText != s.lastPredText {
+			if curText := s.peekUserTextLocked(); curText != "" && (curText != s.lastPredText || (s.lastPredUnfinalized && s.interim == "")) {
 				predDisp, hasPred = s.preparePredictionLocked()
 			}
 		}
@@ -321,7 +316,7 @@ func (s *Session) onTurnPrediction(turnID, seq uint64, res provider.TurnResult) 
 		s.d.Log.LogAttrs(context.Background(), slog.LevelInfo, "turn_evaluated", attrs...)
 	}
 	if pendingReeval && s.d.Predictor != nil {
-		if curText := s.peekUserTextLocked(); curText != "" && curText != s.lastPredText {
+		if curText := s.peekUserTextLocked(); curText != "" && (curText != s.lastPredText || (s.lastPredUnfinalized && s.interim == "")) {
 			predDisp, hasPred = s.prepareTextReevalLocked(s.pauseAudioProb)
 		}
 	}

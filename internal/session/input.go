@@ -207,10 +207,11 @@ func (s *Session) OnASR(r provider.ASRResult) {
 				if r.Final {
 					// Streaming ASR finals frequently arrive 100-300 ms after acoustic
 					// speech end (after the initial PredictTurn ran on stale/partial
-					// text). If a prediction is still in flight, let it finish so we
-					// reuse its audio_prob without queueing behind it; otherwise run a
-					// fast text-only re-evaluation reusing the cached audio_prob.
-					if curText != s.lastPredText {
+					// text, where heavy TextEOU is skipped by default). If a prediction
+					// is still in flight, let it finish so we reuse its audio_prob
+					// without queueing behind it; otherwise run a single finalized
+					// text-only re-evaluation reusing the cached audio_prob.
+					if curText != s.lastPredText || s.lastPredUnfinalized {
 						if s.predInFlight {
 							s.predPendingTextReeval = true
 						} else if s.hasPauseAudioProb {

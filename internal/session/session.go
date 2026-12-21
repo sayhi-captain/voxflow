@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/arbiter"
-	"github.com/sayhi-captain/voxflow/internal/audio"
 	"github.com/sayhi-captain/voxflow/internal/chunker"
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/experiment"
@@ -191,6 +190,92 @@ type Stats struct {
 	DiscardedEmpty uint64
 }
 
+type predState struct {
+	predCancel            context.CancelFunc
+	predSeq               uint64
+	predInFlight          bool
+	predPendingTextReeval bool // new ASR final arrived while a prediction was in flight
+	hasPauseAudioProb     bool // acoustic EOU probability cached for the active pause
+	pauseAudioProb        float64
+	hasLastEOUProb        bool // latest fused EOU probability for the active pause
+	lastEOUProb           float64
+	lastPredText          string // user transcript sent in the last PredictTurn for this pause
+	lastPredUnfinalized   bool   // true when the last PredictTurn ran on an unfinalized partial
+	lastPartialReevalAt   int64  // sample clock of last partial-triggered text re-eval
+	partialGraceUntil     int64  // non-zero while holding CommitReady for pending ASRFinal
+	partialGraceSpeechEnd int64  // SpeechEndTs captured when the policy first decided to commit
+}
+
+type bargeState struct {
+	barge             *arbiter.BargeArbiter
+	adaptive          *arbiter.SessionAdapter
+	fadeOutMs         int
+	clientBufSamples  int64
+	bcCancel          context.CancelFunc
+	bcSeq             uint64
+	bargeFinals       []string
+	bargeInterim      string
+	bargeLastFinalEnd int64
+	bargeStartTs      int64
+}
+
+type genState struct {
+	gen                 uint64
+	genCtx              context.Context
+	genCancel           context.CancelFunc
+	genLog              *slog.Logger
+	genStage            string // "llm_headers", "llm_stream", "tool_call", or "tts"
+	genHistStart        int    // len(s.hist) before committing the active generation's user message (-1 = unset)
+	genFailed           bool   // true if provider failed after playback started (e.g. during filler)
+	toolRound           int
+	inFlightSideEffects []sideEffectAudit // side-effect tools currently executing in this generation
+	turnSideEffects     []sideEffectAudit // completed/timed-out side-effect tools preserved across rollback
+	route               clock.Timer
+	done                clock.Timer
+
+	speechEndTs      int64
+	commitTs         int64
+	routeTs          int64
+	llmTs            int64
+	firstChunkSentTs int64
+	firstAudioTs     int64
+	llmReasoningMs   float64
+	chunkIdx         int
+	llmSeen          bool
+	speechInThinking bool // VAD detected speech while Thinking; waits for ASR when RequireText
+
+	committedFinalPrefix    string // finalized prefix (carry + finals) before interim at commit time
+	committedWithPendingASR bool   // true if the active generation committed while ASR was still pending
+
+	// live streaming path
+	chunk          chunker.Chunker
+	reply          strings.Builder
+	markerBuf      string
+	endCallPending bool
+	ttsIn          provider.TTSInput
+	pcm            []int16
+	ttsDone        bool
+	firstFrame     bool
+	sentSamples    int64
+	ackedGen       uint64
+	ackedSamples   int64
+	wordSpans      []provider.WordTimestamp
+
+	// Phase 3 speculative prefetch & pre-cached PCM filler state
+	speculativeHit     bool
+	speculativeSavedMs float64
+	fillerTimer        clock.Timer
+	fillerPlayed       bool
+	ttsAudioSeen       bool
+}
+
+func newGenState(chunkCfg chunker.Config) genState {
+	return genState{
+		genHistStart: -1,
+		chunk:        chunker.New(chunkCfg),
+	}
+}
+
 type Session struct {
 	mu sync.Mutex
 	d  Deps
@@ -235,86 +320,18 @@ type Session struct {
 	lastFinalEndSamples int64
 	// userText is the committed turn's text, kept until the reply completes so
 	// a late continuation can merge it with what the user says next.
-	userText                string
-	committedFinalPrefix    string // finalized prefix (carry + finals) before interim at commit time
-	committedWithPendingASR bool   // true if the active generation committed while ASR was still pending
-	lastAgentText           string
-
-	// in-flight async TurnPredictor cancellation and generation for the active pause
-	predCancel            context.CancelFunc
-	predSeq               uint64
-	predInFlight          bool
-	predPendingTextReeval bool // new ASR final arrived while a prediction was in flight
-	hasPauseAudioProb     bool // acoustic EOU probability cached for the active pause
-	pauseAudioProb        float64
-	hasLastEOUProb        bool // latest fused EOU probability for the active pause
-	lastEOUProb           float64
-	lastPredText          string // user transcript sent in the last PredictTurn for this pause
-	lastPartialReevalAt   int64  // sample clock of last partial-triggered text re-eval
-	partialGraceUntil     int64  // non-zero while holding CommitReady for pending ASRFinal
-	partialGraceSpeechEnd int64  // SpeechEndTs captured when the policy first decided to commit
-
-	// Phase 2 barge-in arbiter and overlap state
-	barge             *arbiter.BargeArbiter
-	adaptive          *arbiter.SessionAdapter
-	fadeOutMs         int
-	clientBufSamples  int64
-	bcCancel          context.CancelFunc
-	bcSeq             uint64
-	bargeFinals       []string
-	bargeInterim      string
-	bargeLastFinalEnd int64
-	bargeStartTs      int64
-	sentSamples       int64
-	ackedGen          uint64
-	ackedSamples      int64
-	wordSpans         []provider.WordTimestamp
+	userText      string
+	lastAgentText string
 
 	hist []provider.Message
 
-	// agent side (one generation at a time)
-	gen             uint64
-	genCtx          context.Context
-	genCancel       context.CancelFunc
-	genLog          *slog.Logger
-	genStage        string // "llm_headers", "llm_stream", "tool_call", or "tts"
-	genHistStart    int    // len(s.hist) before committing the active generation's user message (-1 = unset)
-	genFailed       bool   // true if provider failed after playback started (e.g. during filler)
-	toolRound       int
-	turnSideEffects []sideEffectAudit // completed/timed-out side-effect tools preserved across rollback
-	route           clock.Timer
-	done            clock.Timer
+	// Phase 3 speculative prefetch state (spans EvaluatingEOU -> Thinking handoff)
+	prefetch    *prefetchState
+	prefetchSeq uint64
 
-	speechEndTs      int64
-	commitTs         int64
-	routeTs          int64
-	llmTs            int64
-	firstChunkSentTs int64
-	firstAudioTs     int64
-	llmReasoningMs   float64
-	chunkIdx         int
-	llmSeen          bool
-	speechInThinking bool // VAD detected speech while Thinking; waits for ASR when RequireText
-
-	// live streaming path
-	chunk          chunker.Chunker
-	reply          strings.Builder
-	markerBuf      string
-	endCallPending bool
-	ttsIn          provider.TTSInput
-	pcm            []int16
-	ttsDone        bool
-	firstFrame     bool
-	frame          [audio.Frame20ms]int16
-
-	// Phase 3 speculative prefetch & pre-cached PCM filler state
-	prefetch           *prefetchState
-	prefetchSeq        uint64
-	speculativeHit     bool
-	speculativeSavedMs float64
-	fillerTimer        clock.Timer
-	fillerPlayed       bool
-	ttsAudioSeen       bool
+	predState
+	bargeState
+	genState
 }
 
 // New builds a session. Call Start before feeding it.
@@ -351,10 +368,13 @@ func New(d Deps) *Session {
 		echoGuardSamples: clock.MsToSamples(int64(egMs)),
 		chunkCfg:         d.ChunkerCfg,
 		lang:             d.Language,
-		barge:            barge,
-		adaptive:         adaptive,
-		fadeOutMs:        10,
-		clientBufSamples: clock.MsToSamples(50),
+		bargeState: bargeState{
+			barge:            barge,
+			adaptive:         adaptive,
+			fadeOutMs:        10,
+			clientBufSamples: clock.MsToSamples(50),
+		},
+		genState: newGenState(d.ChunkerCfg),
 	}
 }
 
