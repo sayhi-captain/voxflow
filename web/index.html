@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -33,6 +33,11 @@
         <option value="de">Deutsch</option>
         <option value="ko">한국어</option>
       </select>
+      <div class="theme-toggle" id="themeToggle" role="group" aria-label="Theme mode">
+        <button type="button" class="theme-opt active" data-theme-mode="auto" data-i18n="themeAuto" title="Auto by local time (07:00–19:00 Light, Night Dark)">Auto</button>
+        <button type="button" class="theme-opt" data-theme-mode="light" data-i18n="themeLight" title="Light theme">Light</button>
+        <button type="button" class="theme-opt" data-theme-mode="dark" data-i18n="themeDark" title="Dark theme">Dark</button>
+      </div>
       <button type="button" id="uiLangToggle" class="lang-toggle" aria-label="Switch UI language" title="Switch UI language (English / 中文)">
         <span class="lang-opt" data-ui-lang="en">EN</span>
         <span class="lang-sep">/</span>
@@ -48,223 +53,99 @@
   </header>
 
   <main class="workspace">
-    <!-- Left: Real-time Streaming Conversation + Inline Call Milestones -->
-    <section class="card" aria-label="Live transcript">
-      <div class="card-header">
-        <span class="card-title" data-i18n="transcriptTitle">Live Conversation</span>
-        <span class="hint" id="transportHint" data-i18n="transportHintWebRTC">WebRTC AEC3 active · Speakers or headphones · Preserved until refresh</span>
-      </div>
-      <div class="transcript-body" id="transcript">
-        <div class="empty-state" id="emptyState">
-          <strong data-i18n="emptyTitle">Ready to test full-duplex voice</strong>
-          <span data-i18n="emptyDesc">Click “Start call” to talk naturally. Pause mid-sentence, read numbers, say “uh-huh / okay”, or interrupt anytime — the right panel explains what the engine is doing in real time.</span>
-        </div>
-      </div>
-    </section>
-
-    <!-- Right: Human-Readable Engine Brain + Story Timeline + Expandable Pro Details -->
-    <aside class="side-panel" aria-label="Voice activity and turn detection">
-      <!-- 1. Hero: Plain-language Live Engine Brain & 5-Step Pipeline -->
-      <section class="card brain-card" id="brainCard" data-stage="idle">
-        <div class="card-header">
-          <span class="card-title" data-i18n="brainCardTitle">What the Engine Is Doing · Live Brain</span>
-          <span class="stage-badge" id="stageBadge" data-stage="idle" data-i18n="stageIdleBadge">IDLE</span>
-        </div>
-        <div class="brain-body">
-          <div class="brain-headline">
-            <span class="brain-pulse" id="brainPulse"></span>
-            <div class="brain-copy">
-              <div class="brain-title" id="brainTitle" data-i18n="stageIdleTitle">Waiting for a call</div>
-              <div class="brain-sub" id="brainSub" data-i18n="stageIdleSub">Start a call to see in plain language whether the engine is listening, checking if you finished speaking, handling an interruption, or preparing to hang up.</div>
-            </div>
+    <!-- Left Primary Stage: Live Animated Backend Architecture + Acoustic Replay Bar -->
+    <section class="stage-panel" aria-label="Live backend architecture and acoustic replay">
+      <section class="card arch-card" id="archCard" data-stage="idle">
+        <div class="card-header arch-header">
+          <div class="arch-header-left">
+            <span class="card-title" data-i18n="archTitle">Backend Architecture · Live Flow</span>
+            <span class="stage-badge" id="stageBadge" data-stage="idle" data-i18n="stageIdleBadge">IDLE</span>
           </div>
-
-          <!-- 5-Step Visual Call Loop -->
-          <ol class="pipeline-stepper" id="pipelineStepper" aria-label="Call pipeline stages">
-            <li class="step" data-step="listen">
-              <span class="step-dot"></span>
-              <span class="step-label" data-i18n="stepListen">Listen</span>
-              <span class="step-tech">VAD / ASR</span>
-            </li>
-            <li class="step" data-step="eou">
-              <span class="step-dot"></span>
-              <span class="step-label" data-i18n="stepEou">Turn End</span>
-              <span class="step-tech">EOU</span>
-            </li>
-            <li class="step" data-step="think">
-              <span class="step-dot"></span>
-              <span class="step-label" data-i18n="stepThink">Think</span>
-              <span class="step-tech">LLM</span>
-            </li>
-            <li class="step" data-step="speak">
-              <span class="step-dot"></span>
-              <span class="step-label" data-i18n="stepSpeak">Speak</span>
-              <span class="step-tech">TTS</span>
-            </li>
-            <li class="step" data-step="control">
-              <span class="step-dot"></span>
-              <span class="step-label" data-i18n="stepControl">Barge / End</span>
-              <span class="step-tech">Barge / End</span>
-            </li>
-          </ol>
-
-          <!-- 3 Plain-Language Focus Pills -->
-          <div class="focus-grid">
-            <div class="focus-chip" id="chipEou">
-              <span class="focus-k" data-i18n="focusEouLabel">Turn-End Check</span>
-              <span class="focus-v" id="summaryEou" data-i18n="focusEouIdle">Waiting for speech</span>
-            </div>
-            <div class="focus-chip" id="chipBarge">
-              <span class="focus-k" data-i18n="focusBargeLabel">Barge-in Watch</span>
-              <span class="focus-v" id="summaryBarge" data-i18n="focusBargeIdle">Not speaking</span>
-            </div>
-            <div class="focus-chip" id="chipHangup">
-              <span class="focus-k" data-i18n="focusHangupLabel">Hangup Check</span>
-              <span class="focus-v" id="summaryHangup" data-i18n="focusHangupNormal">Normal call</span>
-            </div>
+          <div class="turn-lat-strip" aria-label="Turn latency breakdown">
+            <span class="lat-pill"><em>S1</em><strong id="latS1">—</strong></span>
+            <span class="lat-pill"><em>S4</em><strong id="latS4">—</strong></span>
+            <span class="lat-pill"><em>S5</em><strong id="latS5">—</strong></span>
+            <span class="lat-pill accent"><em>E2E</em><strong id="latE2E">—</strong></span>
           </div>
+        </div>
+
+        <div class="arch-stage-body">
+          <div class="arch-canvas-host" id="archSvgHost"></div>
+
+          <!-- Overlay Pipeline Moment Inspector (click outside or press Esc to close) -->
+          <div class="inspector-sheet collapsed" id="inspectorSheet" aria-label="Backend module inspector">
+            <div class="inspector-head">
+              <div class="inspector-head-title">
+                <span data-i18n="inspectorTitle">Backend Module Inspector</span>
+                <span class="pill" id="inspectorTsPill">00:00.0</span>
+              </div>
+              <button type="button" class="inspector-close" id="inspectorCloseBtn" data-i18n="inspectorClose">Close ✕</button>
+            </div>
+            <div id="heroDecisionHost"></div>
+            <div class="module-grid" id="moduleGrid"></div>
+          </div>
+        </div>
+
+        <!-- 2-Tier Live / Replay HUD Panel -->
+        <div class="hud-panel" id="hudPanel">
+          <div class="hud-ticker" id="hudTicker">
+            <span class="hud-ts" id="hudTime">00:00.0</span>
+            <span class="tag" id="hudTag" data-i18n="stageIdleBadge">IDLE</span>
+            <span class="hud-text" id="hudText" data-i18n="hudIdle">Start a call to watch real-time backend pipeline orchestration, latency, and barge-in control.</span>
+            <button type="button" class="inspector-toggle-btn" id="inspectorToggleBtn" aria-expanded="false">
+              <span data-i18n="inspectorToggle">Details</span>
+              <span id="inspectorArrow" aria-hidden="true">▴</span>
+            </button>
+          </div>
+          <div class="hud-micro-strip" id="hudMicroStrip" aria-label="Active backend module metrics" hidden></div>
         </div>
       </section>
 
-      <!-- 2. Real-time Acoustic Waveform -->
       <section class="card wave-card">
-        <div class="card-header">
-          <span class="card-title" data-i18n="waveTitle">Live Acoustic Monitor</span>
+        <div class="card-header wave-header">
+          <div class="wave-header-left">
+            <span class="card-title" data-i18n="waveTitle">Live Acoustic Monitor</span>
+            <div class="legend-items">
+              <span><i class="legend-dot" style="background:#10b981"></i><span data-i18n="waveUserMic">Your Mic</span></span>
+              <span><i class="legend-dot" style="background:#a78bfa"></i><span data-i18n="waveAgentTts">AI Voice (TTS)</span></span>
+              <span class="legend-playhead"><i class="legend-dot" style="background:#22d3ee"></i><span data-i18n="waveCenterHead">Center Playhead</span></span>
+            </div>
+          </div>
           <span class="hint" id="waveMarker" data-i18n="waveWaiting">Waiting for audio</span>
         </div>
         <div class="wave-wrap">
           <canvas id="waveCanvas" class="wave-canvas"></canvas>
           <div class="scrub-row">
+            <button type="button" id="replayPlay" class="replay-btn" disabled>
+              <span class="replay-icon" id="replayIcon">▶</span>
+              <span id="replayLabel" data-i18n="btnPlay">Play</span>
+            </button>
+            <button type="button" id="prevEventBtn" class="step-btn" disabled data-i18n="btnPrevEvent" title="Previous decision event">◀ Prev</button>
+            <button type="button" id="nextEventBtn" class="step-btn" disabled data-i18n="btnNextEvent" title="Next decision event">Next ▶</button>
+            <button type="button" id="replaySpeed" class="replay-speed-btn" disabled title="Toggle replay speed (1x / 0.5x)">1×</button>
             <input type="range" id="waveScrub" class="wave-scrub" min="0" max="0" value="0" step="1" aria-label="Waveform timeline scrubber" disabled>
-            <span class="scrub-time" id="scrubTime">00:00.0</span>
-          </div>
-          <div class="wave-legend">
-            <div class="legend-items">
-              <span><i class="legend-dot" style="background:#10b981"></i><span data-i18n="waveUserMic">Your Mic</span></span>
-              <span><i class="legend-dot" style="background:#a78bfa"></i><span data-i18n="waveAgentTts">AI Voice (TTS)</span></span>
-            </div>
-            <span class="hint" data-i18n="waveScrubHint">Drag slider to inspect any moment</span>
+            <span class="scrub-time" id="scrubTime">00:00.0 / 00:00.0</span>
           </div>
         </div>
       </section>
+    </section>
 
-      <!-- 3. Human-Readable Call Process Storyline (Click any entry to expand technical details) -->
-      <section class="card trace-card" aria-label="Call process storyline">
+    <!-- Right Column: Streaming Conversation + Collapsible Raw Events -->
+    <aside class="chat-panel" aria-label="Live conversation and raw events">
+      <section class="card transcript-card" aria-label="Live transcript">
         <div class="card-header">
-          <span class="card-title" data-i18n="storyTitle">Call Process · Engine Decision Storyline</span>
-          <span class="pill" id="traceCount">0</span>
+          <span class="card-title" data-i18n="transcriptTitle">Live Conversation</span>
+          <span class="hint" id="transportHint" data-i18n="transportHintWebRTC">WebRTC AEC3 active · Speakers or headphones · Preserved until refresh</span>
         </div>
-        <div class="trace-list" id="traceList">
-          <div class="trace-empty" id="traceEmpty" data-i18n="storyEmpty">Every decision (turn-end check, speculative prefetch, backchannel vs. barge-in, auto-hangup) will appear here. Click any entry to expand technical details and jump to the waveform.</div>
+        <div class="transcript-body" id="transcript">
+          <div class="empty-state" id="emptyState">
+            <strong data-i18n="emptyTitle">Ready to test full-duplex voice</strong>
+            <span data-i18n="emptyDesc">Click “Start call” to talk naturally. Pause mid-sentence, read numbers, say “uh-huh / okay”, or interrupt anytime.</span>
+          </div>
         </div>
       </section>
 
-      <!-- 4. Progressive Disclosure: Detailed Technical Telemetry (Collapsed by Default) -->
-      <details class="tech-drawer" id="techDrawer">
-        <summary>
-          <span class="drawer-title">
-            <span class="drawer-chevron" aria-hidden="true">▸</span>
-            <span data-i18n="techDrawerTitle">Technical Metrics &amp; Detectors (EOU / VAD / Latency)</span>
-          </span>
-          <span class="pill" id="techSummary">EOU — · E2E —</span>
-        </summary>
-        <div class="signals-body">
-          <div class="tech-subbar">
-            <span class="hint" data-i18n="techSubHint">Click header to collapse · Live arbitration signals</span>
-            <span class="hint" id="windowSummary">Window: —</span>
-          </div>
-
-          <!-- Silence wait countdown bar (client-side 60fps, 0 server load) -->
-          <div class="meter-block">
-            <div class="meter-row">
-              <span class="meter-label" data-i18n="meterSilenceLabel">Endpoint Silence Wait</span>
-              <span class="meter-val" id="silenceVal">0 / — ms</span>
-            </div>
-            <div class="bar-track">
-              <div class="bar-fill" id="silenceBar"></div>
-            </div>
-          </div>
-
-          <!-- Smart Turn EOU probability gauge -->
-          <div class="meter-block" id="eouBlock">
-            <div class="meter-row">
-              <span class="meter-label" data-i18n="meterEouLabel">EOU Probability (Smart Turn)</span>
-              <span class="meter-val" id="eouVal">—</span>
-            </div>
-            <div class="bar-track">
-              <div class="bar-tick" id="tickPLo" hidden title="p_lo"></div>
-              <div class="bar-tick" id="tickPHi" hidden title="p_hi"></div>
-              <div class="bar-fill eou" id="eouBar"></div>
-            </div>
-          </div>
-
-          <!-- Live detector status cards (retained after call end) -->
-          <div class="detector-grid">
-            <div class="detector" id="detVad">
-              <div class="detector-head">
-                <span class="detector-name" data-i18n="detVadName">VAD Voice Activity</span>
-                <span class="detector-dot"></span>
-              </div>
-              <div class="detector-state" id="detVadText">Idle</div>
-            </div>
-
-            <div class="detector" id="detHesitation">
-              <div class="detector-head">
-                <span class="detector-name" data-i18n="detHesitationName">Hesitation Cues</span>
-                <span class="detector-dot"></span>
-              </div>
-              <div class="detector-state" id="detHesitationText">—</div>
-            </div>
-
-            <div class="detector" id="detTerminal">
-              <div class="detector-head">
-                <span class="detector-name" data-i18n="detTerminalName">Farewell Cues</span>
-                <span class="detector-dot"></span>
-              </div>
-              <div class="detector-state" id="detTerminalText">—</div>
-            </div>
-
-            <div class="detector" id="detDigit">
-              <div class="detector-head">
-                <span class="detector-name" data-i18n="detDigitName">Digit Dictation</span>
-                <span class="detector-dot"></span>
-              </div>
-              <div class="detector-state" id="detDigitText">—</div>
-            </div>
-
-            <div class="detector wide" id="detControl">
-              <div class="detector-head">
-                <span class="detector-name" data-i18n="detControlName">Session Control · Barge-in / Continuation / Hangup</span>
-                <span class="detector-dot"></span>
-              </div>
-              <div class="detector-state" id="detControlText">Normal flow</div>
-            </div>
-          </div>
-
-          <!-- Last Turn 5-Stage Latency -->
-          <div class="latency-grid" aria-label="Last turn latency">
-            <div class="lat-box">
-              <span class="lat-k" data-i18n="latS1">S1 EOU</span>
-              <span class="lat-v" id="latS1">—</span>
-            </div>
-            <div class="lat-box">
-              <span class="lat-k" data-i18n="latS4">S4 LLM</span>
-              <span class="lat-v" id="latS4">—</span>
-            </div>
-            <div class="lat-box">
-              <span class="lat-k" data-i18n="latS5">S5 TTS</span>
-              <span class="lat-v" id="latS5">—</span>
-            </div>
-            <div class="lat-box">
-              <span class="lat-k" data-i18n="latE2E">E2E</span>
-              <span class="lat-v" id="latE2E">—</span>
-            </div>
-          </div>
-        </div>
-      </details>
-
-      <!-- 5. Collapsible Raw Event Timeline (Developer Debug) -->
-      <details class="debug-drawer">
+      <details class="debug-drawer" id="debugDrawer">
         <summary>
           <span class="drawer-title">
             <span class="drawer-chevron" aria-hidden="true">▸</span>

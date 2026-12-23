@@ -1,5 +1,5 @@
 // Persistent acoustic monitor: 25 Hz waveform envelope history, event markers,
-// timeline scrubber, and live oscilloscope overlay.
+// live right-anchored oscilloscope, and centered-playhead DAW replay scrubber.
 
 const SAMPLE_STEP_MS = 40; // 25 Hz envelope history (~1500 samples/min)
 const WINDOW_BARS = 96;    // ~3.84 s visible on canvas at once
@@ -22,16 +22,64 @@ function sampleRMS(analyser, buf) {
   return Math.min(1, Math.sqrt(sum / buf.length) * 3.4);
 }
 
-function stageColor(stage) {
-  switch (stage) {
-    case "speaking": return "#10b981";
-    case "evaluating": return "#f59e0b";
-    case "barge_pending": return "#fb7185";
-    case "thinking": return "#a78bfa";
-    case "agent": return "#38bdf8";
-    case "listening": return "#22d3ee";
-    default: return "#475569";
+function getWavePalette() {
+  const light = typeof document !== "undefined" && document.documentElement.dataset.theme === "light";
+  if (light) {
+    return {
+      light: true,
+      baseline: "rgba(15, 23, 42, 0.14)",
+      gridLine: "rgba(15, 23, 42, 0.08)",
+      gridText: "rgba(71, 85, 105, 0.76)",
+      pastTint: "rgba(8, 145, 178, 0.08)",
+      playhead: "#0891b2",
+      playheadGlow: "rgba(8, 145, 178, 0.28)",
+      playheadBand: "rgba(8, 145, 178, 0.1)",
+      pillBg: "#ffffff",
+      pillText: "#0891b2",
+      markerText: "#ffffff",
+      agentBar: "#7c3aed",
+      scopeAgent: "rgba(124, 58, 237, 0.78)",
+      scopeMic: "rgba(15, 23, 42, 0.45)",
+      stages: {
+        speaking: "#059669",
+        evaluating: "#d97706",
+        barge_pending: "#e11d48",
+        thinking: "#7c3aed",
+        agent: "#0284c7",
+        listening: "#0891b2",
+        idle: "#64748b",
+      },
+    };
   }
+  return {
+    light: false,
+    baseline: "rgba(148, 163, 184, 0.16)",
+    gridLine: "rgba(148, 163, 184, 0.11)",
+    gridText: "rgba(148, 163, 184, 0.48)",
+    pastTint: "rgba(34, 211, 238, 0.07)",
+    playhead: "#22d3ee",
+    playheadGlow: "rgba(34, 211, 238, 0.85)",
+    playheadBand: "rgba(34, 211, 238, 0.16)",
+    pillBg: "#070a10",
+    pillText: "#22d3ee",
+    markerText: "#070a10",
+    agentBar: "#a78bfa",
+    scopeAgent: "rgba(196, 181, 253, 0.85)",
+    scopeMic: "rgba(226, 232, 240, 0.5)",
+    stages: {
+      speaking: "#10b981",
+      evaluating: "#f59e0b",
+      barge_pending: "#fb7185",
+      thinking: "#a78bfa",
+      agent: "#38bdf8",
+      listening: "#22d3ee",
+      idle: "#475569",
+    },
+  };
+}
+
+function stageColor(stage, pal) {
+  return pal.stages[stage] || pal.stages.idle;
 }
 
 export class WaveformMonitor {
@@ -56,6 +104,10 @@ export class WaveformMonitor {
     this.lastSamplePerf = 0;
     this.rafId = 0;
 
+    this._dragging = false;
+    this._dragStartX = 0;
+    this._dragStartMs = 0;
+
     this._onResize = () => this.resize();
     window.addEventListener("resize", this._onResize);
     this.resize();
@@ -74,7 +126,43 @@ export class WaveformMonitor {
       }
     });
 
-    this.canvas.addEventListener("click", (ev) => this._handleCanvasClick(ev));
+    this._bindCanvasPointerEvents();
+  }
+
+  _bindCanvasPointerEvents() {
+    this.canvas.addEventListener("pointerdown", (ev) => {
+      if (!this.history.length) return;
+      this._dragging = true;
+      this._dragStartX = ev.clientX;
+      this._dragStartMs = this._activeCursorMs();
+      this.canvas.setPointerCapture(ev.pointerId);
+    });
+
+    this.canvas.addEventListener("pointermove", (ev) => {
+      if (!this._dragging || !this.history.length) return;
+      const dx = ev.clientX - this._dragStartX;
+      if (Math.abs(dx) < 3) return;
+      const rect = this.canvas.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const { pxPerMs } = this._centeredMetrics(rect.width);
+      const total = this.getTotalDurationMs();
+      const targetMs = Math.max(0, Math.min(total, this._dragStartMs - dx / pxPerMs));
+      this.setPlaybackTime(targetMs);
+      if (this.onSelectTime) this.onSelectTime(targetMs, null);
+    });
+
+    this.canvas.addEventListener("pointerup", (ev) => {
+      if (!this._dragging) return;
+      this._dragging = false;
+      const moved = Math.abs(ev.clientX - this._dragStartX);
+      if (moved < 5) {
+        this._handleCanvasClick(ev);
+      }
+    });
+
+    this.canvas.addEventListener("pointercancel", () => {
+      this._dragging = false;
+    });
   }
 
   start() {
@@ -104,12 +192,18 @@ export class WaveformMonitor {
     this.followLive = Boolean(follow);
     if (this.followLive) {
       this.selectedMs = null;
+    } else if (this.selectedMs === null && this.history.length) {
+      this.selectedMs = this.history[this.history.length - 1].tMs;
     }
     this.syncScrubber();
   }
 
   setSelectedTime(tMs) {
     this.selectedMs = typeof tMs === "number" ? tMs : null;
+    if (this.selectedMs !== null && this.history.length) {
+      this.viewEndIdx = this._indexForTime(this.selectedMs);
+      this.syncScrubber();
+    }
   }
 
   currentTimelineMs() {
@@ -118,6 +212,23 @@ export class WaveformMonitor {
       return this.history.length ? this.history[this.history.length - 1].tMs : 0;
     }
     return this.timelineBaseMs + Math.max(0, performance.now() - snap.callStartedAt);
+  }
+
+  _activeCursorMs() {
+    if (typeof this.selectedMs === "number") return this.selectedMs;
+    return this.history.length ? this.history[this.history.length - 1].tMs : 0;
+  }
+
+  _indexForTime(tMs) {
+    if (!this.history.length) return 0;
+    let lo = 0;
+    let hi = this.history.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.history[mid].tMs < tMs) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   }
 
   syncScrubber() {
@@ -132,28 +243,28 @@ export class WaveformMonitor {
       this.viewEndIdx = Math.min(this.viewEndIdx, maxIdx);
       this.scrubEl.value = String(this.viewEndIdx);
     }
-    const curMs = this.history.length ? this.history[this.viewEndIdx].tMs : 0;
+    const curMs = this.followLive
+      ? (this.history.length ? this.history[maxIdx].tMs : 0)
+      : this._activeCursorMs();
     const totalMs = this.history.length ? this.history[maxIdx].tMs : 0;
     this.scrubTimeEl.textContent = `${formatTimelineMs(curMs)} / ${formatTimelineMs(totalMs)}`;
   }
 
-  jumpTo(tMs) {
+  getTotalDurationMs() {
+    return this.history.length ? this.history[this.history.length - 1].tMs : 0;
+  }
+
+  setPlaybackTime(tMs) {
     if (!this.history.length) return;
-    let best = this.history.length - 1;
-    for (let i = 0; i < this.history.length; i++) {
-      if (this.history[i].tMs >= tMs) {
-        best = i;
-        break;
-      }
-    }
-    const maxIdx = this.history.length - 1;
-    this.viewEndIdx = Math.min(
-      maxIdx,
-      Math.max(Math.min(WINDOW_BARS - 1, maxIdx), best + Math.floor(WINDOW_BARS * 0.25))
-    );
-    this.selectedMs = tMs;
+    const clamped = Math.max(0, Math.min(this.getTotalDurationMs(), tMs));
+    this.selectedMs = clamped;
+    this.viewEndIdx = this._indexForTime(clamped);
     this.followLive = false;
     this.syncScrubber();
+  }
+
+  jumpTo(tMs) {
+    this.setPlaybackTime(tMs);
   }
 
   recordMarker(short, color, label, traceId = null) {
@@ -162,7 +273,15 @@ export class WaveformMonitor {
     return tMs;
   }
 
-  _layout(w) {
+  _centeredMetrics(w) {
+    const padX = 8;
+    const gap = 2;
+    const barW = Math.max(2, (w - padX * 2 - (WINDOW_BARS - 1) * gap) / WINDOW_BARS);
+    const pxPerMs = (barW + gap) / SAMPLE_STEP_MS;
+    return { padX, gap, barW, pxPerMs };
+  }
+
+  _liveLayout(w) {
     const padX = 10;
     const gap = 2;
     const barW = Math.max(2, (w - padX * 2 - (WINDOW_BARS - 1) * gap) / WINDOW_BARS);
@@ -171,63 +290,50 @@ export class WaveformMonitor {
     return { padX, gap, barW, startIdx, endIdx };
   }
 
-  _xForTime(tMs, padX, gap, barW, startIdx, endIdx) {
-    const firstValidIdx = Math.max(0, startIdx);
-    if (endIdx < firstValidIdx) return null;
-    let slot = WINDOW_BARS - 1;
-    for (let s = firstValidIdx; s <= endIdx; s++) {
-      if (this.history[s].tMs >= tMs) {
-        slot = s - startIdx;
-        break;
-      }
-    }
-    return padX + slot * (barW + gap) + barW * 0.5;
-  }
-
   _handleCanvasClick(ev) {
     if (!this.history.length) return;
     const rect = this.canvas.getBoundingClientRect();
     if (rect.width <= 0) return;
     const clickX = ev.clientX - rect.left;
-    const { padX, gap, barW, startIdx, endIdx } = this._layout(rect.width);
-    if (endIdx < 0) return;
-    const firstValidIdx = Math.max(0, startIdx);
-    const minT = this.history[firstValidIdx].tMs;
-    const maxT = this.history[endIdx].tMs;
-
-    // 1. Prefer snapping to a visible decision marker if clicked nearby.
-    let bestMarker = null;
-    let bestDist = 18;
-    for (let i = 0; i < this.markers.length; i++) {
-      const mk = this.markers[i];
-      if (mk.tMs < minT || mk.tMs > maxT + SAMPLE_STEP_MS) continue;
-      const mx = this._xForTime(mk.tMs, padX, gap, barW, startIdx, endIdx);
-      if (mx === null) continue;
-      const dist = Math.abs(mx - clickX);
-      if (dist <= bestDist) {
-        bestDist = dist;
-        bestMarker = mk;
-      }
-    }
+    const total = this.getTotalDurationMs();
 
     let targetMs;
-    if (bestMarker) {
-      targetMs = bestMarker.tMs;
+    let bestMarker = null;
+
+    if (!this.followLive) {
+      const { pxPerMs } = this._centeredMetrics(rect.width);
+      const centerX = rect.width * 0.5;
+      const curMs = this._activeCursorMs();
+      let bestDist = 18;
+      for (const mk of this.markers) {
+        const mx = centerX + (mk.tMs - curMs) * pxPerMs;
+        if (mx < -20 || mx > rect.width + 20) continue;
+        const dist = Math.abs(mx - clickX);
+        if (dist <= bestDist) {
+          bestDist = dist;
+          bestMarker = mk;
+        }
+      }
+      targetMs = bestMarker
+        ? bestMarker.tMs
+        : Math.max(0, Math.min(total, curMs + (clickX - centerX) / pxPerMs));
     } else {
+      const { padX, gap, barW, startIdx, endIdx } = this._liveLayout(rect.width);
+      if (endIdx < 0) return;
+      const firstValidIdx = Math.max(0, startIdx);
       const slot = Math.round((clickX - padX - barW * 0.5) / (barW + gap));
       const idx = Math.max(firstValidIdx, Math.min(endIdx, startIdx + slot));
       targetMs = this.history[idx].tMs;
     }
 
-    this.selectedMs = targetMs;
-    this.followLive = false;
-    this.syncScrubber();
+    this.setPlaybackTime(targetMs);
     if (this.onSelectTime) {
       this.onSelectTime(targetMs, bestMarker);
     }
   }
 
   _updateSilenceBar(snap) {
+    if (!this.silenceBarEl || !this.silenceValEl) return;
     if (!snap.live || snap.stage !== "evaluating" || snap.speechEndedAt <= 0) return;
     const elapsed = Math.max(0, Math.round(performance.now() - snap.speechEndedAt));
     const target = Math.max(1, Math.round(snap.targetWindowMs || 500));
@@ -237,8 +343,8 @@ export class WaveformMonitor {
     this.silenceValEl.textContent = `${elapsed} / ${target} ms`;
   }
 
-  _drawBars(w, h, midY, padX, gap, barW, startIdx) {
-    const maxAmp = h * 0.34;
+  _drawLiveBars(w, h, midY, padX, gap, barW, startIdx, pal) {
+    const maxAmp = h * 0.32;
     const c2d = this.c2d;
     for (let slot = 0; slot < WINDOW_BARS; slot++) {
       const idx = startIdx + slot;
@@ -248,12 +354,12 @@ export class WaveformMonitor {
       const uH = Math.max(2, s.u * maxAmp);
       const aH = s.a * maxAmp;
 
-      c2d.fillStyle = stageColor(s.stage === "agent" ? "idle" : s.stage);
+      c2d.fillStyle = stageColor(s.stage === "agent" ? "idle" : s.stage, pal);
       c2d.globalAlpha = s.stage === "agent" ? 0.28 : 0.86;
       c2d.fillRect(x, midY - uH, barW, uH * 2);
 
       if (aH > 1.5) {
-        c2d.fillStyle = "#a78bfa";
+        c2d.fillStyle = pal.agentBar;
         c2d.globalAlpha = 0.88;
         c2d.fillRect(x, midY - aH, barW, aH * 2);
       }
@@ -261,7 +367,7 @@ export class WaveformMonitor {
     c2d.globalAlpha = 1;
   }
 
-  _drawMarkers(w, h, padX, gap, barW, startIdx, endIdx) {
+  _drawLiveMarkers(w, h, padX, gap, barW, startIdx, endIdx, pal) {
     if (endIdx < 0 || !this.markers.length) return;
     const c2d = this.c2d;
     const firstValidIdx = Math.max(0, startIdx);
@@ -270,8 +376,7 @@ export class WaveformMonitor {
     let lastLabelX = -100;
 
     c2d.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
-    for (let i = 0; i < this.markers.length; i++) {
-      const mk = this.markers[i];
+    for (const mk of this.markers) {
       if (mk.tMs < minT || mk.tMs > maxT + SAMPLE_STEP_MS) continue;
       let slot = WINDOW_BARS - 1;
       for (let s = firstValidIdx; s <= endIdx; s++) {
@@ -295,7 +400,7 @@ export class WaveformMonitor {
         const bx = Math.max(4, Math.min(w - tw - 4, x - tw * 0.5));
         c2d.fillStyle = mk.color;
         c2d.fillRect(bx, 3, tw, 14);
-        c2d.fillStyle = "#0b0f17";
+        c2d.fillStyle = pal.markerText;
         c2d.fillText(mk.short, bx + 4, 13);
         lastLabelX = bx + tw;
       }
@@ -303,41 +408,159 @@ export class WaveformMonitor {
     c2d.globalAlpha = 1;
   }
 
-  _drawSelection(w, h, padX, gap, barW, startIdx, endIdx) {
-    if (this.selectedMs === null || endIdx < 0) return;
-    const firstValidIdx = Math.max(0, startIdx);
-    const minT = this.history[firstValidIdx].tMs;
-    const maxT = this.history[endIdx].tMs;
-    if (this.selectedMs < minT - SAMPLE_STEP_MS || this.selectedMs > maxT + SAMPLE_STEP_MS) return;
-    const x = this._xForTime(this.selectedMs, padX, gap, barW, startIdx, endIdx);
-    if (x === null) return;
+  _drawCenteredReplay(w, h, midY, pal) {
+    const c2d = this.c2d;
+    const centerX = w * 0.5;
+    const cursorMs = this._activeCursorMs();
+    const { barW, pxPerMs } = this._centeredMetrics(w);
+    const maxAmp = h * 0.29;
 
+    // Subtle past backdrop tint on the left half
+    const pastGrad = c2d.createLinearGradient(0, 0, centerX, 0);
+    pastGrad.addColorStop(0, "rgba(0, 0, 0, 0)");
+    pastGrad.addColorStop(1, pal.pastTint);
+    c2d.fillStyle = pastGrad;
+    c2d.fillRect(0, 0, centerX, h);
+
+    // Scrolling 1-second time grid ticks
+    const halfSpanMs = (w * 0.5) / pxPerMs;
+    const totalMs = this.getTotalDurationMs();
+    const firstSec = Math.max(0, Math.floor((cursorMs - halfSpanMs) / 1000));
+    const lastSec = Math.min(Math.ceil(totalMs / 1000), Math.ceil((cursorMs + halfSpanMs) / 1000));
+    c2d.font = "500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    for (let sec = firstSec; sec <= lastSec; sec++) {
+      const tx = centerX + (sec * 1000 - cursorMs) * pxPerMs;
+      c2d.strokeStyle = pal.gridLine;
+      c2d.lineWidth = 1;
+      c2d.beginPath();
+      c2d.moveTo(tx, 20);
+      c2d.lineTo(tx, h - 15);
+      c2d.stroke();
+      c2d.fillStyle = pal.gridText;
+      const label = `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
+      c2d.fillText(label, tx + 3, h - 4);
+    }
+
+    // Bars: past (<= cursorMs) vivid, future (> cursorMs) dimmed look-ahead
+    for (let i = 0; i < this.history.length; i++) {
+      const s = this.history[i];
+      const x = centerX + (s.tMs - cursorMs) * pxPerMs - barW * 0.5;
+      if (x + barW < 0 || x > w) continue;
+
+      const isFuture = s.tMs > cursorMs;
+      const uH = Math.max(2, s.u * maxAmp);
+      const aH = s.a * maxAmp;
+
+      c2d.fillStyle = stageColor(s.stage === "agent" ? "idle" : s.stage, pal);
+      const uBase = s.stage === "agent" ? 0.25 : 0.88;
+      c2d.globalAlpha = isFuture ? uBase * 0.42 : uBase;
+      c2d.fillRect(x, midY - uH, barW, uH * 2);
+
+      if (aH > 1.5) {
+        c2d.fillStyle = pal.agentBar;
+        c2d.globalAlpha = isFuture ? 0.38 : 0.9;
+        c2d.fillRect(x, midY - aH, barW, aH * 2);
+      }
+    }
+    c2d.globalAlpha = 1;
+
+    // Event markers gliding across top track
+    let lastLabelRight = -100;
+    c2d.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    for (const mk of this.markers) {
+      const x = centerX + (mk.tMs - cursorMs) * pxPerMs;
+      if (x < -30 || x > w + 30) continue;
+      const isFuture = mk.tMs > cursorMs;
+      const isAtHead = Math.abs(mk.tMs - cursorMs) < 160;
+      c2d.strokeStyle = mk.color;
+      c2d.globalAlpha = isAtHead ? 0.95 : (isFuture ? 0.32 : 0.62);
+      c2d.lineWidth = isAtHead ? 1.8 : 1;
+      c2d.beginPath();
+      c2d.moveTo(x, 19);
+      c2d.lineTo(x, h - 16);
+      c2d.stroke();
+
+      const tw = c2d.measureText(mk.short).width + 10;
+      const bx = x - tw * 0.5;
+      if (bx > lastLabelRight + 4) {
+        c2d.globalAlpha = isAtHead ? 1.0 : (isFuture ? 0.52 : 0.94);
+        c2d.fillStyle = mk.color;
+        if (typeof c2d.roundRect === "function") {
+          c2d.beginPath();
+          c2d.roundRect(bx, 3, tw, 15, 4);
+          c2d.fill();
+        } else {
+          c2d.fillRect(bx, 3, tw, 15);
+        }
+        c2d.fillStyle = pal.markerText;
+        c2d.fillText(mk.short, bx + 5, 13.5);
+        lastLabelRight = bx + tw;
+      }
+    }
+    c2d.globalAlpha = 1;
+
+    this._drawCenterPlayhead(w, h, centerX, cursorMs, pal);
+  }
+
+  _drawCenterPlayhead(w, h, centerX, cursorMs, pal) {
     const c2d = this.c2d;
     c2d.save();
-    c2d.strokeStyle = "#22d3ee";
-    c2d.lineWidth = 2;
-    c2d.shadowColor = "rgba(34, 211, 238, 0.7)";
-    c2d.shadowBlur = 6;
+
+    const glowGrad = c2d.createLinearGradient(centerX - 18, 0, centerX + 18, 0);
+    glowGrad.addColorStop(0, "rgba(0, 0, 0, 0)");
+    glowGrad.addColorStop(0.5, pal.playheadBand);
+    glowGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
+    c2d.fillStyle = glowGrad;
+    c2d.fillRect(centerX - 18, 0, 36, h);
+
+    c2d.strokeStyle = pal.playhead;
+    c2d.lineWidth = 2.2;
+    c2d.shadowColor = pal.playheadGlow;
+    c2d.shadowBlur = pal.light ? 5 : 8;
     c2d.beginPath();
-    c2d.moveTo(x, 2);
-    c2d.lineTo(x, h - 2);
+    c2d.moveTo(centerX, 20);
+    c2d.lineTo(centerX, h - 18);
     c2d.stroke();
 
-    c2d.fillStyle = "#22d3ee";
+    c2d.fillStyle = pal.playhead;
     c2d.beginPath();
-    c2d.arc(x, 6, 3.5, 0, Math.PI * 2);
+    c2d.moveTo(centerX, 25);
+    c2d.lineTo(centerX - 5, 18);
+    c2d.lineTo(centerX + 5, 18);
+    c2d.closePath();
     c2d.fill();
+
+    // Bottom centered timestamp pill (never collides with top event marker pills)
+    c2d.shadowBlur = 0;
+    const tsStr = formatTimelineMs(cursorMs);
+    c2d.font = "700 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    const pillW = c2d.measureText(tsStr).width + 12;
+    c2d.fillStyle = pal.pillBg;
+    c2d.strokeStyle = pal.playhead;
+    c2d.lineWidth = 1.2;
+    if (typeof c2d.roundRect === "function") {
+      c2d.beginPath();
+      c2d.roundRect(centerX - pillW / 2, h - 17, pillW, 15, 7);
+      c2d.fill();
+      c2d.stroke();
+    } else {
+      c2d.fillRect(centerX - pillW / 2, h - 17, pillW, 15);
+      c2d.strokeRect(centerX - pillW / 2, h - 17, pillW, 15);
+    }
+    c2d.fillStyle = pal.pillText;
+    c2d.textAlign = "center";
+    c2d.fillText(tsStr, centerX, h - 6);
     c2d.restore();
   }
 
-  _drawLiveScope(snap, w, h, midY) {
+  _drawLiveScope(snap, w, h, midY, pal) {
     if (!snap.live || !this.followLive) return;
     const activeAnalyser = snap.stage === "agent" ? snap.agentAnalyser : snap.micAnalyser;
     const activeBuf = snap.stage === "agent" ? this.agentTimeBuf : this.micTimeBuf;
     if (!activeAnalyser) return;
     const c2d = this.c2d;
     activeAnalyser.getByteTimeDomainData(activeBuf);
-    c2d.strokeStyle = snap.stage === "agent" ? "rgba(196, 181, 253, 0.85)" : "rgba(226, 232, 240, 0.5)";
+    c2d.strokeStyle = snap.stage === "agent" ? pal.scopeAgent : pal.scopeMic;
     c2d.lineWidth = 1.4;
     c2d.beginPath();
     const step = w / activeBuf.length;
@@ -370,22 +593,27 @@ export class WaveformMonitor {
 
     this._updateSilenceBar(snap);
 
+    const pal = getWavePalette();
     const c2d = this.c2d;
     c2d.clearRect(0, 0, w, h);
 
     const midY = h * 0.56;
-    c2d.strokeStyle = "rgba(148, 163, 184, 0.16)";
+    c2d.strokeStyle = pal.baseline;
     c2d.lineWidth = 1;
     c2d.beginPath();
     c2d.moveTo(0, midY);
     c2d.lineTo(w, midY);
     c2d.stroke();
 
-    const { padX, gap, barW, startIdx, endIdx } = this._layout(w);
+    if (!this.history.length) return;
 
-    this._drawBars(w, h, midY, padX, gap, barW, startIdx);
-    this._drawMarkers(w, h, padX, gap, barW, startIdx, endIdx);
-    this._drawSelection(w, h, padX, gap, barW, startIdx, endIdx);
-    this._drawLiveScope(snap, w, h, midY);
+    if (!this.followLive) {
+      this._drawCenteredReplay(w, h, midY, pal);
+    } else {
+      const { padX, gap, barW, startIdx, endIdx } = this._liveLayout(w);
+      this._drawLiveBars(w, h, midY, padX, gap, barW, startIdx, pal);
+      this._drawLiveMarkers(w, h, padX, gap, barW, startIdx, endIdx, pal);
+      this._drawLiveScope(snap, w, h, midY, pal);
+    }
   }
 }
