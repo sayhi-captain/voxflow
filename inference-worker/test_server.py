@@ -49,12 +49,75 @@ class TestHeuristicPredictor(unittest.TestCase):
             self.assertGreaterEqual(conf, 0.85)
             self.assertEqual(label, "interruption")
 
-        # Optional caller-supplied domain escape phrases
-        domain_clf = UniversalBackchannelClassifier(escape_phrases=["transfer to agent", "转人工"])
+        # Optional caller-supplied domain escape phrases (boundary-aware matching)
+        domain_clf = UniversalBackchannelClassifier(escape_phrases=["transfer to agent", "转人工", "no", "stop", "停下"])
         is_bc, conf, label = domain_clf.classify("转人工", 250, [], "zh-CN")
         self.assertFalse(is_bc)
         self.assertEqual(label, "escape_keyword")
         self.assertGreaterEqual(conf, 0.95)
+        for cmd in ("no", "no.", "no wait", "stop", "停下"):
+            is_bc, _, label = domain_clf.classify(cmd, 300, [], "multi")
+            self.assertFalse(is_bc, f"expected escape interruption for {cmd!r}")
+            self.assertEqual(label, "escape_keyword")
+        # Substring false friends must NOT trigger word-boundary escape phrase "no".
+        for benign in ("I know", "nothing"):
+            is_bc, _, label = domain_clf.classify(benign, 300, [], "en-US")
+            self.assertTrue(is_bc, f"expected backchannel (no false escape) for {benign!r}")
+            self.assertNotEqual(label, "escape_keyword")
+
+    def test_onnx_backchannel_bidirectional_gray_zone(self) -> None:
+        from server import ONNXBackchannelClassifier, UniversalBackchannelClassifier
+
+        class _FakeTok:
+            class _Enc:
+                def __init__(self, ids):
+                    self.ids = ids
+
+            def encode(self, _text):
+                return self._Enc([1, 2, 3])
+
+        class _FakeSess:
+            def __init__(self, logit):
+                self.logit = logit
+                self.calls = 0
+
+            def run(self, _out, _feeds):
+                self.calls += 1
+                return [[self.logit]]
+
+        import numpy as np
+
+        clf = ONNXBackchannelClassifier.__new__(ONNXBackchannelClassifier)
+        clf._np = np
+        import threading
+        clf._lock = threading.Lock()
+        clf._tokenizer = _FakeTok()
+        clf._input_names = ["input_ids"]
+        clf._fallback = UniversalBackchannelClassifier(escape_phrases=["stop"])
+
+        # 1. Model can overrule a heuristic interruption (e.g. 750ms medium continuer) back to backchannel.
+        clf._sess = _FakeSess(3.0)  # sigmoid(3.0) > 0.95 -> backchannel
+        is_bc, _, label = clf.classify("yeah that makes sense", 750, [], "en-US")
+        self.assertEqual(clf._sess.calls, 1)
+        self.assertTrue(is_bc)
+        self.assertEqual(label, "backchannel")
+
+        # 2. Model can overrule a heuristic backchannel ("wait") to interruption.
+        clf._sess = _FakeSess(-3.0)  # sigmoid(-3.0) < 0.05 -> interruption
+        is_bc, _, label = clf.classify("wait", 300, [], "en-US")
+        self.assertEqual(clf._sess.calls, 1)
+        self.assertFalse(is_bc)
+        self.assertEqual(label, "interruption")
+
+        # 3. Escape phrase and long >=5-unit utterance still short-circuit without calling ONNX.
+        clf._sess = _FakeSess(3.0)
+        is_bc, _, label = clf.classify("stop", 300, [], "en-US")
+        self.assertEqual(clf._sess.calls, 0)
+        self.assertFalse(is_bc)
+        self.assertEqual(label, "escape_keyword")
+        is_bc, _, label = clf.classify("actually I want to reschedule my flight to tomorrow", 1200, [], "en-US")
+        self.assertEqual(clf._sess.calls, 0)
+        self.assertFalse(is_bc)
 
     def test_hybrid_eou_calibration_confidence_and_language_fallback(self) -> None:
         from server import _calibrate_eou_prob, _normalize_eou_text, fuse_eou_probs
@@ -72,9 +135,9 @@ class TestHeuristicPredictor(unittest.TestCase):
         self.assertAlmostEqual(fuse_eou_probs(0.82, 0.10, True, text_supported=False), 0.82, places=4)
         # Complete semantics + decent acoustic yields high fused probability.
         self.assertGreater(fuse_eou_probs(0.80, 0.92, True), 0.85)
-        # Strong semantic completeness with moderate ASR confidence (code-switched/accented speech)
-        # is not dragged down by a prosodic false negative.
-        self.assertGreater(fuse_eou_probs(0.11, 0.99, True, asr_confidence=0.45), 0.65)
+        # Strong semantic completeness with moderate ASR confidence lifts a
+        # prosodic false negative without allowing noisy mid-turn text to over-boost.
+        self.assertGreater(fuse_eou_probs(0.11, 0.99, True, asr_confidence=0.45), 0.45)
         # No text falls back directly to audio_prob.
         self.assertAlmostEqual(fuse_eou_probs(0.73, 0.0, False), 0.73, places=4)
 
@@ -142,6 +205,16 @@ class TestHeuristicPredictor(unittest.TestCase):
         self.assertAlmostEqual(eou, res.eou_prob, places=4)
         self.assertAlmostEqual(ap, 0.80, places=4)
         self.assertAlmostEqual(tp, 0.95, places=4)
+
+    def test_audio_only_cached_audio_does_not_score_empty_pcm(self) -> None:
+        from server import SmartTurnONNXPredictor
+
+        pred = SmartTurnONNXPredictor.__new__(SmartTurnONNXPredictor)
+        # predict() would raise if called (no _sess); cached_audio_prob must reuse cached score.
+        eou, ap, tp = pred.predict_with_cached_audio(0.12, "Hi", "Actually I want", "en-US")
+        self.assertAlmostEqual(eou, 0.12, places=4)
+        self.assertAlmostEqual(ap, 0.12, places=4)
+        self.assertEqual(tp, 0.0)
 
     def test_handler_protocol_version_and_socket_mode(self) -> None:
         import os
@@ -407,9 +480,9 @@ class TestHeuristicPredictor(unittest.TestCase):
         fused_incomplete_text = fuse_eou_probs(0.98, 0.03, True, asr_confidence=0.35, text_unfinalized=True)
         self.assertLessEqual(fused_incomplete_text, 0.25)
 
-        # Finalized high-confidence text still outweighs moderate audio_prob.
+        # Finalized high-confidence text lifts moderate audio_prob cleanly with w_text=0.45.
         fused_final = fuse_eou_probs(0.65, 0.93, True, asr_confidence=0.95, text_unfinalized=False)
-        self.assertGreater(fused_final, 0.80)
+        self.assertGreater(fused_final, 0.75)
 
     def test_hybrid_skips_text_eou_on_unfinalized_partial_by_default(self) -> None:
         from server import BasePredictor, HybridEOUPredictor, fuse_eou_probs

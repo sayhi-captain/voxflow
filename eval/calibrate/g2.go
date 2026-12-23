@@ -6,7 +6,7 @@ import (
 	"github.com/sayhi-captain/voxflow/eval/scorers"
 )
 
-// G2Thresholds captures the Phase 2 G2 gate criteria (docs/barge-in-design.md).
+// G2Thresholds captures the Phase 2 G2 gate criteria (docs/phase2-barge-in-design.md).
 type G2Thresholds struct {
 	MinInterruptionRecall       float64
 	MaxFBR                      float64

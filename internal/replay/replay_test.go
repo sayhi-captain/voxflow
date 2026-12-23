@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sayhi-captain/voxflow/eval/dataset"
 	"github.com/sayhi-captain/voxflow/internal/arbiter"
 	"github.com/sayhi-captain/voxflow/internal/audio"
 	"github.com/sayhi-captain/voxflow/internal/clock"
@@ -297,5 +298,35 @@ func TestReplayClosesSileroVADModel(t *testing.T) {
 	}
 	if !runner.closed.Load() {
 		t.Fatal("SileroRunner.Close() was not called when replay finished")
+	}
+}
+
+func TestASREventsFromAnnotationNoGroundTruthLeakage(t *testing.T) {
+	ann := &dataset.Annotation{
+		Lang: "en-US",
+		Spans: []dataset.Span{
+			{Type: dataset.SpanPause, StartMs: 1000, EndMs: 1800, Text: "No, but I would"},
+			{Type: dataset.SpanPause, StartMs: 3000, EndMs: 3150, Text: "and"},
+			{Type: dataset.SpanEOT, StartMs: 5000, EndMs: 5000, Text: "No, but I would like to stop."},
+		},
+	}
+	evs := ASREventsFromAnnotation(ann)
+	if len(evs) != 5 {
+		t.Fatalf("got %d events, want 5: %+v", len(evs), evs)
+	}
+	if evs[0].AtMs != 1080 || evs[0].Final {
+		t.Fatalf("event[0] = %+v, want partial at 1080", evs[0])
+	}
+	if evs[1].AtMs != 1250 || !evs[1].Final {
+		t.Fatalf("event[1] = %+v, want final at 1250", evs[1])
+	}
+	if evs[2].AtMs != 3080 || evs[2].Final {
+		t.Fatalf("event[2] = %+v, want partial-only at 3080 for micro-pause", evs[2])
+	}
+	if evs[3].AtMs != 5080 || evs[3].Final {
+		t.Fatalf("event[3] = %+v, want partial at 5080", evs[3])
+	}
+	if evs[4].AtMs != 5250 || !evs[4].Final {
+		t.Fatalf("event[4] = %+v, want final at 5250", evs[4])
 	}
 }

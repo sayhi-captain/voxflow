@@ -49,6 +49,9 @@ type Options struct {
 	BargeCfg arbiter.BargeConfig
 	// Classifier optionally supplies a caller-configured TurnClassifier for replay.
 	Classifier arbiter.TurnClassifier
+	// RequireText mirrors live-call session.Deps.RequireText (enables the 450 ms
+	// audio-text freshness barrier and requires non-empty ASR before committing).
+	RequireText bool
 }
 
 // Result is one run's output.
@@ -104,7 +107,7 @@ func Run(cfg experiment.Config, samples []int16, opt Options) (*Result, error) {
 		return nil, err
 	}
 	if closer, ok := vadModel.(io.Closer); ok {
-		defer closer.Close()
+		defer func() { _ = closer.Close() }()
 	}
 
 	ring := audio.NewRing(audio.RawRingSamples, 0) // raw branch is always kept (design 4.1 item 5)
@@ -143,6 +146,7 @@ func Run(cfg experiment.Config, samples []int16, opt Options) (*Result, error) {
 		Backchannel: bc,
 		BargeCfg:    opt.BargeCfg,
 		Language:    cfg.Language,
+		RequireText: opt.RequireText,
 		RawAudio: func(maxSamples int) []int16 {
 			if maxSamples <= 0 {
 				return nil

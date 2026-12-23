@@ -168,3 +168,50 @@ func ClassifyLocal(text string, speechMs uint32) provider.BackchannelResult {
 		ModelVersion:  "local-bc-universal-v2",
 	}
 }
+
+// NewEscapePhraseMatcher builds a boundary-aware EscapeMatcher from a list of
+// caller-supplied phrases. Space-delimited phrases require whole-token boundary
+// matching (so "no" never matches "know" or "nothing"), while compact-script
+// phrases (Han/Kana/Hangul/Thai) match against normalized compact runs.
+func NewEscapePhraseMatcher(phrases []string) func(string) bool {
+	type compiled struct {
+		spaced    string
+		compact   string
+		isCompact bool
+	}
+	var list []compiled
+	for _, raw := range phrases {
+		sp, cp := normalizeBargeText(raw)
+		if cp == "" {
+			continue
+		}
+		hasCompact := false
+		for _, r := range cp {
+			if lang.IsCompactScript(r) {
+				hasCompact = true
+				break
+			}
+		}
+		list = append(list, compiled{spaced: sp, compact: cp, isCompact: hasCompact})
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	return func(text string) bool {
+		spaced, compact := normalizeBargeText(text)
+		if compact == "" {
+			return false
+		}
+		padded := " " + spaced + " "
+		for _, p := range list {
+			if p.isCompact {
+				if strings.Contains(compact, p.compact) {
+					return true
+				}
+			} else if strings.Contains(padded, " "+p.spaced+" ") {
+				return true
+			}
+		}
+		return false
+	}
+}

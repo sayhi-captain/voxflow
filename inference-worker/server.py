@@ -442,6 +442,19 @@ class SmartTurnONNXPredictor(BasePredictor):
         prob = _sigmoid(raw) if self._output_logits else max(0.0, min(1.0, raw))
         return prob, prob, 0.0
 
+    def predict_with_cached_audio(
+        self,
+        cached_audio_prob: float,
+        agent_text: str,
+        user_text: str,
+        language: str,
+        asr_confidence: Optional[float] = None,
+        text_unfinalized: bool = False,
+    ) -> Tuple[float, float, float]:
+        """Reuse cached acoustic probability on text-only re-evals instead of scoring empty PCM."""
+        ap = max(0.0, min(1.0, float(cached_audio_prob)))
+        return ap, ap, 0.0
+
 
 def _normalize_eou_text(text: str) -> str:
     """Normalize ASR text for LiveKit Turn Detector (strip trailing punctuation
@@ -465,6 +478,8 @@ def fuse_eou_probs(
     asr_confidence: Optional[float] = None,
     text_supported: bool = True,
     text_unfinalized: bool = False,
+    base_text_weight: float = 0.45,
+    veto_threshold: float = 0.25,
 ) -> float:
     """Combine acoustic and semantic EOU probabilities with language-support,
     transcript finality, and ASR-confidence weighting plus symmetric incomplete guards."""
@@ -476,14 +491,17 @@ def fuse_eou_probs(
         conf = max(0.0, min(1.0, float(asr_confidence)))
         if text_unfinalized:
             conf = min(conf, 0.55)
+    base_w = max(0.0, min(1.0, float(base_text_weight)))
     if conf < 0.35:
-        w_text = 0.20 * (conf / 0.35)
+        w_text = min(0.20, base_w) * (conf / 0.35)
     else:
-        w_text = 0.65 * conf
+        w_text = base_w * conf
     if not text_unfinalized and text_prob >= 0.90 and conf >= 0.40:
-        w_text = max(w_text, 0.65)
+        w_text = max(w_text, base_w)
     fused = w_text * text_prob + (1.0 - w_text) * audio_prob
-    if (conf >= 0.50 and text_prob < 0.25) or (conf >= 0.30 and text_prob < 0.15):
+    veto_hi = max(0.0, min(0.95, float(veto_threshold)))
+    veto_lo = max(0.0, min(veto_hi, 0.15))
+    if (conf >= 0.50 and text_prob < veto_hi) or (conf >= 0.30 and text_prob < veto_lo):
         fused = min(fused, 0.25)
     # Symmetric acoustic-incomplete guard: when raw audio strongly indicates
     # mid-sentence prosody and streaming ASR has not finalized the utterance,
@@ -601,6 +619,12 @@ class TextEOUONNXPredictor(BasePredictor):
             self._eos_id = int(im_end_id)
 
         self._lang_thresholds, self._default_threshold = _load_lang_thresholds(model_dir)
+        raw_scale = os.environ.get("INFER_TEXT_EOU_THRESH_SCALE", "3.0").strip()
+        try:
+            scale = float(raw_scale) if raw_scale else 3.0
+            self._threshold_scale = scale if (math.isfinite(scale) and scale > 0.0) else 3.0
+        except ValueError:
+            self._threshold_scale = 3.0
         self.languages = sorted(self._lang_thresholds.keys())
 
         sess_opts = ort.SessionOptions()
@@ -626,8 +650,10 @@ class TextEOUONNXPredictor(BasePredictor):
     def _threshold_for(self, language: str) -> float:
         base = (language or "").split("-")[0].strip().lower()
         if not base or base == "multi":
-            return self._default_threshold
-        return self._lang_thresholds.get(base, self._default_threshold)
+            th = self._default_threshold
+        else:
+            th = self._lang_thresholds.get(base, self._default_threshold)
+        return max(1e-5, min(0.95, th * self._threshold_scale))
 
     def predict_text(self, agent_text: str, user_text: str, language: str) -> float:
         np = self._np
@@ -715,7 +741,9 @@ class HybridEOUPredictor(BasePredictor):
         self._text = text_pred
         self._text_on_partial = _text_eou_on_partial() if text_on_partial is None else bool(text_on_partial)
         self._skip_low = _parse_prob_env("INFER_TEXT_EOU_SKIP_LOW", 0.15) if skip_low is None else max(0.0, min(1.0, float(skip_low)))
-        self._skip_high = _parse_prob_env("INFER_TEXT_EOU_SKIP_HIGH", 0.92) if skip_high is None else max(0.0, min(1.0, float(skip_high)))
+        self._skip_high = _parse_prob_env("INFER_TEXT_EOU_SKIP_HIGH", 1.0) if skip_high is None else max(0.0, min(1.0, float(skip_high)))
+        self._text_weight = _parse_prob_env("INFER_TEXT_EOU_WEIGHT", 0.45)
+        self._veto_thresh = _parse_prob_env("INFER_TEXT_EOU_VETO_THRESH", 0.25)
         self._pool = ThreadPoolExecutor(max_workers=4)
         self.version = f"{audio_pred.version}+{text_pred.version}"
         self.sha256 = audio_pred.sha256
@@ -797,6 +825,8 @@ class HybridEOUPredictor(BasePredictor):
                 asr_confidence=asr_confidence,
                 text_supported=text_supported,
                 text_unfinalized=text_unfinalized,
+                base_text_weight=self._text_weight,
+                veto_threshold=self._veto_thresh,
             )
             return PredictResult(
                 eou_prob=eou_prob,
@@ -825,6 +855,8 @@ class HybridEOUPredictor(BasePredictor):
             asr_confidence=asr_confidence,
             text_supported=text_supported,
             text_unfinalized=text_unfinalized,
+            base_text_weight=self._text_weight,
+            veto_threshold=self._veto_thresh,
         )
         return PredictResult(
             eou_prob=eou_prob,
@@ -879,6 +911,8 @@ class HybridEOUPredictor(BasePredictor):
             asr_confidence=asr_confidence,
             text_supported=text_supported,
             text_unfinalized=text_unfinalized,
+            base_text_weight=self._text_weight,
+            veto_threshold=self._veto_thresh,
         )
         return PredictResult(eou_prob, ap, text_prob, text_infer_ms=text_ms, lock_wait_ms=wait_ms)
 
@@ -945,9 +979,18 @@ class UniversalBackchannelClassifier(BaseBackchannelClassifier):
 
         if compact and self._escape_phrases:
             norm = PUNCT_STRIP_RE.sub(" ", raw.lower()).strip()
+            padded = f" {norm} "
             for phrase in self._escape_phrases:
-                if phrase in norm or phrase in compact:
-                    return False, 0.97, "escape_keyword"
+                p_compact = PUNCT_STRIP_RE.sub("", phrase)
+                if not p_compact:
+                    continue
+                if any(_is_compact_script_char(ch) for ch in p_compact):
+                    if p_compact in compact:
+                        return False, 0.97, "escape_keyword"
+                else:
+                    p_norm = PUNCT_STRIP_RE.sub(" ", phrase).strip()
+                    if p_norm and f" {p_norm} " in padded:
+                        return False, 0.97, "escape_keyword"
 
         if not compact:
             if speech_ms <= 350:
@@ -1023,11 +1066,16 @@ class ONNXBackchannelClassifier(BaseBackchannelClassifier):
         raw = (text or "").strip()
         if not raw:
             return self._fallback.classify(text, speech_ms, acoustic_features, language, agent_text)
-        # Gray-zone gating: short-circuit obvious escape phrases, ?/! questions,
-        # and substantive multi-unit interruptions without invoking the ONNX model.
+        # Bidirectional gray-zone gating: short-circuit only explicit escape
+        # phrases, active ?/! punctuation, or clearly long substantive turns.
+        # Brief and mid-length utterances (both heuristic backchannels and
+        # heuristic interruptions) flow to ONNX so the model can overrule either way.
         fb_is_bc, fb_conf, fb_label = self._fallback.classify(text, speech_ms, acoustic_features, language, agent_text)
-        if not fb_is_bc:
+        if fb_label == "escape_keyword" or raw.endswith(("?", "？", "؟", "!", "！")):
             return fb_is_bc, fb_conf, fb_label
+        units, _, _ = _measure_utterance_units(raw)
+        if units >= 5 or speech_ms >= 1400:
+            return False, 0.92, "interruption"
         np = self._np
         pair = f"{agent_text[-120:]} [SEP] {raw}" if agent_text else raw
         enc = self._tokenizer.encode(pair)

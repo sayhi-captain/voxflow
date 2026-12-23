@@ -18,27 +18,58 @@ type ASREvent struct {
 	Confidence float64 `json:"confidence,omitempty"`
 }
 
-// ASREventsFromAnnotation derives deterministic replay transcript events from
-// annotation spans that carry non-empty Text (excluding "ambiguous" flags).
+const (
+	// DefaultASRPartialDelayMs simulates streaming ASR interim transcript arrival
+	// after a speech pause begins.
+	DefaultASRPartialDelayMs int64 = 80
+	// DefaultASRFinalDelayMs simulates streaming ASR finalization after silence
+	// onset, applied identically to mid-turn pauses and true EOT spans so replay
+	// does not leak ground-truth labels to INFER_TEXT_EOU_ON_PARTIAL=0.
+	DefaultASRFinalDelayMs int64 = 250
+)
+
+// ASREventsFromAnnotation derives realistic, leak-free streaming replay
+// transcript events from annotation spans that carry non-empty Text
+// (excluding "ambiguous" flags).
 func ASREventsFromAnnotation(ann *dataset.Annotation) []ASREvent {
+	return ASREventsFromAnnotationWithDelays(ann, DefaultASRPartialDelayMs, DefaultASRFinalDelayMs)
+}
+
+// ASREventsFromAnnotationWithDelays derives streaming partial and final ASR
+// events using uniform delays for both mid-turn pauses and true EOT spans.
+func ASREventsFromAnnotationWithDelays(ann *dataset.Annotation, partialDelayMs, finalDelayMs int64) []ASREvent {
 	if ann == nil {
 		return nil
+	}
+	if partialDelayMs < 0 {
+		partialDelayMs = 0
+	}
+	if finalDelayMs < partialDelayMs {
+		finalDelayMs = partialDelayMs
 	}
 	var evs []ASREvent
 	for _, sp := range ann.Spans {
 		if sp.Text == "" || sp.Text == "ambiguous" {
 			continue
 		}
-		at := sp.StartMs
-		if sp.Type == dataset.SpanEOT {
-			at = sp.EndMs
+		anchor := sp.StartMs
+		if sp.Type == dataset.SpanEOT && sp.EndMs > anchor {
+			anchor = sp.EndMs
 		}
 		evs = append(evs, ASREvent{
-			AtMs:     at,
+			AtMs:     anchor + partialDelayMs,
 			Text:     sp.Text,
-			Final:    sp.Type == dataset.SpanEOT,
+			Final:    false,
 			Language: ann.Lang,
 		})
+		if sp.Type == dataset.SpanEOT || (sp.EndMs-sp.StartMs) >= finalDelayMs {
+			evs = append(evs, ASREvent{
+				AtMs:     anchor + finalDelayMs,
+				Text:     sp.Text,
+				Final:    true,
+				Language: ann.Lang,
+			})
+		}
 	}
 	sort.SliceStable(evs, func(i, j int) bool { return evs[i].AtMs < evs[j].AtMs })
 	return evs
@@ -63,8 +94,13 @@ func NewReplayASR(events []ASREvent) *ReplayASR {
 	}
 }
 
-func (*ReplayASR) Push([]byte, int64) error       { return nil }
+// Push implements provider.StreamingASR.
+func (*ReplayASR) Push([]byte, int64) error { return nil }
+
+// Finalize implements provider.StreamingASR.
 func (*ReplayASR) Finalize(context.Context) error { return nil }
+
+// Results implements provider.StreamingASR.
 func (r *ReplayASR) Results() <-chan provider.ASRResult {
 	return r.ch
 }

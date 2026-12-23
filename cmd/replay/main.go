@@ -27,7 +27,7 @@ import (
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "replay:", err)
+		_, _ = fmt.Fprintln(os.Stderr, "replay:", err)
 		os.Exit(1)
 	}
 }
@@ -54,7 +54,8 @@ func run() error {
 		inferSock      = flag.String("infer-sock", "", "inference worker UDS path or host:port for dynamic_prob / backchannel")
 		inferTimeoutMs = flag.Int("infer-timeout-ms", 150, "per-request inference deadline in ms")
 		asrDir         = flag.String("asr-dir", "", "optional directory of <id>.asr.json deterministic ASR transcripts")
-		useAnnASR      = flag.Bool("ann-asr", false, "derive deterministic ReplayASR events from annotation span transcripts when no <id>.asr.json exists")
+		useAnnASR      = flag.Bool("ann-asr", false, "derive realistic streaming ReplayASR events from annotation span transcripts when no <id>.asr.json exists")
+		requireText    = flag.Bool("require-text", false, "enable live-parity RequireText (450 ms audio-text sync barrier)")
 		packetMs       = flag.Int("packet-ms", 20, "ingress packet size fed to the re-framer")
 		tailMs         = flag.Int("tail-ms", 3000, "silence appended after each file")
 		realtime       = flag.Bool("realtime", false, "pace audio at wall-clock speed (slow)")
@@ -167,6 +168,7 @@ func run() error {
 			Predictor:       predictor,
 			Backchannel:     backchannel,
 			BargeCfg:        bargeCfg,
+			RequireText:     *requireText,
 		})
 		if err != nil {
 			return fmt.Errorf("%s: %w", it.ID, err)
@@ -189,7 +191,9 @@ func run() error {
 	sum := scorers.Aggregate(scores)
 	isG1Baseline := cfg.Endpoint.Arm == experiment.G1BaselineArm && cfg.Endpoint.FixedSilenceMs == experiment.G1BaselineFixedSilenceMs
 	gateNotes := map[string]string{
-		"G1": "relative PIR reduction >= 50% vs locked fixed-500 baseline, median response gap <= baseline + 100 ms",
+		"G1":           "relative PIR reduction >= 50% vs locked fixed-500 baseline, median response gap <= baseline + 100 ms",
+		"require_text": fmt.Sprintf("%t", *requireText),
+		"asr_mode":     asrMode,
 	}
 	if isG1Baseline {
 		gateNotes["G1_baseline"] = "locked: fixed 500 ms (design 4.4)"
@@ -238,7 +242,7 @@ func writeTimeline(path string, evs []telemetry.Event) error {
 		return err
 	}
 	if err := telemetry.WriteJSONL(f, evs); err != nil {
-		f.Close()
+		_ = f.Close()
 		return err
 	}
 	return f.Close()
