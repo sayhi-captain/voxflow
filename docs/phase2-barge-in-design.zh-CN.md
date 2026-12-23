@@ -1,7 +1,7 @@
 # 全双工打断（Barge-in）与仲裁闭环设计
 
 <p align="center">
-  <a href="./barge-in-design.md">English</a> | <strong>简体中文</strong>
+  <a href="./phase2-barge-in-design.md">English</a> | <strong>简体中文</strong>
 </p>
 
 ## 1. 目标与核心原则
@@ -121,7 +121,7 @@ flowchart LR
 - **Stage 2：多路并行终判（目标 `100–450 ms`）**
   1. **可选业务逃生钩子（`<= 150 ms`）**：通过 `BargeConfig.EscapeMatcher` 或 `INFER_ESCAPE_PHRASES` 按业务注入强打断规则（内核本身**不硬编码任何语种词表**），命中即立即触发 `ResolvedInterrupt`。
   2. **持续说话兜底（`DLongMs`）**：用户持续语音时长达到 `DLongMs`（由连续 `VOXFLOW_RESPONSIVENESS` 与语言无关 `SessionAdapter` 动态调节），触发 `ResolvedInterrupt`。
-  3. **`ClassifyBackchannel` 异步分类（`<= 80 ms` 预算）**：通过 HTTP/1.1 UDS 调用 `POST /v1/classify_backchannel`。默认运行零权重、完全语言无关的声学时长 + Unicode 结构分类器（`UniversalBackchannelClassifier`）；配置 `BACKCHANNEL_MODEL_DIR` 后自动热切换为多语言 ONNX 分类模型（`ONNXBackchannelClassifier`），并在推理前执行**灰区前置过滤**（直接短路逃生短语、`?`/`!` 疑问/感叹与明显多单元实质性打断，仅将灰区短句送入 ONNX）。后续将按 [路线 A（Phase 6）](./compact-eou-backchannel-plan.zh-CN.md) 与文本 EOU 合并至单一紧凑双头多语言编码器。
+  3. **`ClassifyBackchannel` 异步分类（`<= 80 ms` 预算）**：通过 HTTP/1.1 UDS 调用 `POST /v1/classify_backchannel`。默认运行零权重、完全语言无关的声学时长 + Unicode 结构分类器（`UniversalBackchannelClassifier`）；配置 `BACKCHANNEL_MODEL_DIR` 后自动热切换为多语言 ONNX 分类模型（`ONNXBackchannelClassifier`），并在推理前执行**灰区前置过滤**（直接短路逃生短语、`?`/`!` 疑问/感叹与明显多单元实质性打断，仅将灰区短句送入 ONNX）。后续将按 [路线 A（Phase 6）](./phase6-compact-eou-backchannel-plan.zh-CN.md) 与文本 EOU 合并至单一紧凑双头多语言编码器。
   4. **误打断超时恢复（False Interruption Recovery）**：若 `InterruptPending` 期间用户语音已结束（如咳嗽/关门声），等待 `false_interrupt_resume_ms` 仍无有效 ASR 转写且无新 VAD 触发，自动 `ResolvedResume` 恢复播报。
 
 ### 4.3 全链路取消、淡出与客户端 Flush

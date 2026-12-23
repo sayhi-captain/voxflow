@@ -1,9 +1,10 @@
 # 路线 A：轻量多语言双头语义模型迭代方案（替代 0.5B 通用基座）
 
 <p align="center">
-  <a href="./compact-eou-backchannel-plan.md">English</a> | <strong>简体中文</strong>
+  <a href="./phase6-compact-eou-backchannel-plan.md">English</a> | <strong>简体中文</strong>
 </p>
 
+> **使用范围**：本项目为**严格非商业性质的个人学习与研究项目**（仅用于本地探索全双工语音链路与前沿模型架构，不用于商业用途）。  
 > **状态**：Slice 6.1（置信度短路门控与灰色地带预过滤）**已完成**；Slice 6.2–6.4（蒸馏数据管线、双头微调与 INT8 替换）已纳入 Phase 6 迭代路线。  
 > **目标**：在不损失 G1 / G2 / G2-CS / G2-ML 门禁准确度的前提下，用单一轻量多语言 Encoder 双头模型（`< 100 MB` INT8 ONNX、CPU `8–20 ms`）替代 `378 MB` 的 `Qwen2.5-0.5B` 文本 EOU 模型并原生承接语义 Backchannel 分类，将单机 CPU 并发能力提升 **3–5 倍**、推理进程常驻内存降低 **70%+**。
 
@@ -23,8 +24,8 @@
 
 ### 2.1 基座选型
 
-- **首选基座：`jhu-clsp/mmBERT-small`**（ModernBERT 多语言编码器，总参约 `114M–140M`，但其中约 `98M` 为词表 Embedding 查表，**每次前向实际参与计算的 Transformer 参数仅 `15M–42M`**，原生覆盖中英日韩欧等主流语种）。
-- **备选基座**：`mDeBERTa-v3-xs` 或 `ibm-granite/granite-embedding-97m-multilingual`（Apache-2.0，无门控，52 语种，INT8 约 `94 MB`）。
+- **首选基座：`ibm-granite/granite-embedding-97m-multilingual-r2`**（Apache-2.0，97M 总参，180K 精简词表，覆盖 200+ 语种，INT8 约 `95 MB`，无需额外词表裁剪即可直接满足 `<= 100 MB` 体积门禁）。
+- **备选基座**：`jhu-clsp/mmBERT-small`（ModernBERT 多语言编码器，总参 `140M` = `42M` Transformer + `98M` 词表 Embedding；若要满足 `<= 100 MB` INT8 体积门禁，导出前需按目标语种进行词表裁剪）。
 - **为什么不选超小 Decoder（如 135M）**：100M 级自回归 Decoder 在中文与多语言混说场景下泛化明显弱于双向多语言 Encoder，且分类任务天然更适合 Encoder 双向注意力。
 
 ### 2.2 双头多任务结构（Shared Backbone + Dual Heads）
@@ -75,5 +76,5 @@
 | :--- | :--- | :--- | :--- |
 | **Slice 6.1** | `HybridEOUPredictor` 置信度短路门控（`INFER_TEXT_EOU_SKIP_LOW/HIGH` + 尾随数字绕过）与 `ONNXBackchannelClassifier` 灰色地带预过滤 | 单元测试全通过；不改变 G1/G2 门禁达标结论 | **已完成** |
 | **Slice 6.2** | 离线数据构建与教师软标签蒸馏流水线（开源数据清洗 + 结构化口述/中文短打断合成脚本） | 产出 10 万+ 脱敏平衡样本，零 `eot-bench` 泄露 | 待启动 |
-| **Slice 6.3** | 双头 `mmBERT-small` / `mDeBERTa-v3-xs` 微调、INT8 ONNX 导出与 `inference-worker` 统一双头推理适配器 | 模型体积 `<= 100 MB`；单核/4 核 CPU P95 `<= 25 ms`；单 Worker RSS `<= 200 MB` | 待启动 |
+| **Slice 6.3** | 双头 `granite-embedding-97m-multilingual-r2`（或词表裁剪版 `mmBERT-small`）微调、INT8 ONNX 导出与 `UNIFIED_SEMANTIC_MODEL_DIR` 统一双头适配器 | 模型体积 `<= 100 MB`；单核/4 核 CPU P95 `<= 25 ms`；单 Worker RSS `<= 200 MB` | 待启动 |
 | **Slice 6.4** | 全量虚拟时钟门禁与压测验收 | **G1**（PIR 相对降幅 `>= 50%`，Gap P50 增量 `<= +100 ms`）、**G2 / G2-CS / G2-ML** 全通过，单机 8C16G 稳态并发 `>= 150 路` | 待启动 |

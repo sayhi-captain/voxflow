@@ -1,9 +1,10 @@
 # Route A: Compact Dual-Head Multilingual Semantic Model Plan (Replacing the 0.5B Backbone)
 
 <p align="center">
-  <strong>English</strong> | <a href="./compact-eou-backchannel-plan.zh-CN.md">简体中文</a>
+  <strong>English</strong> | <a href="./phase6-compact-eou-backchannel-plan.zh-CN.md">简体中文</a>
 </p>
 
+> **Scope**: Strictly **non-commercial personal learning & research project** (local experimentation on full-duplex voice agent architecture; not intended for commercial use).  
 > **Status**: Slice 6.1 (confidence short-circuit gating & gray-zone pre-filtering) **completed**; Slices 6.2–6.4 (distillation pipeline, dual-head fine-tuning, and INT8 drop-in replacement) planned for Phase 6.  
 > **Goal**: Replace the `378 MB` `Qwen2.5-0.5B` text EOU model and avoid mounting a separate 4th semantic backchannel model by introducing a single compact multilingual dual-head encoder (`< 100 MB` INT8 ONNX, `8–20 ms` CPU latency), increasing CPU-only concurrency by **3–5×** and cutting per-worker RSS by **70%+** without regressing G1 / G2 / G2-CS / G2-ML gates.
 
@@ -23,15 +24,15 @@ In CPU-only deployments, memory and concurrency in `inference-worker` are domina
 
 ### 2.1 Candidate Backbones
 
-- **Primary choice: `jhu-clsp/mmBERT-small`** (ModernBERT multilingual encoder; ~`114M–140M` total parameters where ~`98M` sit in the vocabulary embedding table and only **`15M–42M` active Transformer parameters** execute per forward pass, covering EN, ZH, JA, KO, and major European languages).
-- **Alternatives**: `mDeBERTa-v3-xs` or `ibm-granite/granite-embedding-97m-multilingual` (Apache-2.0, ungated, 52 languages, ~`94 MB` INT8).
+- **Primary choice: `ibm-granite/granite-embedding-97m-multilingual-r2`** (Apache-2.0, 97M total parameters, 180K pruned vocabulary, 200+ languages, ~`95 MB` INT8 — fits the `<= 100 MB` artifact gate without extra vocabulary pruning).
+- **Alternative**: `jhu-clsp/mmBERT-small` (ModernBERT multilingual encoder; `140M` total parameters = `42M` Transformer + `98M` embedding table; requires vocabulary pruning to target languages before INT8 export to meet the `<= 100 MB` gate).
 - **Why not a tiny 135M Decoder**: Autoregressive decoders under 150M parameters underperform bidirectional multilingual encoders on Chinese and code-switched semantics, while turn/backchannel classification is inherently a bidirectional classification task.
 
 ### 2.2 Dual-Head Multi-Task Layout
 
-Attach two lightweight linear classification heads on top of the shared encoder pooled representation:
+Attach two lightweight linear classification heads on top of the shared encoder pooled representation (loaded via a dedicated `UNIFIED_SEMANTIC_MODEL_DIR` adapter rather than reusing the causal `<|im_end|>` `TextEOUONNXPredictor`):
 
-1. **EOU Head (`eou_logit`)**: Input `agent_text[-200:] [SEP] normalized_user_text` (max `128` tokens) → predicts calibrated turn-completion probability `text_prob ∈ (0, 1)`, drop-in replacing `turn-detector-v0.4.1-intl`.
+1. **EOU Head (`eou_logit`)**: Input `agent_text[-200:] [SEP] normalized_user_text` (max `128` tokens) → predicts calibrated turn-completion probability `text_prob ∈ (0, 1)`, replacing `turn-detector-v0.4.1-intl` behind `UNIFIED_SEMANTIC_MODEL_DIR`.
 2. **Backchannel Head (`bc_logit`)**: Input `agent_text[-120:] [SEP] raw_overlap_text` (max `64` tokens, retaining `?`/`!` prosodic punctuation) → predicts `is_backchannel` probability, replacing a separate `ONNXBackchannelClassifier`.
 
 ### 2.3 `inference-worker` Integration Contract
@@ -75,5 +76,5 @@ Attach two lightweight linear classification heads on top of the shared encoder 
 | :--- | :--- | :--- | :--- |
 | **Slice 6.1** | `HybridEOUPredictor` confidence short-circuit gating (`INFER_TEXT_EOU_SKIP_LOW/HIGH` + trailing-digit bypass) & `ONNXBackchannelClassifier` gray-zone pre-filter | Unit tests pass; G1/G2 verdicts preserved | **Completed** |
 | **Slice 6.2** | Offline data pipeline & teacher soft-label distillation scripts (open-source cleaning + structured dictation / ZH contrast synthesis) | 100k+ balanced anonymized examples; zero `eot-bench` leakage | Planned |
-| **Slice 6.3** | Dual-head `mmBERT-small` / `mDeBERTa-v3-xs` fine-tuning, INT8 ONNX export & unified `inference-worker` adapter | Artifact `<= 100 MB`; CPU P95 `<= 25 ms`; per-worker RSS `<= 200 MB` | Planned |
+| **Slice 6.3** | Dual-head `granite-embedding-97m-multilingual-r2` (or vocab-pruned `mmBERT-small`) fine-tuning, INT8 ONNX export & `UNIFIED_SEMANTIC_MODEL_DIR` adapter | Artifact `<= 100 MB`; CPU P95 `<= 25 ms`; per-worker RSS `<= 200 MB` | Planned |
 | **Slice 6.4** | Full virtual-clock gate & concurrency load verification | **G1** (PIR `-50%+`, Gap P50 `<= +100 ms`), **G2 / G2-CS / G2-ML** PASS; `>= 150` steady concurrent calls on 8C16G CPU | Planned |

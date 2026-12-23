@@ -1,7 +1,7 @@
 # Full-Duplex Barge-in & Arbitration Design
 
 <p align="center">
-  <strong>English</strong> | <a href="./barge-in-design.zh-CN.md">简体中文</a>
+  <strong>English</strong> | <a href="./phase2-barge-in-design.zh-CN.md">简体中文</a>
 </p>
 
 ## 1. Goals & Core Principles
@@ -121,7 +121,7 @@ Implemented in `internal/arbiter/barge.go`, cleanly decoupled from EOU (`arbiter
 - **Stage 2: Parallel Final Arbitration (`100–450 ms`)**
   1. **Optional Domain Escape Hook (`<= 150 ms`)**: Caller-supplied `BargeConfig.EscapeMatcher` or `INFER_ESCAPE_PHRASES` (the kernel contains **zero hardcoded language lexicons**); matching immediately triggers `ResolvedInterrupt`.
   2. **Sustained Speech Fallback (`DLongMs`)**: Continuous user speech reaching `DLongMs` (dynamically tuned by continuous `VOXFLOW_RESPONSIVENESS` and language-agnostic `SessionAdapter`) triggers `ResolvedInterrupt`.
-  3. **Async `ClassifyBackchannel` (`<= 80 ms` budget)**: Dispatches over HTTP/1.1 UDS to `POST /v1/classify_backchannel`. Runs the zero-weight language-agnostic `UniversalBackchannelClassifier` by default, or hot-swaps to `ONNXBackchannelClassifier` when `BACKCHANNEL_MODEL_DIR` is configured—applying a **gray-zone pre-filter** before ONNX inference (short-circuiting escape phrases, `?`/`!` punctuation, and substantive multi-unit interruptions so only ambiguous short utterances hit the model). Under [Route A (Phase 6)](./compact-eou-backchannel-plan.md), this head converges with Text EOU into a single compact multilingual dual-head encoder.
+  3. **Async `ClassifyBackchannel` (`<= 80 ms` budget)**: Dispatches over HTTP/1.1 UDS to `POST /v1/classify_backchannel`. Runs the zero-weight language-agnostic `UniversalBackchannelClassifier` by default, or hot-swaps to `ONNXBackchannelClassifier` when `BACKCHANNEL_MODEL_DIR` is configured—applying a **gray-zone pre-filter** before ONNX inference (short-circuiting escape phrases, `?`/`!` punctuation, and substantive multi-unit interruptions so only ambiguous short utterances hit the model). Under [Route A (Phase 6)](./phase6-compact-eou-backchannel-plan.md), this head converges with Text EOU into a single compact multilingual dual-head encoder.
   4. **False-Interruption Timeout Recovery**: If user speech ends during `InterruptPending` (e.g., cough or door slam) and no valid ASR or renewed VAD arrives within `false_interrupt_resume_ms`, automatically transitions via `ResolvedResume`.
 
 ### 4.3 Atomic Cancellation, Fade-out & Client Flush

@@ -1,9 +1,10 @@
 # voxflow Architecture Roadmap (P0 / P1 / P2)
 
 <p align="center">
-  <strong>English</strong> | <a href="./roadmap.zh-CN.md">简体中文</a>
+  <strong>English</strong> | <a href="./phase3-roadmap.zh-CN.md">简体中文</a>
 </p>
 
+> **Non-Commercial Scope**: Strictly a **personal learning and research project** for studying full-duplex voice agent pipelines; not intended for commercial use.  
 > **Status**: P0, P1, and Universal Multilingual Engine + Production Hardening Completed (G1 / G2 / G2-CS / G2-ML / G3 Verified)  
 > **Scope**: Zero-hardcoding multilingual full-duplex engine, low-latency speculative execution & word-aligned truncation, interruptible tool calling with synchronous side-effect rollback auditing, HTTP/1.1 binary UDS inference & authenticated observability, telephony ingress, and deferred infra triggers.
 
@@ -173,7 +174,7 @@ To keep architecture lean and avoid premature operational overhead, the followin
 | :--- | :--- | :--- | :--- |
 | **Server-Side NS / BVC** (Noise Suppression / Background Voice Cancellation) | Browser WebRTC (`echoCancellation`, `noiseSuppression`, `autoGainControl` via Chrome AEC3) plus `EchoGate` online noise-floor estimation already achieve `0%` FBR in clean/headset conditions. Adding server-side NS on browser audio causes double-processing artifacts and burns 5–15 ms CPU per frame. | PSTN/Twilio deployment where >15% of calls occur in noisy/open-office environments, OR background side-talk drives real-world FBR > `10%`. | Pluggable server-side `AudioPreprocessor` seam before VAD/ASR (e.g., Krisp SDK / DeepFilterNet / RNNoise) enabled **only** for `telephony` / `aec_enabled=false` sessions. |
 | **GPU / Triton Dynamic Batching** | Multi-process CPU INT8 ONNX (`Smart Turn v3.2` ~57 ms P50 + `LiveKit Turn Detector` ~150 ms) handles up to ~30–50 concurrent calls on a standard 8–16 vCPU host within the `150–250 ms` budget without GPU provisioning costs. | Sustained concurrency **>= 50 concurrent calls** per node OR `inference-worker` queue wait `P95 > 40 ms` / degradation rate `> 1%`. | Deploy NVIDIA Triton Inference Server with dynamic batching (`max_queue_delay_microseconds: 5000`) for Smart Turn + Text EOU behind the existing `TurnPredictor` UDS/gRPC interface. |
-| **Compact Dual-Head Multilingual Semantic Model (Phase 6 / Route A)** | **Slice 6.1 implemented** (`HybridEOUPredictor` confidence short-circuit gating + `ONNXBackchannelClassifier` gray-zone pre-filter); the 378 MB `Qwen2.5-0.5B` model remains the primary CPU concurrency bottleneck. | Need `< 25 ms` CPU semantic latency and `< 100 MB` RSS per worker, or need simultaneous Text EOU + high-accuracy multilingual Backchannel classification. | Follow the [Route A iteration plan](./compact-eou-backchannel-plan.md) (**Slices 6.2–6.4**): distill a single dual-head INT8 ONNX encoder (`jhu-clsp/mmBERT-small` or `mDeBERTa-v3-xs`) to replace both `turn-detector-v0.4.1-intl` and standalone Backchannel ONNX. |
+| **Compact Dual-Head Multilingual Semantic Model (Phase 6 / Route A)** | **Slice 6.1 implemented** (`HybridEOUPredictor` confidence short-circuit gating + bidirectional `ONNXBackchannelClassifier` gray-zone pre-filter); the 378 MB `Qwen2.5-0.5B` model remains the primary CPU concurrency bottleneck. | Need `< 25 ms` CPU semantic latency and `<= 200 MB` RSS per worker, or need simultaneous Text EOU + high-accuracy multilingual Backchannel classification. | Follow the [Route A iteration plan](./phase6-compact-eou-backchannel-plan.md) (**Slices 6.2–6.4**): distill a single dual-head INT8 ONNX encoder (`ibm-granite/granite-embedding-97m-multilingual-r2` or vocab-pruned `jhu-clsp/mmBERT-small`) loaded via `UNIFIED_SEMANTIC_MODEL_DIR`. |
 | **E2E Task Completion Eval Gate (G3)** | **Deterministic core implemented** (`eval/calibrate/g3_tool_eval_test.go`: multi-turn tool completion, argument integrity, Prometheus accounting, and mid-tool-call barge-in cancellation cleanliness). | First production LLM-as-a-judge simulated-user benchmark suite. | Extend with multi-turn simulated-user harness scoring free-form task success via LLM-as-a-judge. |
 
 ## 6. Target Latency Budget (P0 + P1 Combined)
