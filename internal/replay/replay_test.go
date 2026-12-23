@@ -68,7 +68,7 @@ func TestFixed500IsPrematureOnLongPauseOnly(t *testing.T) {
 		t.Fatal("no agent audio at all")
 	}
 	first := clock.SamplesToMs(audioEv[0].TsSamples)
-	if !(first >= pauseStart && first < pauseEnd) {
+	if first < pauseStart || first >= pauseEnd {
 		t.Fatalf("first audio at %.1f ms, want inside the pause [%v,%v) for a 500 ms policy", first, pauseStart, pauseEnd)
 	}
 

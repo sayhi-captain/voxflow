@@ -85,10 +85,38 @@ class TestHeuristicPredictor(unittest.TestCase):
                 self.calls += 1
                 return [[self.logit]]
 
-        import numpy as np
+        class _FakeScalar:
+            ndim = 0
+
+            def __init__(self, val):
+                self._val = float(val)
+
+            def __float__(self):
+                return self._val
+
+        class _FakeNP:
+            int64 = int
+
+            @staticmethod
+            def array(data, dtype=None):
+                return data
+
+            @staticmethod
+            def ones_like(data, dtype=None):
+                return [[1 for _ in row] for row in data]
+
+            @staticmethod
+            def zeros_like(data, dtype=None):
+                return [[0 for _ in row] for row in data]
+
+            @staticmethod
+            def squeeze(data):
+                while isinstance(data, list) and len(data) == 1:
+                    data = data[0]
+                return _FakeScalar(data)
 
         clf = ONNXBackchannelClassifier.__new__(ONNXBackchannelClassifier)
-        clf._np = np
+        clf._np = _FakeNP()
         import threading
         clf._lock = threading.Lock()
         clf._tokenizer = _FakeTok()
@@ -120,7 +148,7 @@ class TestHeuristicPredictor(unittest.TestCase):
         self.assertFalse(is_bc)
 
     def test_hybrid_eou_calibration_confidence_and_language_fallback(self) -> None:
-        from server import _calibrate_eou_prob, _normalize_eou_text, fuse_eou_probs
+        from server import EOUFusionOptions, _calibrate_eou_prob, _normalize_eou_text, fuse_eou_probs
 
         self.assertEqual(_normalize_eou_text("Yeah. I feel."), "yeah i feel")
         self.assertAlmostEqual(_calibrate_eou_prob(0.011, 0.011), 0.5, places=4)
@@ -128,16 +156,16 @@ class TestHeuristicPredictor(unittest.TestCase):
         self.assertGreater(_calibrate_eou_prob(0.15, 0.011), 0.90)
 
         # Semantic incomplete veto overrides high acoustic score when ASR is confident.
-        self.assertLessEqual(fuse_eou_probs(0.95, 0.10, True, asr_confidence=0.95), 0.25)
+        self.assertLessEqual(fuse_eou_probs(0.95, 0.10, True, EOUFusionOptions(asr_confidence=0.95)), 0.25)
         # Low ASR confidence trusts acoustic audio_prob instead of noisy text_prob.
-        self.assertGreater(fuse_eou_probs(0.90, 0.10, True, asr_confidence=0.15), 0.75)
+        self.assertGreater(fuse_eou_probs(0.90, 0.10, True, EOUFusionOptions(asr_confidence=0.15)), 0.75)
         # Unsupported TextEOU language falls back directly to acoustic audio_prob.
-        self.assertAlmostEqual(fuse_eou_probs(0.82, 0.10, True, text_supported=False), 0.82, places=4)
+        self.assertAlmostEqual(fuse_eou_probs(0.82, 0.10, True, EOUFusionOptions(text_supported=False)), 0.82, places=4)
         # Complete semantics + decent acoustic yields high fused probability.
         self.assertGreater(fuse_eou_probs(0.80, 0.92, True), 0.85)
         # Strong semantic completeness with moderate ASR confidence lifts a
         # prosodic false negative without allowing noisy mid-turn text to over-boost.
-        self.assertGreater(fuse_eou_probs(0.11, 0.99, True, asr_confidence=0.45), 0.45)
+        self.assertGreater(fuse_eou_probs(0.11, 0.99, True, EOUFusionOptions(asr_confidence=0.45)), 0.45)
         # No text falls back directly to audio_prob.
         self.assertAlmostEqual(fuse_eou_probs(0.73, 0.0, False), 0.73, places=4)
 
@@ -470,22 +498,22 @@ class TestHeuristicPredictor(unittest.TestCase):
             self.assertEqual(_discover_model_dir(bc_dir, candidates=()), bc_dir)
 
     def test_fuse_eou_probs_unfinalized_and_acoustic_incomplete_guard(self) -> None:
-        from server import fuse_eou_probs
+        from server import EOUFusionOptions, fuse_eou_probs
 
         # Unfinalized partial with low audio_prob must NOT be overridden by high text_prob.
-        fused_partial = fuse_eou_probs(0.23, 0.93, True, asr_confidence=None, text_unfinalized=True)
+        fused_partial = fuse_eou_probs(0.23, 0.93, True, EOUFusionOptions(asr_confidence=None, text_unfinalized=True))
         self.assertLessEqual(fused_partial, 0.45)
 
         # Very low text_prob (< 0.15) vetoes even at moderate confidence (e.g. 0.35).
-        fused_incomplete_text = fuse_eou_probs(0.98, 0.03, True, asr_confidence=0.35, text_unfinalized=True)
+        fused_incomplete_text = fuse_eou_probs(0.98, 0.03, True, EOUFusionOptions(asr_confidence=0.35, text_unfinalized=True))
         self.assertLessEqual(fused_incomplete_text, 0.25)
 
         # Finalized high-confidence text lifts moderate audio_prob cleanly with w_text=0.45.
-        fused_final = fuse_eou_probs(0.65, 0.93, True, asr_confidence=0.95, text_unfinalized=False)
+        fused_final = fuse_eou_probs(0.65, 0.93, True, EOUFusionOptions(asr_confidence=0.95, text_unfinalized=False))
         self.assertGreater(fused_final, 0.75)
 
     def test_hybrid_skips_text_eou_on_unfinalized_partial_by_default(self) -> None:
-        from server import BasePredictor, HybridEOUPredictor, fuse_eou_probs
+        from server import BasePredictor, EOUFusionOptions, HybridEOUPredictor, fuse_eou_probs
 
         class _FakeAudio(BasePredictor):
             version = "fake-audio"
@@ -535,7 +563,9 @@ class TestHeuristicPredictor(unittest.TestCase):
         self.assertEqual(text.calls, 1)
         self.assertAlmostEqual(res3.text_prob, 0.94, places=4)
         self.assertAlmostEqual(
-            res3.eou_prob, fuse_eou_probs(0.72, 0.94, True, asr_confidence=0.95, text_unfinalized=False), places=4
+            res3.eou_prob,
+            fuse_eou_probs(0.72, 0.94, True, EOUFusionOptions(asr_confidence=0.95, text_unfinalized=False)),
+            places=4,
         )
 
         # 4. Explicit opt-in (text_on_partial=True, e.g. GPU deployments) invokes TextEOU on partial.

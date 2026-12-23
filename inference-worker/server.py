@@ -471,42 +471,57 @@ def _calibrate_eou_prob(raw_p: float, threshold: float, slope: float = 1.2) -> f
     return _sigmoid(slope * math.log(p / th))
 
 
+@dataclass(frozen=True)
+class EOUFusionOptions:
+    """Optional ASR quality and policy parameters for hybrid EOU fusion."""
+
+    asr_confidence: Optional[float] = None
+    text_supported: bool = True
+    text_unfinalized: bool = False
+    base_text_weight: float = 0.45
+    veto_threshold: float = 0.25
+
+
+_DEFAULT_EOU_FUSION_OPTIONS = EOUFusionOptions()
+
+
+def _effective_asr_confidence(asr_confidence: Optional[float], text_unfinalized: bool) -> float:
+    if asr_confidence is None:
+        return 0.55 if text_unfinalized else 1.0
+    conf = max(0.0, min(1.0, float(asr_confidence)))
+    return min(conf, 0.55) if text_unfinalized else conf
+
+
+def _compute_text_weight(conf: float, text_prob: float, base_text_weight: float, text_unfinalized: bool) -> float:
+    base_w = max(0.0, min(1.0, float(base_text_weight)))
+    w_text = min(0.20, base_w) * (conf / 0.35) if conf < 0.35 else base_w * conf
+    if not text_unfinalized and text_prob >= 0.90 and conf >= 0.40:
+        return max(w_text, base_w)
+    return w_text
+
+
 def fuse_eou_probs(
     audio_prob: float,
     text_prob: float,
     has_text: bool,
-    asr_confidence: Optional[float] = None,
-    text_supported: bool = True,
-    text_unfinalized: bool = False,
-    base_text_weight: float = 0.45,
-    veto_threshold: float = 0.25,
+    options: Optional[EOUFusionOptions] = None,
 ) -> float:
     """Combine acoustic and semantic EOU probabilities with language-support,
     transcript finality, and ASR-confidence weighting plus symmetric incomplete guards."""
-    if not has_text or not text_supported:
+    opts = _DEFAULT_EOU_FUSION_OPTIONS if options is None else options
+    if not has_text or not opts.text_supported:
         return max(0.01, min(0.99, audio_prob))
-    if asr_confidence is None:
-        conf = 0.55 if text_unfinalized else 1.0
-    else:
-        conf = max(0.0, min(1.0, float(asr_confidence)))
-        if text_unfinalized:
-            conf = min(conf, 0.55)
-    base_w = max(0.0, min(1.0, float(base_text_weight)))
-    if conf < 0.35:
-        w_text = min(0.20, base_w) * (conf / 0.35)
-    else:
-        w_text = base_w * conf
-    if not text_unfinalized and text_prob >= 0.90 and conf >= 0.40:
-        w_text = max(w_text, base_w)
+    conf = _effective_asr_confidence(opts.asr_confidence, opts.text_unfinalized)
+    w_text = _compute_text_weight(conf, text_prob, opts.base_text_weight, opts.text_unfinalized)
     fused = w_text * text_prob + (1.0 - w_text) * audio_prob
-    veto_hi = max(0.0, min(0.95, float(veto_threshold)))
+    veto_hi = max(0.0, min(0.95, float(opts.veto_threshold)))
     veto_lo = max(0.0, min(veto_hi, 0.15))
     if (conf >= 0.50 and text_prob < veto_hi) or (conf >= 0.30 and text_prob < veto_lo):
         fused = min(fused, 0.25)
     # Symmetric acoustic-incomplete guard: when raw audio strongly indicates
     # mid-sentence prosody and streaming ASR has not finalized the utterance,
     # prevent a prematurely punctuated partial from forcing an early commit.
-    if text_unfinalized and audio_prob < 0.30:
+    if opts.text_unfinalized and audio_prob < 0.30:
         fused = min(fused, 0.45)
     return max(0.01, min(0.99, fused))
 
@@ -822,11 +837,13 @@ class HybridEOUPredictor(BasePredictor):
                 audio_prob,
                 text_prob,
                 True,
-                asr_confidence=asr_confidence,
-                text_supported=text_supported,
-                text_unfinalized=text_unfinalized,
-                base_text_weight=self._text_weight,
-                veto_threshold=self._veto_thresh,
+                EOUFusionOptions(
+                    asr_confidence=asr_confidence,
+                    text_supported=text_supported,
+                    text_unfinalized=text_unfinalized,
+                    base_text_weight=self._text_weight,
+                    veto_threshold=self._veto_thresh,
+                ),
             )
             return PredictResult(
                 eou_prob=eou_prob,
@@ -852,11 +869,13 @@ class HybridEOUPredictor(BasePredictor):
             audio_prob,
             text_prob,
             True,
-            asr_confidence=asr_confidence,
-            text_supported=text_supported,
-            text_unfinalized=text_unfinalized,
-            base_text_weight=self._text_weight,
-            veto_threshold=self._veto_thresh,
+            EOUFusionOptions(
+                asr_confidence=asr_confidence,
+                text_supported=text_supported,
+                text_unfinalized=text_unfinalized,
+                base_text_weight=self._text_weight,
+                veto_threshold=self._veto_thresh,
+            ),
         )
         return PredictResult(
             eou_prob=eou_prob,
@@ -908,11 +927,13 @@ class HybridEOUPredictor(BasePredictor):
             ap,
             text_prob,
             True,
-            asr_confidence=asr_confidence,
-            text_supported=text_supported,
-            text_unfinalized=text_unfinalized,
-            base_text_weight=self._text_weight,
-            veto_threshold=self._veto_thresh,
+            EOUFusionOptions(
+                asr_confidence=asr_confidence,
+                text_supported=text_supported,
+                text_unfinalized=text_unfinalized,
+                base_text_weight=self._text_weight,
+                veto_threshold=self._veto_thresh,
+            ),
         )
         return PredictResult(eou_prob, ap, text_prob, text_infer_ms=text_ms, lock_wait_ms=wait_ms)
 
@@ -949,6 +970,47 @@ class BaseBackchannelClassifier:
         raise NotImplementedError
 
 
+def _compile_escape_phrases(phrases: Tuple[str, ...]) -> Tuple[Tuple[bool, str], ...]:
+    compiled: List[Tuple[bool, str]] = []
+    for phrase in phrases:
+        p_compact = PUNCT_STRIP_RE.sub("", phrase)
+        if not p_compact:
+            continue
+        if any(_is_compact_script_char(ch) for ch in p_compact):
+            compiled.append((True, p_compact))
+            continue
+        p_norm = PUNCT_STRIP_RE.sub(" ", phrase).strip()
+        if p_norm:
+            compiled.append((False, f" {p_norm} "))
+    return tuple(compiled)
+
+
+def _classify_empty_backchannel(speech_ms: int) -> Tuple[bool, float, str]:
+    if speech_ms <= 350:
+        return True, 0.82, "noise"
+    if speech_ms <= 550:
+        return True, 0.65, "short_vocal"
+    return False, 0.78, "interruption"
+
+
+def _classify_brief_backchannel(raw: str, speech_ms: int) -> Tuple[bool, float, str]:
+    units, compact_runes, total_runes = _measure_utterance_units(raw)
+    is_brief = compact_runes <= 4 and total_runes <= 10 and (units <= 2 or (units <= 3 and speech_ms <= 400))
+    if not is_brief:
+        return False, 0.90, "interruption"
+    if speech_ms <= 650:
+        if units == 1 and speech_ms <= 450:
+            conf = 0.92
+        elif speech_ms > 500:
+            conf = 0.80
+        else:
+            conf = 0.88
+        return True, conf, "backchannel"
+    if speech_ms <= 850:
+        return True, 0.68, "backchannel"
+    return False, 0.90, "interruption"
+
+
 class UniversalBackchannelClassifier(BaseBackchannelClassifier):
     """Language-agnostic acoustic + Unicode structural backchannel classifier.
 
@@ -965,6 +1027,18 @@ class UniversalBackchannelClassifier(BaseBackchannelClassifier):
             env_raw = os.environ.get("INFER_ESCAPE_PHRASES", "").strip()
             raw_phrases = [p.strip().lower() for p in env_raw.split(",") if p.strip()] if env_raw else []
         self._escape_phrases = tuple(p.lower() for p in raw_phrases if p)
+        self._compiled_escape = _compile_escape_phrases(self._escape_phrases)
+
+    def _matches_escape(self, raw_lower: str, compact: str) -> bool:
+        if not compact or not self._compiled_escape:
+            return False
+        norm = PUNCT_STRIP_RE.sub(" ", raw_lower).strip()
+        padded = f" {norm} "
+        for is_compact, needle in self._compiled_escape:
+            haystack = compact if is_compact else padded
+            if needle in haystack:
+                return True
+        return False
 
     def classify(
         self,
@@ -975,46 +1049,16 @@ class UniversalBackchannelClassifier(BaseBackchannelClassifier):
         agent_text: str = "",
     ) -> Tuple[bool, float, str]:
         raw = (text or "").strip()
-        compact = PUNCT_STRIP_RE.sub("", raw.lower())
+        raw_lower = raw.lower()
+        compact = PUNCT_STRIP_RE.sub("", raw_lower)
 
-        if compact and self._escape_phrases:
-            norm = PUNCT_STRIP_RE.sub(" ", raw.lower()).strip()
-            padded = f" {norm} "
-            for phrase in self._escape_phrases:
-                p_compact = PUNCT_STRIP_RE.sub("", phrase)
-                if not p_compact:
-                    continue
-                if any(_is_compact_script_char(ch) for ch in p_compact):
-                    if p_compact in compact:
-                        return False, 0.97, "escape_keyword"
-                else:
-                    p_norm = PUNCT_STRIP_RE.sub(" ", phrase).strip()
-                    if p_norm and f" {p_norm} " in padded:
-                        return False, 0.97, "escape_keyword"
-
+        if self._matches_escape(raw_lower, compact):
+            return False, 0.97, "escape_keyword"
         if not compact:
-            if speech_ms <= 350:
-                return True, 0.82, "noise"
-            if speech_ms <= 550:
-                return True, 0.65, "short_vocal"
-            return False, 0.78, "interruption"
-
+            return _classify_empty_backchannel(speech_ms)
         if raw.endswith(("?", "？", "؟", "!", "！")):
             return False, 0.92, "interruption"
-
-        units, compact_runes, total_runes = _measure_utterance_units(raw)
-        is_brief = compact_runes <= 4 and total_runes <= 10 and (units <= 2 or (units <= 3 and speech_ms <= 400))
-        if is_brief and speech_ms <= 650:
-            if units == 1 and speech_ms <= 450:
-                conf = 0.92
-            elif speech_ms > 500:
-                conf = 0.80
-            else:
-                conf = 0.88
-            return True, conf, "backchannel"
-        if is_brief and speech_ms <= 850:
-            return True, 0.68, "backchannel"
-        return False, 0.90, "interruption"
+        return _classify_brief_backchannel(raw, speech_ms)
 
 
 class ONNXBackchannelClassifier(BaseBackchannelClassifier):

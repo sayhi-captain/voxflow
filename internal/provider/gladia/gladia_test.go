@@ -152,7 +152,7 @@ func TestBuildLanguageConfig(t *testing.T) {
 }
 
 func TestDialInitHTTPError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "invalid api key", http.StatusUnauthorized)
 	}))
 	defer srv.Close()

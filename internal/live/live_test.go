@@ -60,7 +60,7 @@ type echoLLM struct {
 	delay time.Duration
 }
 
-func (l *echoLLM) Generate(ctx context.Context, req provider.LLMRequest, sink func(provider.LLMChunk)) error {
+func (l *echoLLM) Generate(_ context.Context, req provider.LLMRequest, sink func(provider.LLMChunk)) error {
 	l.reqs.Add(1)
 	go func() {
 		time.Sleep(l.delay)
@@ -77,7 +77,7 @@ type toneIn struct {
 	first bool
 }
 
-func (toneTTS) Open(ctx context.Context, _ provider.TTSRequest, sink func(provider.TTSAudio)) (provider.TTSInput, error) {
+func (toneTTS) Open(_ context.Context, _ provider.TTSRequest, sink func(provider.TTSAudio)) (provider.TTSInput, error) {
 	return &toneIn{sink: sink, first: true}, nil
 }
 func (t *toneIn) Push(text string, last bool) error {

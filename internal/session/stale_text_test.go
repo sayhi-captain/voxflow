@@ -99,7 +99,7 @@ func TestInitialEmptyASRHeldBySyncBarrierUntilGrace(t *testing.T) {
 		PHi:             0.8,
 		PLo:             0.3,
 	})
-	pred := &syncTurnPredictor{fn: func(req provider.TurnRequest) provider.TurnResult {
+	pred := &syncTurnPredictor{fn: func(_ provider.TurnRequest) provider.TurnResult {
 		return provider.TurnResult{EOUProb: 0.96, AudioProb: 0.96, TextProb: 0.98}
 	}}
 	s := New(Deps{

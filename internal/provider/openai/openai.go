@@ -322,7 +322,7 @@ func (l *LLM) doWithRetry(ctx context.Context, endpoint, cacheKey string, msgs [
 			return nil, fmt.Errorf("openai: %w", err)
 		}
 		if l.cfg.OnTiming != nil {
-			hr = hr.WithContext(httptrace.WithClientTrace(hr.Context(), st.clientTrace()))
+			hr = hr.WithContext(httptrace.WithClientTrace(ctx, st.clientTrace()))
 		}
 
 		r, err := l.cfg.Client.Do(hr)

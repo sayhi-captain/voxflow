@@ -118,13 +118,13 @@ func TestHTTPErrorAndMidStreamErrorAndEarlyEOF(t *testing.T) {
 		handler http.HandlerFunc
 		want    string
 	}{
-		"401": {func(w http.ResponseWriter, r *http.Request) {
+		"401": {func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, `{"error":{"message":"bad key"}}`, http.StatusUnauthorized)
 		}, "401"},
-		"in-stream error": {func(w http.ResponseWriter, r *http.Request) {
+		"in-stream error": {func(w http.ResponseWriter, _ *http.Request) {
 			sse(w, `data: {"error":{"message":"overloaded"}}`)
 		}, "overloaded"},
-		"truncated": {func(w http.ResponseWriter, r *http.Request) {
+		"truncated": {func(w http.ResponseWriter, _ *http.Request) {
 			sse(w, `data: {"choices":[{"delta":{"content":"partial"}}]}`)
 		}, "ended early"},
 	}
@@ -537,7 +537,7 @@ func TestSerializesToolsAndToolHistoryMessages(t *testing.T) {
 }
 
 func TestStreamsSingleAndParallelToolCallsAcrossFragments(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		sse(w,
 			`data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"get_","arguments":""}}]}}]}`,
 			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"{\"city\":"}}]}}]}`,
@@ -581,7 +581,7 @@ func TestStreamsTextAndToolCallsAndFallbackFinishReason(t *testing.T) {
 	}
 	for name, lines := range cases {
 		t.Run(name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				sse(w, lines...)
 			}))
 			defer srv.Close()

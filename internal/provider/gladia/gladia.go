@@ -344,7 +344,7 @@ func (a *ASR) readLoop() {
 		op, data, err := a.conn.ReadMessage()
 		if err != nil {
 			var ce *ws.CloseError
-			if !a.closed.Load() && !(errors.As(err, &ce) && ce.Code == ws.CloseNormal) {
+			if !a.closed.Load() && (!errors.As(err, &ce) || ce.Code != ws.CloseNormal) {
 				a.mu.Lock()
 				a.err = err
 				a.mu.Unlock()

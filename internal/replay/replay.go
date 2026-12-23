@@ -33,7 +33,7 @@ type Options struct {
 	SessionID uint32
 	Manifest  *telemetry.Manifest
 	// ASREvents, when non-empty, feeds deterministic timestamped transcripts
-	// via ReplayASR so dynamic_lexical and text-arm dynamic_prob receive text.
+	// via ASR so dynamic_lexical and text-arm dynamic_prob receive text.
 	ASREvents []ASREvent
 	// VADStrategy overrides the VAD model ("energy" | "silero"; default "energy").
 	VADStrategy     string
@@ -122,10 +122,10 @@ func Run(cfg experiment.Config, samples []int16, opt Options) (*Result, error) {
 
 	var (
 		asr       provider.StreamingASR = provider.NewNullASR()
-		replayASR *ReplayASR
+		replayASR *ASR
 	)
 	if len(opt.ASREvents) > 0 {
-		replayASR = NewReplayASR(opt.ASREvents)
+		replayASR = NewASR(opt.ASREvents)
 		asr = replayASR
 	}
 

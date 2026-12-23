@@ -358,7 +358,15 @@ func (s *Server) ServeOffer(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	callCtx := context.WithoutCancel(r.Context())
-	tr := newRTCTransport(callCtx, pc, outTrack, codec, r.RemoteAddr, s.cfg.DisconnectGrace, s.cfg.ConnectTimeout, s.log)
+	tr := newRTCTransport(callCtx, rtcTransportConfig{
+		PC:              pc,
+		OutTrack:        outTrack,
+		Codec:           codec,
+		Remote:          r.RemoteAddr,
+		DisconnectGrace: s.cfg.DisconnectGrace,
+		ConnectTimeout:  s.cfg.ConnectTimeout,
+		Log:             s.log,
+	})
 
 	offer := webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,

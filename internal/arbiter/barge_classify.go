@@ -169,49 +169,58 @@ func ClassifyLocal(text string, speechMs uint32) provider.BackchannelResult {
 	}
 }
 
-// NewEscapePhraseMatcher builds a boundary-aware EscapeMatcher from a list of
-// caller-supplied phrases. Space-delimited phrases require whole-token boundary
-// matching (so "no" never matches "know" or "nothing"), while compact-script
-// phrases (Han/Kana/Hangul/Thai) match against normalized compact runs.
-func NewEscapePhraseMatcher(phrases []string) func(string) bool {
-	type compiled struct {
-		spaced    string
-		compact   string
-		isCompact bool
+type escapePhrase struct {
+	needle    string
+	isCompact bool
+}
+
+func (p escapePhrase) matches(padded, compact string) bool {
+	if p.isCompact {
+		return strings.Contains(compact, p.needle)
 	}
-	var list []compiled
+	return strings.Contains(padded, p.needle)
+}
+
+func compileEscapePhrases(phrases []string) []escapePhrase {
+	var list []escapePhrase
 	for _, raw := range phrases {
 		sp, cp := normalizeBargeText(raw)
 		if cp == "" {
 			continue
 		}
-		hasCompact := false
-		for _, r := range cp {
-			if lang.IsCompactScript(r) {
-				hasCompact = true
-				break
-			}
+		if strings.IndexFunc(cp, lang.IsCompactScript) >= 0 {
+			list = append(list, escapePhrase{needle: cp, isCompact: true})
+		} else {
+			list = append(list, escapePhrase{needle: " " + sp + " ", isCompact: false})
 		}
-		list = append(list, compiled{spaced: sp, compact: cp, isCompact: hasCompact})
 	}
+	return list
+}
+
+func matchEscapePhrases(list []escapePhrase, text string) bool {
+	spaced, compact := normalizeBargeText(text)
+	if compact == "" {
+		return false
+	}
+	padded := " " + spaced + " "
+	for _, p := range list {
+		if p.matches(padded, compact) {
+			return true
+		}
+	}
+	return false
+}
+
+// NewEscapePhraseMatcher builds a boundary-aware EscapeMatcher from a list of
+// caller-supplied phrases. Space-delimited phrases require whole-token boundary
+// matching (so "no" never matches "know" or "nothing"), while compact-script
+// phrases (Han/Kana/Hangul/Thai) match against normalized compact runs.
+func NewEscapePhraseMatcher(phrases []string) func(string) bool {
+	list := compileEscapePhrases(phrases)
 	if len(list) == 0 {
 		return nil
 	}
 	return func(text string) bool {
-		spaced, compact := normalizeBargeText(text)
-		if compact == "" {
-			return false
-		}
-		padded := " " + spaced + " "
-		for _, p := range list {
-			if p.isCompact {
-				if strings.Contains(compact, p.compact) {
-					return true
-				}
-			} else if strings.Contains(padded, " "+p.spaced+" ") {
-				return true
-			}
-		}
-		return false
+		return matchEscapePhrases(list, text)
 	}
 }

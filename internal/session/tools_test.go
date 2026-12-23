@@ -257,7 +257,7 @@ func TestBargeInCancelsInFlightToolExecutionImmediately(t *testing.T) {
 	toolStarted := make(chan struct{})
 	toolCancelled := make(chan error, 1)
 
-	exec := funcToolExecutor{fn: func(ctx context.Context, call provider.ToolCall) (string, error) {
+	exec := funcToolExecutor{fn: func(ctx context.Context, _ provider.ToolCall) (string, error) {
 		close(toolStarted)
 		<-ctx.Done()
 		toolCancelled <- ctx.Err()

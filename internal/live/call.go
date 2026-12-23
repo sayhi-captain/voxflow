@@ -195,14 +195,14 @@ func (s *Server) RunTransportCall(parentCtx context.Context, tr CallTransport, i
 
 	rawASR, err := s.openASR(ctx, initialLang)
 	if err != nil {
-		c.failEarly("asr_unavailable", "speech recognition unavailable: "+err.Error(), "asr_connect_failed", err)
+		c.failEarly(ctx, "asr_unavailable", "speech recognition unavailable: "+err.Error(), "asr_connect_failed", err)
 		return
 	}
 	asr := newSwitchableASR(rawASR)
 	policy, err := s.buildEndpointPolicy()
 	if err != nil {
 		_ = asr.Close()
-		c.failEarly("endpoint_unavailable", "endpoint unavailable", "endpoint_strategy_failed", err)
+		c.failEarly(ctx, "endpoint_unavailable", "endpoint unavailable", "endpoint_strategy_failed", err)
 		return
 	}
 
@@ -223,10 +223,10 @@ func (s *Server) RunTransportCall(parentCtx context.Context, tr CallTransport, i
 	sess := c.newSession(clk, policy, asr, initialLang, rawAudio)
 	sess.Start(nil)
 	c.startAutoHangup()
-	c.warmProvider("tts", s.cfg.TTS, initialLang)
-	c.warmProvider("llm", s.cfg.LLM, "")
+	c.warmProvider(ctx, "tts", s.cfg.TTS, initialLang)
+	c.warmProvider(ctx, "llm", s.cfg.LLM, "")
 	s.cfg.Pacer.Add(id, s.cfg.PacerClock.Now(), func(pacer.Due) { sess.PumpFrame() })
-	asrDone := startASRForwarder(asr, sess)
+	asrDone := startASRForwarder(asr, sess) //nolint:contextcheck // session manages per-generation contexts internally
 
 	inHz, outHz := wireRatesOf(tr)
 	c.sendJSON(s.readyMessage(c.uuid, tr, initialLang, inHz, outHz))
@@ -256,7 +256,7 @@ func (s *Server) RunTransportCall(parentCtx context.Context, tr CallTransport, i
 	sess.Close()
 	c.rec.Close()
 	c.wg.Wait()
-	c.logEnded(sess.Stats(), ingestErr)
+	c.logEnded(ctx, sess.Stats(), ingestErr)
 }
 
 func (s *Server) effectiveCapabilities() session.Capabilities {
@@ -292,18 +292,18 @@ func (s *Server) readyMessage(callID string, tr CallTransport, lang string, inHz
 }
 
 // failEarly reports a pre-session failure to the client and ends the call.
-func (c *call) failEarly(closeReason, clientMsg, logEvent string, err error) {
-	c.log.LogAttrs(c.ctx, slog.LevelError, "call_init_failed", slog.String("stage", logEvent), slog.String("err", err.Error()))
+func (c *call) failEarly(ctx context.Context, closeReason, clientMsg, logEvent string, err error) {
+	c.log.LogAttrs(ctx, slog.LevelError, "call_init_failed", slog.String("stage", logEvent), slog.String("err", err.Error()))
 	c.sendJSON(map[string]string{"type": "error", "message": clientMsg})
 	t := time.NewTimer(200 * time.Millisecond) // let the error message flush
 	select {
 	case <-t.C:
-	case <-c.ctx.Done():
+	case <-ctx.Done():
 	}
 	t.Stop()
 	c.cancel()
 	c.wg.Wait()
-	c.log.LogAttrs(context.WithoutCancel(c.ctx), slog.LevelInfo, "call_ended",
+	c.log.LogAttrs(context.WithoutCancel(ctx), slog.LevelInfo, "call_ended",
 		slog.String("hangup_reason", ""), slog.String("close_reason", closeReason),
 		slog.Int64("duration_ms", time.Since(c.start).Milliseconds()),
 		slog.Uint64("turns_answered", 0), slog.Uint64("cancelled", 0), slog.Uint64("discarded_empty", 0))
@@ -407,19 +407,19 @@ func parseWarmLangs(spec string) []string {
 }
 
 // warmProvider opens TTS/LLM connections early so the first reply skips handshake latency.
-func (c *call) warmProvider(name string, v any, langSpec string) {
+func (c *call) warmProvider(ctx context.Context, name string, v any, langSpec string) {
 	langs := parseWarmLangs(langSpec)
 	wl, hasLangWarm := v.(interface {
 		WarmLanguages(context.Context, []string) error
 	})
 	w, hasWarm := v.(interface{ Warm(context.Context) error })
-	if !(len(langs) > 0 && hasLangWarm) && !hasWarm {
+	if (len(langs) == 0 || !hasLangWarm) && !hasWarm {
 		return
 	}
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		wctx, wcancel := context.WithTimeout(c.ctx, 10*time.Second)
+		wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
 		defer wcancel()
 		var err error
 		if len(langs) > 0 && hasLangWarm {
@@ -445,7 +445,7 @@ func startASRForwarder(asr *switchableASR, sess *session.Session) <-chan struct{
 	return done
 }
 
-func (c *call) logEnded(stats session.Stats, ingestErr error) {
+func (c *call) logEnded(ctx context.Context, stats session.Stats, ingestErr error) {
 	c.hangupMu.Lock()
 	hReason := c.hangupReason
 	c.hangupMu.Unlock()
@@ -457,7 +457,7 @@ func (c *call) logEnded(stats session.Stats, ingestErr error) {
 			closeReason = ingestErr.Error()
 		}
 	}
-	logCtx := context.WithoutCancel(c.ctx)
+	logCtx := context.WithoutCancel(ctx)
 	if d, ok := c.tr.(interface{ Dropped() uint64 }); ok && d.Dropped() > 0 {
 		c.log.LogAttrs(logCtx, slog.LevelWarn, "outbound_messages_dropped", slog.Uint64("count", d.Dropped()))
 	}

@@ -176,7 +176,7 @@ func TestTierASmoke(t *testing.T) {
 				res := eng.ProcessTick(batch)
 				for i, ss := range mine {
 					ss.s.OnVAD(res[i])
-					ss.s.Tick()
+					ss.s.Tick() //nolint:contextcheck // session manages per-generation contexts internally
 				}
 				tickWork.Observe(float64(time.Since(w0)) / float64(time.Millisecond))
 				pts += audio.VADBlock

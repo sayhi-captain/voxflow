@@ -58,21 +58,34 @@ type rtcTransport struct {
 
 var _ live.CallTransport = (*rtcTransport)(nil)
 
-func newRTCTransport(ctx context.Context, pc *webrtc.PeerConnection, outTrack *webrtc.TrackLocalStaticSample, codec AudioCodec, remote string, disconnectGrace, connectTimeout time.Duration, log *slog.Logger) *rtcTransport {
+type rtcTransportConfig struct {
+	PC              *webrtc.PeerConnection
+	OutTrack        *webrtc.TrackLocalStaticSample
+	Codec           AudioCodec
+	Remote          string
+	DisconnectGrace time.Duration
+	ConnectTimeout  time.Duration
+	Log             *slog.Logger
+}
+
+func newRTCTransport(ctx context.Context, cfg rtcTransportConfig) *rtcTransport {
+	disconnectGrace := cfg.DisconnectGrace
 	if disconnectGrace <= 0 {
 		disconnectGrace = defaultRTCDisconnectGrace
 	}
+	connectTimeout := cfg.ConnectTimeout
 	if connectTimeout <= 0 {
 		connectTimeout = rtcConnectTimeout
 	}
+	pc := cfg.PC
 	tr := &rtcTransport{
 		ctx:             ctx,
 		pc:              pc,
-		outTrack:        outTrack,
-		codec:           codec,
+		outTrack:        cfg.OutTrack,
+		codec:           cfg.Codec,
 		fader:           NewGainFader(),
-		remote:          remote,
-		log:             log,
+		remote:          cfg.Remote,
+		log:             cfg.Log,
 		disconnectGrace: disconnectGrace,
 		inAudioCh:       make(chan []int16, 128),
 		inCtrlCh:        make(chan []byte, 64),

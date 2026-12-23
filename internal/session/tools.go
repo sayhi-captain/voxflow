@@ -113,7 +113,6 @@ type toolExecSpec struct {
 type toolRoundReq struct {
 	gen              uint64
 	round            int
-	ctx              context.Context
 	log              *slog.Logger
 	exec             provider.ToolExecutor
 	assistantContent string
@@ -186,10 +185,10 @@ func (s *Session) handleToolCalls(gen uint64, c provider.LLMChunk) {
 			"idempotency_key": execCall.IdempotencyKey,
 		})
 	}
+	genCtx := s.genCtx
 	req := toolRoundReq{
 		gen:              gen,
 		round:            round,
-		ctx:              s.genCtx,
 		log:              s.genLog,
 		exec:             s.d.ToolExecutor,
 		assistantContent: assistantContent,
@@ -198,13 +197,13 @@ func (s *Session) handleToolCalls(gen uint64, c provider.LLMChunk) {
 	}
 	s.mu.Unlock()
 
-	go s.runToolRound(req)
+	go s.runToolRound(genCtx, req)
 }
 
-func (s *Session) executeToolSpec(req toolRoundReq, spec toolExecSpec) toolExecResult {
+func (s *Session) executeToolSpec(ctx context.Context, req toolRoundReq, spec toolExecSpec) toolExecResult {
 	call := spec.call
 	if req.log != nil {
-		req.log.LogAttrs(req.ctx, slog.LevelInfo, "tool_call_started",
+		req.log.LogAttrs(ctx, slog.LevelInfo, "tool_call_started",
 			slog.Int("round", req.round),
 			slog.String("tool_call_id", call.ID),
 			slog.String("tool_name", call.Name),
@@ -212,7 +211,7 @@ func (s *Session) executeToolSpec(req toolRoundReq, spec toolExecSpec) toolExecR
 			slog.String("idempotency_key", call.IdempotencyKey),
 		)
 	}
-	toolCtx, toolCancel := context.WithTimeout(req.ctx, spec.timeout)
+	toolCtx, toolCancel := context.WithTimeout(ctx, spec.timeout)
 	defer toolCancel()
 
 	start := time.Now()
@@ -221,8 +220,8 @@ func (s *Session) executeToolSpec(req toolRoundReq, spec toolExecSpec) toolExecR
 
 	// Distinguish per-tool timeout (parent genCtx still active -> report
 	// timeout error to LLM) from parent generation cancellation (barge-in).
-	if req.ctx.Err() != nil || (errors.Is(err, context.Canceled) && toolCtx.Err() != context.DeadlineExceeded) {
-		s.handleCancelledTool(req, spec, err, durMs)
+	if ctx.Err() != nil || (errors.Is(err, context.Canceled) && toolCtx.Err() != context.DeadlineExceeded) {
+		s.handleCancelledTool(ctx, req, spec, err, durMs)
 		return toolExecResult{}
 	}
 
@@ -240,19 +239,19 @@ func (s *Session) executeToolSpec(req toolRoundReq, spec toolExecSpec) toolExecR
 		if err != nil {
 			attrs = append(attrs, slog.String("error", err.Error()))
 		}
-		req.log.LogAttrs(req.ctx, slog.LevelInfo, "tool_call_completed", attrs...)
+		req.log.LogAttrs(ctx, slog.LevelInfo, "tool_call_completed", attrs...)
 	}
 	return res
 }
 
-func (s *Session) handleCancelledTool(req toolRoundReq, spec toolExecSpec, err error, durMs float64) {
+func (s *Session) handleCancelledTool(ctx context.Context, req toolRoundReq, spec toolExecSpec, err error, durMs float64) {
 	cancelErr := err
 	if cancelErr == nil {
-		cancelErr = req.ctx.Err()
+		cancelErr = ctx.Err()
 	}
 	call := spec.call
 	if req.log != nil {
-		req.log.LogAttrs(req.ctx, slog.LevelWarn, "tool_call_cancelled",
+		req.log.LogAttrs(ctx, slog.LevelWarn, "tool_call_cancelled",
 			slog.Int("round", req.round),
 			slog.String("tool_call_id", call.ID),
 			slog.String("tool_name", call.Name),
@@ -282,20 +281,20 @@ func formatToolExecResult(spec toolExecSpec, toolCtxErr error, out string, err e
 	return toolExecResult{output: fmt.Sprintf("error: %s", err.Error())}
 }
 
-func (s *Session) runToolRound(req toolRoundReq) {
+func (s *Session) runToolRound(ctx context.Context, req toolRoundReq) {
 	results := make([]toolExecResult, len(req.specs))
 	var wg sync.WaitGroup
 	wg.Add(len(req.specs))
 	for i, sp := range req.specs {
 		go func(idx int, spec toolExecSpec) {
 			defer wg.Done()
-			results[idx] = s.executeToolSpec(req, spec)
+			results[idx] = s.executeToolSpec(ctx, req, spec)
 		}(i, sp)
 	}
 	wg.Wait()
 
 	s.mu.Lock()
-	if s.closed || !s.id.AcceptAgent(req.gen) || req.ctx.Err() != nil {
+	if s.closed || !s.id.AcceptAgent(req.gen) || ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -305,7 +304,7 @@ func (s *Session) runToolRound(req toolRoundReq) {
 	s.mu.Unlock()
 
 	sink := func(c provider.LLMChunk) { s.onLLM(req.gen, c) }
-	if err := s.d.LLM.Generate(req.ctx, llmReq, sink); err != nil {
+	if err := s.d.LLM.Generate(ctx, llmReq, sink); err != nil {
 		sink(provider.LLMChunk{Err: err})
 	}
 }

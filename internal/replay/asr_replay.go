@@ -75,38 +75,38 @@ func ASREventsFromAnnotationWithDelays(ann *dataset.Annotation, partialDelayMs, 
 	return evs
 }
 
-// ReplayASR feeds timestamped transcripts deterministically as sample time advances.
-type ReplayASR struct {
+// ASR feeds timestamped transcripts deterministically as sample time advances.
+type ASR struct {
 	events []ASREvent
 	cursor int
 	ch     chan provider.ASRResult
 }
 
-var _ provider.StreamingASR = (*ReplayASR)(nil)
+var _ provider.StreamingASR = (*ASR)(nil)
 
-// NewReplayASR constructs a ReplayASR sorted by AtMs.
-func NewReplayASR(events []ASREvent) *ReplayASR {
+// NewASR constructs an ASR sorted by AtMs.
+func NewASR(events []ASREvent) *ASR {
 	cp := append([]ASREvent(nil), events...)
 	sort.SliceStable(cp, func(i, j int) bool { return cp[i].AtMs < cp[j].AtMs })
-	return &ReplayASR{
+	return &ASR{
 		events: cp,
 		ch:     make(chan provider.ASRResult),
 	}
 }
 
 // Push implements provider.StreamingASR.
-func (*ReplayASR) Push([]byte, int64) error { return nil }
+func (*ASR) Push([]byte, int64) error { return nil }
 
 // Finalize implements provider.StreamingASR.
-func (*ReplayASR) Finalize(context.Context) error { return nil }
+func (*ASR) Finalize(context.Context) error { return nil }
 
 // Results implements provider.StreamingASR.
-func (r *ReplayASR) Results() <-chan provider.ASRResult {
+func (r *ASR) Results() <-chan provider.ASRResult {
 	return r.ch
 }
 
 // PopDue returns all events with AtMs <= nowSamples (in chronological order).
-func (r *ReplayASR) PopDue(nowSamples int64) []provider.ASRResult {
+func (r *ASR) PopDue(nowSamples int64) []provider.ASRResult {
 	var out []provider.ASRResult
 	for r.cursor < len(r.events) {
 		ev := r.events[r.cursor]

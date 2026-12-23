@@ -142,12 +142,12 @@ func (s *Session) onLLMStream(gen uint64, c provider.LLMChunk) {
 	}
 	in := plan.ttsIn
 	if plan.needOpen {
-		in = s.ensureTTSOpen(gen, plan.ctx, plan.req)
+		in = s.ensureTTSOpen(plan.ctx, gen, plan.req)
 	}
 	if in == nil {
 		return
 	}
-	s.pushTTSChunks(gen, plan.ctx, in, plan.chunks, c.Final)
+	s.pushTTSChunks(plan.ctx, gen, in, plan.chunks, c.Final)
 }
 
 func (s *Session) consumeLLMChunkLocked(gen uint64, c provider.LLMChunk) (llmStreamPlan, bool) {
@@ -206,7 +206,7 @@ func (s *Session) consumeLLMChunkLocked(gen uint64, c provider.LLMChunk) (llmStr
 	}, true
 }
 
-func (s *Session) ensureTTSOpen(gen uint64, ctx context.Context, req provider.TTSRequest) provider.TTSInput {
+func (s *Session) ensureTTSOpen(ctx context.Context, gen uint64, req provider.TTSRequest) provider.TTSInput {
 	openStart := time.Now()
 	opened, err := s.d.STTS.Open(ctx, req, func(a provider.TTSAudio) { s.onTTSStream(gen, a) })
 	openMs := float64(time.Since(openStart).Microseconds()) / 1000.0
@@ -225,9 +225,9 @@ func (s *Session) ensureTTSOpen(gen uint64, ctx context.Context, req provider.TT
 	return opened
 }
 
-func (s *Session) pushTTSChunks(gen uint64, ctx context.Context, in provider.TTSInput, chunks []string, final bool) {
+func (s *Session) pushTTSChunks(ctx context.Context, gen uint64, in provider.TTSInput, chunks []string, final bool) {
 	for _, ch := range chunks {
-		if !s.pushOneTTSChunk(gen, ctx, in, ch) {
+		if !s.pushOneTTSChunk(ctx, gen, in, ch) {
 			return
 		}
 	}
@@ -240,7 +240,7 @@ func (s *Session) pushTTSChunks(gen uint64, ctx context.Context, in provider.TTS
 	}
 }
 
-func (s *Session) pushOneTTSChunk(gen uint64, ctx context.Context, in provider.TTSInput, ch string) bool {
+func (s *Session) pushOneTTSChunk(ctx context.Context, gen uint64, in provider.TTSInput, ch string) bool {
 	s.mu.Lock()
 	if s.closed || !s.id.AcceptAgent(gen) {
 		s.mu.Unlock()

@@ -126,7 +126,7 @@ func TestFillerCoversSlowToolCallAndBargeInCancelsTool(t *testing.T) {
 	toolCancelled := make(chan struct{}, 1)
 
 	llm := &captureLLM{
-		onGen: func(_ context.Context, req provider.LLMRequest, sink func(provider.LLMChunk)) error {
+		onGen: func(_ context.Context, _ provider.LLMRequest, sink func(provider.LLMChunk)) error {
 			sink(provider.LLMChunk{
 				ToolCalls: []provider.ToolCall{{
 					ID:        "call_slow_1",
