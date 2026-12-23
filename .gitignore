@@ -37,6 +37,7 @@ node_modules/
 
 # IDEs & editors
 .idea/
+.openidea/
 .vscode/
 *.swp
 *.swo
