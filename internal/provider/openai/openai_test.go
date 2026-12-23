@@ -43,7 +43,7 @@ func collect(t *testing.T, l *LLM, req provider.LLMRequest) (text string, final 
 func sse(w http.ResponseWriter, lines ...string) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	for _, l := range lines {
-		fmt.Fprintf(w, "%s\n\n", l)
+		_, _ = fmt.Fprintf(w, "%s\n\n", l)
 		w.(http.Flusher).Flush()
 	}
 }
@@ -107,7 +107,7 @@ func TestUserTextFallbackWhenNoHistory(t *testing.T) {
 	}))
 	defer srv.Close()
 	l, _ := New(Config{APIKey: "k", Model: "m", BaseURL: srv.URL})
-	collect(t, l, provider.LLMRequest{UserText: "just text"})
+	_, _, _ = collect(t, l, provider.LLMRequest{UserText: "just text"})
 	if len(body.Messages) != 1 || body.Messages[0].Content != "just text" {
 		t.Fatalf("messages = %+v", body.Messages)
 	}
@@ -190,7 +190,7 @@ func TestWarmThenGenerateReusesConnectionAndReportsTiming(t *testing.T) {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			fmt.Fprint(w, `{"data":[]}`)
+			_, _ = fmt.Fprint(w, `{"data":[]}`)
 		case "/chat/completions":
 			chats++
 			time.Sleep(30 * time.Millisecond)
@@ -234,8 +234,8 @@ func TestRequestsIdentityEncodingAndDecodesStrayGzip(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Content-Encoding", "gzip") // server ignores identity
 		zw := gzip.NewWriter(w)
-		fmt.Fprint(zw, "data: {\"choices\":[{\"delta\":{\"content\":\"zipped\"}}]}\n\ndata: [DONE]\n\n")
-		zw.Close()
+		_, _ = fmt.Fprint(zw, "data: {\"choices\":[{\"delta\":{\"content\":\"zipped\"}}]}\n\ndata: [DONE]\n\n")
+		_ = zw.Close()
 	}))
 	defer srv.Close()
 	l, err := New(Config{APIKey: "k", Model: "m", BaseURL: srv.URL})

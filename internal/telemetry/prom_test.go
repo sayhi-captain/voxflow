@@ -123,7 +123,7 @@ func TestPromRegistryConcurrency(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
-		go func(id int) {
+		go func() {
 			defer wg.Done()
 			for j := 0; j < iters; j++ {
 				reg.ActiveCalls.Inc()
@@ -139,7 +139,7 @@ func TestPromRegistryConcurrency(t *testing.T) {
 				}
 				reg.ActiveCalls.Dec()
 			}
-		}(i)
+		}()
 	}
 	wg.Wait()
 

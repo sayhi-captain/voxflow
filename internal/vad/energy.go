@@ -2,6 +2,7 @@ package vad
 
 import "math"
 
+// Default hiss-attenuation thresholds for EnergyModel.
 const (
 	DefaultHissZCR     = 0.45  // zero-crossing rate above which a quiet block looks like hiss
 	DefaultHissLevelDB = -30.0 // dBFS below which the ZCR attenuation applies

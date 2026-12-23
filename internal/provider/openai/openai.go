@@ -19,6 +19,7 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/state"
 )
 
+// DefaultBaseURL is the default OpenAI-compatible API base URL.
 const DefaultBaseURL = "https://api.openai.com/v1"
 
 // Secret is a sensitive credential string that always redacts itself when logged
@@ -296,7 +297,7 @@ func (l *LLM) stream(ctx context.Context, tags state.Tags, endpoint, cacheKey st
 	if resp == nil {
 		return
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	st.setStage("llm_stream")
 
@@ -351,6 +352,7 @@ func (l *LLM) doWithRetry(ctx context.Context, endpoint, cacheKey string, msgs [
 	return nil, nil
 }
 
+// Warm establishes an idle TLS connection to the LLM endpoint before the first turn.
 func (l *LLM) Warm(ctx context.Context) error {
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(l.cfg.BaseURL, "/")+"/models", nil)
 	if err != nil {

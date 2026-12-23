@@ -10,6 +10,7 @@ import (
 // completely decoupled from specific model names.
 type Dialect string
 
+// Supported upstream LLM protocol dialects.
 const (
 	DialectThinkingObj   Dialect = "thinking_obj" // DeepSeek, Volcengine Ark, BytePlus, Zhipu, Moonshot
 	DialectDashScope     Dialect = "dashscope"    // Alibaba Cloud DashScope / Bailian
@@ -24,6 +25,7 @@ const (
 // upstream endpoint.
 type FallbackLevel uint8
 
+// Thinking-parameter fallback levels.
 const (
 	FallbackDisable FallbackLevel = iota // Preferred: explicitly disable thinking
 	FallbackMinimal                      // Backoff 1: some endpoints reject "none"; fall back to minimal

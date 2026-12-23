@@ -189,5 +189,5 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	tr := newWSTransport(conn)
-	s.RunTransportCall(WithWireRates(tr, ParseWireHz(q.Get("in_hz")), ParseWireHz(q.Get("out_hz"))), s.ResolveLanguage(r))
+	s.RunTransportCall(context.WithoutCancel(r.Context()), WithWireRates(tr, ParseWireHz(q.Get("in_hz")), ParseWireHz(q.Get("out_hz"))), s.ResolveLanguage(r))
 }

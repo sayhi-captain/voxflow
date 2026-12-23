@@ -119,7 +119,9 @@ func EncodeMuLawSample(s int16) byte {
 	mag += mulawBias
 
 	exp := 7
-	for mask := 0x4000; (mag&mask) == 0 && exp > 0; exp, mask = exp-1, mask>>1 {
+	for mask := 0x4000; (mag&mask) == 0 && exp > 0; {
+		exp--
+		mask >>= 1
 	}
 	mant := (mag >> (exp + 3)) & 0x0F
 	return ^byte(sign | (exp << 4) | mant)
@@ -192,7 +194,9 @@ func EncodeALawSample(s int16) byte {
 	var exp, mant int
 	if mag >= 256 {
 		exp = 7
-		for mask := 0x4000; (mag&mask) == 0 && exp > 1; exp, mask = exp-1, mask>>1 {
+		for mask := 0x4000; (mag&mask) == 0 && exp > 1; {
+			exp--
+			mask >>= 1
 		}
 		mant = (mag >> (exp + 3)) & 0x0F
 	} else {

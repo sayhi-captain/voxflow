@@ -8,18 +8,10 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/arbiter"
 	"github.com/sayhi-captain/voxflow/internal/audio"
 	"github.com/sayhi-captain/voxflow/internal/clock"
-	"github.com/sayhi-captain/voxflow/internal/experiment"
 	"github.com/sayhi-captain/voxflow/internal/provider"
 	"github.com/sayhi-captain/voxflow/internal/state"
 	"github.com/sayhi-captain/voxflow/internal/telemetry"
 )
-
-func (s *Session) pHi() float64 {
-	if s.d.Cfg.Endpoint.PHi > 0 {
-		return s.d.Cfg.Endpoint.PHi
-	}
-	return experiment.Default().Endpoint.PHi
-}
 
 // maxTurnPredictorSamples caps raw audio sent to PredictTurn at 8 s.
 const maxTurnPredictorSamples = 8 * audio.SampleRate
@@ -256,7 +248,7 @@ func (s *Session) onTurnPrediction(turnID, seq uint64, res provider.TurnResult) 
 			"error":     res.Err.Error(),
 		})
 		if s.d.Log != nil {
-			s.d.Log.LogAttrs(context.Background(), slog.LevelWarn, "inference_degraded",
+			s.d.Log.LogAttrs(s.ctx, slog.LevelWarn, "inference_degraded",
 				slog.Uint64("turn", turnID),
 				slog.String("component", "turn_predictor"),
 				slog.String("error", res.Err.Error()),
@@ -344,7 +336,7 @@ func (s *Session) onTurnPrediction(turnID, seq uint64, res provider.TurnResult) 
 		if res.ModelVersion != "" {
 			attrs = append(attrs, slog.String("model_version", res.ModelVersion))
 		}
-		s.d.Log.LogAttrs(context.Background(), slog.LevelInfo, "turn_evaluated", attrs...)
+		s.d.Log.LogAttrs(s.ctx, slog.LevelInfo, "turn_evaluated", attrs...)
 	}
 	if pendingReeval && s.d.Predictor != nil {
 		if curText := s.peekUserTextLocked(); curText != "" && (curText != s.lastPredText || (s.lastPredUnfinalized && s.interim == "")) {

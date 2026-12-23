@@ -9,6 +9,8 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/vad"
 )
 
+// OnVAD processes a VAD frame during Speaking or InterruptPending and returns
+// the resulting barge-in decision.
 func (b *BargeArbiter) OnVAD(r vad.Result, speaking, pending bool, now int64) BargeDecision {
 	if !b.Enabled() || (!speaking && !pending) || !b.interruptible {
 		return BargeDecision{}

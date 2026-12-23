@@ -15,6 +15,7 @@ type Block struct {
 // EventKind is the edge produced by a block, if any.
 type EventKind uint8
 
+// VAD edge event kinds.
 const (
 	EventNone EventKind = iota
 	EventSpeechStart

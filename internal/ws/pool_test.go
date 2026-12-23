@@ -22,7 +22,7 @@ func startEchoWSServer(t *testing.T, dials *atomic.Int32) *httptest.Server {
 		if dials != nil {
 			dials.Add(1)
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		for {
 			op, data, err := c.ReadMessage()
 			if err != nil {
@@ -49,7 +49,7 @@ func TestPoolWarmAcquireAndReplenish(t *testing.T) {
 		Size:       2,
 		MaxIdleAge: 30 * time.Second,
 	})
-	defer pool.Close()
+	defer func() { _ = pool.Close() }()
 
 	if err := pool.Warm(context.Background()); err != nil {
 		t.Fatalf("Warm failed: %v", err)
@@ -67,7 +67,7 @@ func TestPoolWarmAcquireAndReplenish(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Acquire failed: %v", err)
 	}
-	defer c1.Close()
+	defer func() { _ = c1.Close() }()
 
 	if err := c1.WriteText("ping"); err != nil {
 		t.Fatalf("WriteText failed: %v", err)
@@ -95,7 +95,7 @@ func TestPoolWarmPropagatesDialError(t *testing.T) {
 		},
 		Size: 2,
 	})
-	defer pool.Close()
+	defer func() { _ = pool.Close() }()
 
 	if err := pool.Warm(context.Background()); !errors.Is(err, want) {
 		t.Fatalf("Warm err = %v, want %v", err, want)
@@ -115,7 +115,7 @@ func TestPoolEvictsExpiredIdleConnections(t *testing.T) {
 		MaxIdleAge: 10 * time.Second,
 		Now:        func() time.Time { return now },
 	})
-	defer pool.Close()
+	defer func() { _ = pool.Close() }()
 
 	if err := pool.Warm(context.Background()); err != nil {
 		t.Fatalf("Warm failed: %v", err)
@@ -145,7 +145,7 @@ func TestPoolAcquireHitsWarmConnDuringKeepAlive(t *testing.T) {
 		},
 		Size:       2,
 		MaxIdleAge: 30 * time.Second,
-		KeepAliveFn: func(c *Conn) error {
+		KeepAliveFn: func(_ *Conn) error {
 			select {
 			case inKeepAlive <- struct{}{}:
 			default:
@@ -154,7 +154,7 @@ func TestPoolAcquireHitsWarmConnDuringKeepAlive(t *testing.T) {
 			return nil
 		},
 	})
-	defer pool.Close()
+	defer func() { _ = pool.Close() }()
 
 	if err := pool.Warm(context.Background()); err != nil {
 		t.Fatalf("Warm failed: %v", err)

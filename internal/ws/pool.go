@@ -86,10 +86,10 @@ func (p *Pool) Warm(ctx context.Context) error {
 		p.mu.Unlock()
 		return errors.New("ws: pool closed")
 	}
-	p.ensureMaintainerLocked()
+	p.ensureMaintainerLocked() //nolint:contextcheck // pool maintenance is scoped to pool lifetime p.ctx
 	p.evictExpiredLocked()
 	if len(p.idle) > 0 {
-		p.scheduleRefillLocked()
+		p.scheduleRefillLocked() //nolint:contextcheck // background refill is scoped to pool lifetime p.ctx
 		p.mu.Unlock()
 		return nil
 	}
@@ -102,7 +102,7 @@ func (p *Pool) Warm(ctx context.Context) error {
 	p.putOrClose(conn)
 
 	p.mu.Lock()
-	p.scheduleRefillLocked()
+	p.scheduleRefillLocked() //nolint:contextcheck // background refill is scoped to pool lifetime p.ctx
 	p.mu.Unlock()
 	return nil
 }
@@ -119,14 +119,14 @@ func (p *Pool) Acquire(ctx context.Context) (*Conn, error) {
 		p.mu.Unlock()
 		return nil, errors.New("ws: pool closed")
 	}
-	p.ensureMaintainerLocked()
+	p.ensureMaintainerLocked() //nolint:contextcheck // pool maintenance is scoped to pool lifetime p.ctx
 	p.evictExpiredLocked()
 	var conn *Conn
 	if n := len(p.idle); n > 0 {
 		conn = p.idle[n-1].conn
 		p.idle = p.idle[:n-1]
 	}
-	p.scheduleRefillLocked()
+	p.scheduleRefillLocked() //nolint:contextcheck // background refill is scoped to pool lifetime p.ctx
 	p.mu.Unlock()
 
 	if conn != nil {

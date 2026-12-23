@@ -28,7 +28,7 @@ func NewAnchored() *Anchored { return &Anchored{Real: NewReal()} }
 // Anchor records that the stream has been ingested up to sample position
 // endPts as of now.
 func (a *Anchored) Anchor(endPts int64) {
-	now := a.Real.Now()
+	now := a.Now()
 	a.mu.Lock()
 	a.anchor, a.anchorAt, a.seen = endPts, now, true
 	a.mu.Unlock()
@@ -37,7 +37,7 @@ func (a *Anchored) Anchor(endPts int64) {
 // NowSamples returns the interpolated stream position. Before the first
 // anchor it is plain wall time.
 func (a *Anchored) NowSamples() int64 {
-	now := a.Real.Now()
+	now := a.Now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var v int64

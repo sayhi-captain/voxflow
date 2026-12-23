@@ -269,12 +269,12 @@ func (in *callIngester) runASRReconnect(ctx context.Context, recSeq uint64) {
 	var lastErr error
 	for attempt := 0; attempt < maxASRReconnectAttempts; attempt++ {
 		if err := waitReconnectBackoff(ctx, backoffs[attempt], attempt > 0); err != nil {
-			in.finishASRReconnect(asrReconnectOutcome{attempt: attempt, recSeq: recSeq, err: err})
+			in.finishASRReconnect(ctx, asrReconnectOutcome{attempt: attempt, recSeq: recSeq, err: err})
 			return
 		}
 		cand, replayed, lang, err := in.dialAndReplayASR(ctx, in.srv.openASR, dropPts)
 		if err == nil {
-			in.finishASRReconnect(asrReconnectOutcome{
+			in.finishASRReconnect(ctx, asrReconnectOutcome{
 				nextASR: cand, attempt: attempt + 1, replayed: replayed, recSeq: recSeq, dialLang: lang,
 			})
 			return
@@ -291,7 +291,7 @@ func (in *callIngester) runASRReconnect(ctx context.Context, recSeq uint64) {
 	if in.srv.hasFallbackASR() && ctx.Err() == nil {
 		cand, replayed, lang, err := in.dialAndReplayASR(ctx, in.srv.openFallbackASR, dropPts)
 		if err == nil {
-			in.finishASRReconnect(asrReconnectOutcome{
+			in.finishASRReconnect(ctx, asrReconnectOutcome{
 				nextASR: cand, fallback: true, attempt: maxASRReconnectAttempts + 1,
 				replayed: replayed, recSeq: recSeq, dialLang: lang,
 			})
@@ -304,7 +304,7 @@ func (in *callIngester) runASRReconnect(ctx context.Context, recSeq uint64) {
 		)
 	}
 
-	in.finishASRReconnect(asrReconnectOutcome{attempt: maxASRReconnectAttempts, recSeq: recSeq, err: lastErr})
+	in.finishASRReconnect(ctx, asrReconnectOutcome{attempt: maxASRReconnectAttempts, recSeq: recSeq, err: lastErr})
 }
 
 func waitReconnectBackoff(ctx context.Context, d time.Duration, wait bool) error {
@@ -367,7 +367,7 @@ func pushReplayChunked(cand ASR, replay []int16, startPts int64) error {
 	return nil
 }
 
-func (in *callIngester) finishASRReconnect(out asrReconnectOutcome) {
+func (in *callIngester) finishASRReconnect(ctx context.Context, out asrReconnectOutcome) {
 	if out.err == nil && out.nextASR != nil {
 		in.asrRecMu.Lock()
 		if out.recSeq != in.asrReconnectSeq || in.pendingLangSwitchSeq != 0 || out.dialLang != in.curLang {
@@ -385,7 +385,7 @@ func (in *callIngester) finishASRReconnect(out asrReconnectOutcome) {
 		in.asrDisconnected = false
 		in.reconnectingASR = false
 		in.asrRecMu.Unlock()
-		in.log.LogAttrs(context.Background(), slog.LevelInfo, "asr_reconnected",
+		in.log.LogAttrs(ctx, slog.LevelInfo, "asr_reconnected",
 			slog.Int("attempt", out.attempt),
 			slog.Int("total_reconnects", total),
 			slog.Int("replayed_samples", out.replayed),

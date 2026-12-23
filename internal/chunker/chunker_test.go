@@ -102,8 +102,8 @@ func TestMultilingualPunctuationSplits(t *testing.T) {
 	if !reflect.DeepEqual(ja, wantJa) {
 		t.Fatalf("ja = %q, want %q", ja, wantJa)
 	}
-	fa := feedAll("سلام! چطور می‌تونم کمکتون کنم؟", 4)
-	wantFa := []string{"سلام! چطور می‌تونم کمکتون کنم؟"}
+	fa := feedAll("سلام! چطور می\u200cتونم کمکتون کنم؟", 4)
+	wantFa := []string{"سلام! چطور می\u200cتونم کمکتون کنم؟"}
 	if !reflect.DeepEqual(fa, wantFa) {
 		t.Fatalf("fa = %q, want %q", fa, wantFa)
 	}

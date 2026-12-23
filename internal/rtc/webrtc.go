@@ -357,7 +357,8 @@ func (s *Server) ServeOffer(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	tr := newRTCTransport(pc, outTrack, codec, r.RemoteAddr, s.cfg.DisconnectGrace, s.cfg.ConnectTimeout, s.log)
+	callCtx := context.WithoutCancel(r.Context())
+	tr := newRTCTransport(callCtx, pc, outTrack, codec, r.RemoteAddr, s.cfg.DisconnectGrace, s.cfg.ConnectTimeout, s.log)
 
 	offer := webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
@@ -409,7 +410,7 @@ func (s *Server) ServeOffer(w http.ResponseWriter, r *http.Request) {
 			s.peersMu.Unlock()
 			release()
 		}()
-		s.liveSrv.RunTransportCall(tr, lang)
+		s.liveSrv.RunTransportCall(callCtx, tr, lang)
 	}()
 
 	w.Header().Set("Content-Type", "application/json")

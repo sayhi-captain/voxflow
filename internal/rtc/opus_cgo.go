@@ -57,10 +57,16 @@ func NewOpusCodec() (*OpusCodec, error) {
 	return &OpusCodec{enc: enc, dec: dec}, nil
 }
 
-func (*OpusCodec) MimeType() string  { return "audio/opus" }
-func (*OpusCodec) ClockRate() uint32 { return 48000 }
-func (*OpusCodec) Channels() uint16  { return 2 }
+// MimeType implements AudioCodec.
+func (*OpusCodec) MimeType() string { return "audio/opus" }
 
+// ClockRate implements AudioCodec.
+func (*OpusCodec) ClockRate() uint32 { return 48000 }
+
+// Channels implements AudioCodec.
+func (*OpusCodec) Channels() uint16 { return 2 }
+
+// Encode implements AudioCodec.
 func (o *OpusCodec) Encode(pcm16k []int16, dst []byte) (int, error) {
 	o.encMu.Lock()
 	defer o.encMu.Unlock()
@@ -83,6 +89,7 @@ func (o *OpusCodec) Encode(pcm16k []int16, dst []byte) (int, error) {
 	return int(n), nil
 }
 
+// Decode implements AudioCodec.
 func (o *OpusCodec) Decode(payload []byte, dst []int16) (int, error) {
 	o.decMu.Lock()
 	defer o.decMu.Unlock()
@@ -110,6 +117,7 @@ func (o *OpusCodec) Decode(payload []byte, dst []int16) (int, error) {
 	return int(n), nil
 }
 
+// Close implements AudioCodec.
 func (o *OpusCodec) Close() {
 	o.encMu.Lock()
 	if o.enc != nil {

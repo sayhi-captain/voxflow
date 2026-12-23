@@ -22,6 +22,7 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/ws"
 )
 
+// Default endpoint and idle KeepAlive interval for Deepgram streaming ASR.
 const (
 	DefaultURL               = "wss://api.deepgram.com/v1/listen"
 	DefaultKeepAliveInterval = 5 * time.Second

@@ -85,7 +85,6 @@ func applyTTSFallbackEnv(cfg *Config, getenv func(string) string, str func(strin
 		if !ok {
 			return nil
 		}
-		fbName = spec.Name
 	} else {
 		spec, ok = ttsreg.Lookup(fbName)
 		if !ok {

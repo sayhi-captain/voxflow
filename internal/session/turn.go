@@ -173,7 +173,7 @@ func (s *Session) discardEmptyTurnLocked(now int64) {
 	s.discardedEmpty++
 	s.emit(telemetry.TurnEvaluated, now, 0, 0, map[string]any{"discarded": "empty_transcript"})
 	if s.d.Log != nil {
-		s.d.Log.LogAttrs(context.Background(), slog.LevelWarn, "turn_discarded",
+		s.d.Log.LogAttrs(s.ctx, slog.LevelWarn, "turn_discarded",
 			slog.Uint64("turn", s.id.Turn()),
 			slog.String("reason", "empty_transcript"),
 			slog.Float64("speech_ms", round1(s.lastSpeechMs)),

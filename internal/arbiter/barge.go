@@ -18,6 +18,7 @@ const (
 // ClassifyBackchannel inputs.
 type BargeAction uint8
 
+// BargeAction values emitted by BargeArbiter.
 const (
 	BargeNone BargeAction = iota
 	BargeEchoSuspected
@@ -27,6 +28,7 @@ const (
 	BargeResume
 )
 
+// String returns the canonical lowercase label for a.
 func (a BargeAction) String() string {
 	switch a {
 	case BargeEchoSuspected:
@@ -45,7 +47,7 @@ func (a BargeAction) String() string {
 }
 
 // BargeConfig configures the two-stage barge-in arbiter and echo gate
-// (docs/barge-in-design.md sections 4.1 & 4.2).
+// (docs/phase2-barge-in-design.md sections 4.1 & 4.2).
 type BargeConfig struct {
 	Strategy               string
 	OnsetGateMs            int
@@ -220,9 +222,14 @@ func NewBargeArbiter(cfg BargeConfig) (*BargeArbiter, error) {
 	}, nil
 }
 
+// Config returns the normalized barge-in configuration.
 func (b *BargeArbiter) Config() BargeConfig { return b.cfg }
-func (b *BargeArbiter) Strategy() string    { return b.cfg.Strategy }
-func (b *BargeArbiter) Enabled() bool       { return b != nil && b.cfg.Strategy != BargeDisabled }
+
+// Strategy returns the active barge-in strategy name.
+func (b *BargeArbiter) Strategy() string { return b.cfg.Strategy }
+
+// Enabled reports whether barge-in detection is active.
+func (b *BargeArbiter) Enabled() bool { return b != nil && b.cfg.Strategy != BargeDisabled }
 
 // SetAdaptiveTuning updates DLongMs and BCThreshold dynamically for the active session.
 func (b *BargeArbiter) SetAdaptiveTuning(dLongMs int, bcThreshold float64) {

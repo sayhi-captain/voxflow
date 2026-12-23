@@ -155,7 +155,7 @@ func TestFullCallOverWebSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 
 	var (
 		mu         sync.Mutex
@@ -264,7 +264,7 @@ func TestConcurrentCallLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c1.Close()
+	defer func() { _ = c1.Close() }()
 	// wait for ready so the slot is certainly held
 	_, _, _ = c1.ReadMessage()
 	if _, err := ws.Dial(ctx, r.url, nil); err == nil {
@@ -284,7 +284,7 @@ func TestTokenRequired(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid token rejected: %v", err)
 	}
-	c.Close()
+	_ = c.Close()
 }
 
 func TestASRUnavailableReportsErrorAndCloses(t *testing.T) {
@@ -295,7 +295,7 @@ func TestASRUnavailableReportsErrorAndCloses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
 	var sawErr bool
 	for {
@@ -325,7 +325,7 @@ func TestCallEndsWhenClientDisconnects(t *testing.T) {
 	}
 	_, _, _ = c.ReadMessage()
 	_ = c.WriteBinary(tone(320, 9000))
-	c.Close()
+	_ = c.Close()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) && !r.asr.closed.Load() {
 		time.Sleep(20 * time.Millisecond)
@@ -352,7 +352,7 @@ func blipCall(t *testing.T, minSpeechMs int) (cancelled, answered bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 
 	var committed, gotCancel, gotAgent atomic.Bool
 	go func() {
@@ -446,7 +446,7 @@ func TestTTSIsWarmedWhenCallStarts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	_, _, _ = c.ReadMessage() // ready
 	deadline := time.Now().Add(2 * time.Second)
 	for w.warmed.Load() == 0 && time.Now().Before(deadline) {
@@ -477,7 +477,7 @@ func TestLanguageQueryParamAndMidCallSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 
 	// Read ready message and verify initial language.
 	var readyLang string

@@ -17,6 +17,7 @@ const (
 // TurnKind classifies the conversational completeness of an utterance.
 type TurnKind uint8
 
+// TurnKind values classifying conversational completeness.
 const (
 	TurnNeutral    TurnKind = iota // standard utterance -> baseline silence window
 	TurnHesitation                 // short hesitation / incomplete -> extended silence window

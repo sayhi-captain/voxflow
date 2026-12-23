@@ -230,7 +230,7 @@ func TestTwilioAdapterOverRealWebSocket(t *testing.T) {
 			doneCh <- err
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		var adapter *TwilioAdapter
 		adapter = NewTwilioAdapter(c, TwilioCallbacks{
 			OnAudio: func(pcm16k []int16) {
@@ -252,7 +252,7 @@ func TestTwilioAdapterOverRealWebSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ws.Dial: %v", err)
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	if err := client.WriteText(`{"event":"start","streamSid":"MZ-WS","start":{"streamSid":"MZ-WS","callSid":"CA-WS"}}`); err != nil {
 		t.Fatalf("write start: %v", err)

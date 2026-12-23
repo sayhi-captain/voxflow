@@ -24,7 +24,7 @@ type scoreReport struct {
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "calibrate:", err)
+		_, _ = fmt.Fprintln(os.Stderr, "calibrate:", err)
 		os.Exit(1)
 	}
 }

@@ -41,7 +41,7 @@ import (
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "server:", err)
+		_, _ = fmt.Fprintln(os.Stderr, "server:", err)
 		os.Exit(1)
 	}
 }
@@ -87,7 +87,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer tts.Close()
+	defer func() { _ = tts.Close() }()
 
 	// Pre-warm upstream provider pools at startup and probe availability so
 	// unhealthy primaries fail over before the first call arrives.
@@ -497,7 +497,7 @@ func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, rtcSrv 
 			http.Error(w, "draining", http.StatusServiceUnavailable)
 			return
 		}
-		fmt.Fprintln(w, "ok")
+		_, _ = fmt.Fprintln(w, "ok")
 	})
 
 	host, _, _ := net.SplitHostPort(cfg.Server.Addr)
@@ -524,10 +524,11 @@ func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, rtcSrv 
 		}
 	case <-ctx.Done():
 		srv.StartDrain()
+		drainBase := context.WithoutCancel(ctx)
 		preStop := cfg.PreStopDelay()
 		shutdownTimeout := cfg.ShutdownTimeout()
 		drainTimeout := cfg.DrainTimeout()
-		log.LogAttrs(context.Background(), slog.LevelInfo, "server_draining",
+		log.LogAttrs(drainBase, slog.LevelInfo, "server_draining",
 			slog.Int64("pre_stop_delay_ms", preStop.Milliseconds()),
 			slog.Int64("http_shutdown_timeout_ms", shutdownTimeout.Milliseconds()),
 			slog.Int64("drain_timeout_ms", drainTimeout.Milliseconds()),
@@ -537,14 +538,14 @@ func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, rtcSrv 
 			// balancers observe /healthz returning 503 before de-registration.
 			time.Sleep(preStop)
 		}
-		httpCtx, httpCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		httpCtx, httpCancel := context.WithTimeout(drainBase, shutdownTimeout)
 		_ = hs.Shutdown(httpCtx)
 		httpCancel()
 
-		drainCtx, drainCancel := context.WithTimeout(context.Background(), drainTimeout)
+		drainCtx, drainCancel := context.WithTimeout(drainBase, drainTimeout)
 		drainErr := srv.Drain(drainCtx)
 		drainCancel()
-		log.LogAttrs(context.Background(), slog.LevelInfo, "server_drained",
+		log.LogAttrs(drainBase, slog.LevelInfo, "server_drained",
 			slog.Bool("timed_out", drainErr != nil),
 		)
 	}

@@ -17,6 +17,7 @@ import (
 	"strings"
 )
 
+// DefaultSystemPrompt is the built-in system prompt used when none is configured.
 const DefaultSystemPrompt = "You are Vox, a friendly voice assistant on a phone call. If asked your name, say you are Vox. " +
 	"Reply in one to three short spoken sentences. Plain text only: no lists, markdown, emoji or URLs. " +
 	"If you did not understand, ask a brief clarifying question. " +
@@ -51,6 +52,7 @@ type Config struct {
 	endpointStrategy string
 }
 
+// WebRTCConfig holds WebRTC transport and ICE/TURN settings.
 type WebRTCConfig struct {
 	Port                 int      `json:"port"`
 	NAT1To1IP            string   `json:"nat_1to1_ip,omitempty"`
@@ -63,6 +65,7 @@ type WebRTCConfig struct {
 	ConnectTimeoutMs     int      `json:"connect_timeout_ms,omitempty"`
 }
 
+// BargeInConfig holds full-duplex barge-in and echo-gate settings.
 type BargeInConfig struct {
 	OnsetGateMs            int     `json:"onset_gate_ms"`
 	DVerifyMs              int     `json:"d_verify_ms"`
@@ -78,6 +81,7 @@ type BargeInConfig struct {
 	FadeOutMs              int     `json:"fade_out_ms"`
 }
 
+// ServerConfig holds HTTP server, call-limit, shutdown, and logging settings.
 type ServerConfig struct {
 	Addr                string `json:"addr"`
 	Token               Secret `json:"-"`
@@ -92,6 +96,7 @@ type ServerConfig struct {
 	LogFormat           string `json:"log_format"`
 }
 
+// SessionConfig holds per-call conversation and hangup behavior settings.
 type SessionConfig struct {
 	Responsiveness          *float64 `json:"responsiveness,omitempty"` // continuous [0.0=patient, 1.0=snappy]
 	SystemPrompt            string   `json:"system_prompt"`
@@ -104,6 +109,7 @@ type SessionConfig struct {
 	FillerDir               string   `json:"filler_dir,omitempty"`
 }
 
+// VADConfig holds voice activity detection model and threshold settings.
 type VADConfig struct {
 	SileroModelPath string  `json:"silero_model_path,omitempty"`
 	MinSpeechMs     int     `json:"min_speech_ms"`
@@ -117,6 +123,7 @@ type VADConfig struct {
 	HissFactor      float64 `json:"hiss_factor"`
 }
 
+// EndpointConfig holds turn-endpointing silence window and EOU threshold settings.
 type EndpointConfig struct {
 	FixedSilenceMs     int      `json:"fixed_silence_ms"`
 	TerminalSilenceMs  int      `json:"terminal_silence_ms"`
@@ -132,6 +139,7 @@ type EndpointConfig struct {
 	PPrefetch          float64  `json:"p_prefetch,omitempty"`
 }
 
+// ChunkerConfig holds LLM-to-TTS streaming text chunking thresholds.
 type ChunkerConfig struct {
 	MinSentence        int `json:"min_sentence"`
 	MinSentenceCJK     int `json:"min_sentence_cjk"`
@@ -142,6 +150,7 @@ type ChunkerConfig struct {
 	MaxUnflushed       int `json:"max_unflushed"`
 }
 
+// ASRConfig holds primary and fallback speech-recognition provider settings.
 type ASRConfig struct {
 	Provider         string `json:"provider,omitempty"`
 	APIKey           Secret `json:"-"`
@@ -154,6 +163,7 @@ type ASRConfig struct {
 	FallbackURL      string `json:"fallback_url,omitempty"`
 }
 
+// LLMConfig holds primary and fallback language model provider settings.
 type LLMConfig struct {
 	APIKey           Secret         `json:"-"`
 	Model            string         `json:"model"`
@@ -168,6 +178,7 @@ type LLMConfig struct {
 	FallbackBaseURL  string         `json:"fallback_base_url,omitempty"`
 }
 
+// TTSConfig holds primary and fallback text-to-speech provider settings.
 type TTSConfig struct {
 	Provider         string `json:"provider,omitempty"`
 	APIKey           Secret `json:"-"`
@@ -183,6 +194,7 @@ type TTSConfig struct {
 	FallbackURL      string `json:"fallback_url,omitempty"`
 }
 
+// InferenceConfig holds sidecar inference worker connection settings.
 type InferenceConfig struct {
 	SocketPath string `json:"socket_path,omitempty"` // unix socket path or host:port
 	TimeoutMs  int    `json:"timeout_ms,omitempty"`

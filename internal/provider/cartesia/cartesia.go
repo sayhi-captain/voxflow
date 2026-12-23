@@ -33,6 +33,7 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/ws"
 )
 
+// Default endpoint and API version for Cartesia streaming TTS.
 const (
 	DefaultURL     = "wss://api.cartesia.ai/tts/websocket"
 	DefaultVersion = "2026-08-14" // example value on the reference page; override if rejected

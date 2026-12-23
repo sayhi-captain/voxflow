@@ -126,9 +126,6 @@ func (p *Pacer) Remove(session uint32) {
 	p.mu.Unlock()
 }
 
-// Advance processes every wheel tick up to now, emitting due frames in tick
-// order. If the caller stalls, all missed frames are emitted in a burst and
-// their lateness is recorded. After warm-up it performs no allocations.
 func (p *Pacer) fastForwardLocked(newLast int64) {
 	for i := range p.slots {
 		clear(p.slots[i])
@@ -148,6 +145,9 @@ func (p *Pacer) fastForwardLocked(newLast int64) {
 	}
 }
 
+// Advance processes every wheel tick up to now, emitting due frames in tick
+// order. If the caller stalls, all missed frames are emitted in a burst and
+// their lateness is recorded. After warm-up it performs no allocations.
 func (p *Pacer) Advance(now time.Duration) {
 	target := tickOf(now)
 	for {

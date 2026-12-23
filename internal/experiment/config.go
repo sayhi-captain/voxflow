@@ -12,6 +12,7 @@ import (
 	"os"
 )
 
+// Supported clock modes, endpoint arms, and locked G1 baseline values.
 const (
 	ClockRealtime = "realtime"
 	ClockVirtual  = "virtual"
@@ -26,6 +27,7 @@ const (
 	G1BaselineFixedSilenceMs = 500
 )
 
+// VAD configures voice activity detection parameters.
 type VAD struct {
 	BlockMs      int     `json:"block_ms"`
 	PosThreshold float32 `json:"pos_threshold"`
@@ -41,6 +43,7 @@ type VAD struct {
 	EnergySlopeDB  float64 `json:"energy_slope_db"`
 }
 
+// Endpoint configures turn-endpointing thresholds and probabilities.
 type Endpoint struct {
 	Arm               string  `json:"arm"`
 	FixedSilenceMs    int     `json:"fixed_silence_ms"`
@@ -54,6 +57,7 @@ type Endpoint struct {
 	NoSpeechTimeoutMs int     `json:"no_speech_timeout_ms"`
 }
 
+// Barge configures full-duplex barge-in detection and recovery.
 type Barge struct {
 	Strategy               string  `json:"strategy,omitempty"` // ""|"disabled"|"vad_only"|"two_stage"
 	OnsetGateMs            int     `json:"onset_gate_ms"`
@@ -67,6 +71,7 @@ type Barge struct {
 	BCThreshold            float64 `json:"bc_threshold,omitempty"`
 }
 
+// Playout configures outbound audio buffering and fade-out parameters.
 type Playout struct {
 	SendAheadMs            int `json:"send_ahead_ms"`
 	ClientBufferEstimateMs int `json:"client_buffer_estimate_ms"`
@@ -86,6 +91,7 @@ type Providers struct {
 	MockReplyDurationMs int `json:"mock_reply_duration_ms"`  // playout length of the canned reply
 }
 
+// Config is the top-level experiment configuration.
 type Config struct {
 	ExperimentID string    `json:"experiment_id"`
 	Language     string    `json:"language"`

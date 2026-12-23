@@ -11,6 +11,7 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/lang"
 )
 
+// Default sentence and first-chunk splitting thresholds.
 const (
 	DefaultMinSentence        = 8   // minimum runes for ASCII sentence split (avoids "No." splits mid-thought)
 	DefaultMinSentenceCJK     = 3   // CJK/full-width sentences are compact (e.g. "好的。")

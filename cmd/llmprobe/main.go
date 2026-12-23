@@ -91,7 +91,7 @@ func main() {
 
 	key, base := os.Getenv("OPENAI_API_KEY"), os.Getenv("OPENAI_BASE_URL")
 	if key == "" || *models == "" {
-		fmt.Fprintln(os.Stderr, "set OPENAI_API_KEY and OPENAI_MODEL (or -models); OPENAI_BASE_URL for non-OpenAI hosts")
+		_, _ = fmt.Fprintln(os.Stderr, "set OPENAI_API_KEY and OPENAI_MODEL (or -models); OPENAI_BASE_URL for non-OpenAI hosts")
 		os.Exit(2)
 	}
 	variants := []bool{false}
@@ -109,7 +109,7 @@ func main() {
 				OnTiming: func(t openai.Timing) { tm = t },
 			})
 			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
+				_, _ = fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
 			name := "identity"

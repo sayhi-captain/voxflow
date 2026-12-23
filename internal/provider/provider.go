@@ -92,6 +92,7 @@ type Message struct {
 	ToolCalls  []ToolCall // set when Role == "assistant" requested tool calls
 }
 
+// LLMRequest carries the prompt, history, and tools for one LLM generation.
 type LLMRequest struct {
 	Tags     state.Tags
 	UserText string
@@ -120,6 +121,7 @@ type LLM interface {
 	Generate(ctx context.Context, req LLMRequest, sink func(LLMChunk)) error
 }
 
+// TTSRequest carries the text and language metadata for one TTS synthesis.
 type TTSRequest struct {
 	Tags     state.Tags
 	Text     string

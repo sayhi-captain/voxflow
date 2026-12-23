@@ -47,7 +47,7 @@ func TestCircuitBreakerPermanentAndRecovery(t *testing.T) {
 	}
 
 	// Permanent 402 error triggers the 1h cooldown.
-	cb.Trip("generate", &HTTPStatusError{Provider: "primary", StatusCode: http.StatusPaymentRequired, Message: "quota"})
+	cb.Trip(context.Background(), "generate", &HTTPStatusError{Provider: "primary", StatusCode: http.StatusPaymentRequired, Message: "quota"})
 	if !cb.PrimaryDegraded() {
 		t.Fatal("breaker should be degraded after 402")
 	}
@@ -64,7 +64,7 @@ func TestCircuitBreakerPermanentAndRecovery(t *testing.T) {
 	if cb.PrimaryDegraded() {
 		t.Fatal("breaker should allow primary probe after cooldown")
 	}
-	cb.MarkPrimaryHealthy()
+	cb.MarkPrimaryHealthy(context.Background())
 	if got := cb.ActiveCap("", ""); got != "primary/m1" {
 		t.Fatalf("ActiveCap after recovery = %q, want primary/m1", got)
 	}

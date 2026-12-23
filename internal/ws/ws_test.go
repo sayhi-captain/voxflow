@@ -28,7 +28,7 @@ func echoServer(t *testing.T, up *Upgrader) *httptest.Server {
 		if err != nil {
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		for {
 			op, data, err := c.ReadMessage()
 			if err != nil {
@@ -52,7 +52,7 @@ func TestEchoAcrossFrameSizes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	for _, n := range []int{0, 1, 125, 126, 127, 65535, 65536, 200000} {
 		msg := bytes.Repeat([]byte{byte(n)}, n)
 		if err := c.WriteBinary(msg); err != nil {
@@ -78,7 +78,7 @@ func TestFragmentedMessageAndPing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	// Three fragments with a ping in the middle; the server must reassemble
 	// and answer the ping with a pong that ReadMessage skips.
 	if err := c.writeFrame(false, OpText, []byte("foo")); err != nil {
@@ -132,7 +132,7 @@ func TestOversizedMessageIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	_ = c.WriteBinary(make([]byte, 5000))
 	_, _, err = c.ReadMessage()
 	var ce *CloseError
@@ -156,7 +156,7 @@ func TestCrossOriginRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("same origin rejected: %v", err)
 	}
-	c.Close()
+	_ = c.Close()
 }
 
 func TestServerRejectsUnmaskedClientFrame(t *testing.T) {
@@ -166,7 +166,7 @@ func TestServerRejectsUnmaskedClientFrame(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer nc.Close()
+	defer func() { _ = nc.Close() }()
 	req := "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
 		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
 	_, _ = nc.Write([]byte(req))
@@ -196,7 +196,7 @@ func TestBadUpgradeRequestsGetHTTPErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", resp.StatusCode)
 	}

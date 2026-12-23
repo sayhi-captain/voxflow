@@ -43,7 +43,7 @@ func (f *fakeSrv) handler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	f.conns.Add(1)
 	f.mu.Lock()
 	f.apiKey, f.version, f.query = r.Header.Get("X-API-Key"), r.Header.Get("Cartesia-Version"), r.URL.RawQuery
@@ -86,7 +86,7 @@ func newTTS(t *testing.T, f *fakeSrv) (*TTS, func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return tts, func() { tts.Close(); srv.Close() }
+	return tts, func() { _ = tts.Close(); srv.Close() }
 }
 
 func TestStreamingContextAndAudio(t *testing.T) {
@@ -244,7 +244,7 @@ func TestConnectionLossFailsContextsAndRedials(t *testing.T) {
 		conns.Add(1)
 		if drop.Load() {
 			_, _, _ = c.ReadMessage()
-			c.CloseWith(ws.CloseInternalFail, "bye")
+			_ = c.CloseWith(ws.CloseInternalFail, "bye")
 			return
 		}
 		for {
@@ -260,7 +260,7 @@ func TestConnectionLossFailsContextsAndRedials(t *testing.T) {
 	}))
 	defer srv.Close()
 	tts, _ := New(Config{APIKey: "k", VoiceID: "v", URL: "ws" + strings.TrimPrefix(srv.URL, "http")})
-	defer tts.Close()
+	defer func() { _ = tts.Close() }()
 
 	drop.Store(true)
 	got := make(chan provider.TTSAudio, 4)
@@ -417,7 +417,7 @@ func TestMaxBufferDelayMsWireEncoding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tts0.Close()
+	defer func() { _ = tts0.Close() }()
 	fin0 := make(chan struct{})
 	in0, err := tts0.Open(context.Background(), provider.TTSRequest{}, func(a provider.TTSAudio) {
 		if a.Final {
@@ -454,7 +454,7 @@ func TestMaxBufferDelayMsWireEncoding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tts2.Close()
+	defer func() { _ = tts2.Close() }()
 	fin2 := make(chan struct{})
 	in2, err := tts2.Open(context.Background(), provider.TTSRequest{}, func(a provider.TTSAudio) {
 		if a.Final {
@@ -489,7 +489,7 @@ func TestLanguageWireEncoding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tts.Close()
+	defer func() { _ = tts.Close() }()
 
 	// zh-CN should be encoded as ISO 639-1 "zh".
 	fin1 := make(chan struct{})

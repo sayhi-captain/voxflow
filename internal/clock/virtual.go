@@ -19,20 +19,24 @@ type Virtual struct {
 // NewVirtual returns a virtual clock at t=0.
 func NewVirtual() *Virtual { return &Virtual{} }
 
+// Now returns the current virtual clock position.
 func (v *Virtual) Now() time.Duration {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.now
 }
 
+// NowSamples returns the current virtual clock position in 16 kHz samples.
 func (v *Virtual) NowSamples() int64 { return DurationToSamples(v.Now()) }
 
+// NewTimer schedules a virtual timer firing after d.
 func (v *Virtual) NewTimer(d time.Duration) Timer {
 	t := &vtimer{v: v, ch: make(chan time.Time, 1)}
 	v.schedule(t, d)
 	return t
 }
 
+// AfterFunc schedules f to run when virtual time advances by d.
 func (v *Virtual) AfterFunc(d time.Duration, f func()) Timer {
 	t := &vtimer{v: v, fn: f}
 	v.schedule(t, d)

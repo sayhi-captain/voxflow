@@ -1,7 +1,6 @@
 package session
 
 import (
-	"context"
 	"log/slog"
 	"strings"
 
@@ -95,7 +94,7 @@ func (s *Session) OnVAD(r vad.Result) {
 		s.endTs = r.EventTs
 		s.lastSpeechMs = r.SpeechMs
 		if s.d.Log != nil {
-			s.d.Log.LogAttrs(context.Background(), slog.LevelDebug, "vad_speech_end",
+			s.d.Log.LogAttrs(s.ctx, slog.LevelDebug, "vad_speech_end",
 				slog.Uint64("turn", s.id.Turn()),
 				slog.Float64("speech_ms", round1(r.SpeechMs)),
 				slog.Float64("peak_db", round1(r.PeakDB)),

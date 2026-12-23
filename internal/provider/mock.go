@@ -15,6 +15,7 @@ type MockLLM struct {
 	Reply        string
 }
 
+// Generate implements LLM.
 func (m *MockLLM) Generate(ctx context.Context, _ LLMRequest, sink func(LLMChunk)) error {
 	t := m.Clock.AfterFunc(m.FirstChunkIn, func() {
 		if ctx.Err() == nil {
@@ -33,6 +34,7 @@ type MockTTS struct {
 	ReplyDurMs int
 }
 
+// Synthesize implements TTS.
 func (m *MockTTS) Synthesize(ctx context.Context, _ TTSRequest, sink func(TTSAudio)) error {
 	t := m.Clock.AfterFunc(m.TTFB, func() {
 		if ctx.Err() == nil {
@@ -47,11 +49,17 @@ func (m *MockTTS) Synthesize(ctx context.Context, _ TTSRequest, sink func(TTSAud
 // S2 (text ready) is 0 by construction.
 type NullASR struct{ ch chan ASRResult }
 
+// NewNullASR returns a NullASR instance.
 func NewNullASR() *NullASR { return &NullASR{ch: make(chan ASRResult)} }
 
-func (*NullASR) Push([]byte, int64) error       { return nil }
+// Push implements StreamingASR.
+func (*NullASR) Push([]byte, int64) error { return nil }
+
+// Finalize implements StreamingASR.
 func (*NullASR) Finalize(context.Context) error { return nil }
-func (n *NullASR) Results() <-chan ASRResult    { return n.ch }
+
+// Results implements StreamingASR.
+func (n *NullASR) Results() <-chan ASRResult { return n.ch }
 
 // MockTurnPredictor returns a deterministic EOU probability after Latency on
 // the injected Clock (used by virtual-clock tests and offline replay).
@@ -64,6 +72,7 @@ type MockTurnPredictor struct {
 	Prob float64
 }
 
+// PredictTurn implements TurnPredictor.
 func (m *MockTurnPredictor) PredictTurn(ctx context.Context, req TurnRequest, sink func(TurnResult)) error {
 	t := m.Clock.AfterFunc(m.Latency, func() {
 		if ctx.Err() != nil {

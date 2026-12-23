@@ -29,7 +29,7 @@ func (f *fakeSileroRunner) Close() error { return nil }
 func TestSileroModelContextAndSessionRelease(t *testing.T) {
 	r := &fakeSileroRunner{prob: 0.88}
 	m := NewSileroModelWithRunner(r)
-	defer m.Close()
+	defer func() { _ = m.Close() }()
 
 	blk := make([]int16, sileroChunkSamples)
 	blk[sileroChunkSamples-1] = 16384 // 0.5 normalized
@@ -64,7 +64,7 @@ func TestSileroModelFallsBackToEnergyVADOnRunnerErrorAndNaN(t *testing.T) {
 	m := NewSileroModelWithRunner(r).WithErrorCallback(func(err error) {
 		gotErr = err
 	})
-	defer m.Close()
+	defer func() { _ = m.Close() }()
 
 	out := make([]float32, 1)
 	m.Probs([]Block{{Session: 1, Samples: loud}}, out)

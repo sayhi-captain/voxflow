@@ -116,7 +116,7 @@ func (r *callRecorder) run() {
 		if e.Type == telemetry.InferenceDegraded {
 			comp, _ := e.Payload["component"].(string)
 			errMsg, _ := e.Payload["error"].(string)
-			r.c.log.LogAttrs(context.Background(), slog.LevelWarn, "inference_degraded",
+			r.c.log.LogAttrs(r.c.ctx, slog.LevelWarn, "inference_degraded",
 				slog.Uint64("turn", e.TurnID), slog.Uint64("gen", e.GenID),
 				slog.String("component", comp), slog.String("err", errMsg))
 		}
@@ -150,9 +150,6 @@ func (s *Server) buildEndpointPolicy() (arbiter.Endpoint, error) {
 	), nil
 }
 
-// RunTransportCall executes one full-duplex call over tr: ASR / VAD / EOU /
-// barge-in / LLM / TTS / pacer, identically for every transport. It blocks
-// until the call ends and closes tr.
 func newCallUUID() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
@@ -162,7 +159,10 @@ func newCallUUID() string {
 	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
 }
 
-func (s *Server) RunTransportCall(tr CallTransport, initialLang string) {
+// RunTransportCall executes one full-duplex call over tr: ASR / VAD / EOU /
+// barge-in / LLM / TTS / pacer, identically for every transport. It blocks
+// until the call ends and closes tr.
+func (s *Server) RunTransportCall(parentCtx context.Context, tr CallTransport, initialLang string) {
 	defer tr.Close()
 	if s.cfg.Prom != nil {
 		s.cfg.Prom.ActiveCalls.Inc()
@@ -170,7 +170,7 @@ func (s *Server) RunTransportCall(tr CallTransport, initialLang string) {
 	}
 	id := s.nextID.Add(1)
 	callUUID := newCallUUID()
-	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.MaxCall)
+	ctx, cancel := context.WithTimeout(parentCtx, s.cfg.MaxCall)
 	s.callsMu.Lock()
 	s.callCancels[id] = cancel
 	s.callsMu.Unlock()
@@ -293,7 +293,7 @@ func (s *Server) readyMessage(callID string, tr CallTransport, lang string, inHz
 
 // failEarly reports a pre-session failure to the client and ends the call.
 func (c *call) failEarly(closeReason, clientMsg, logEvent string, err error) {
-	c.log.LogAttrs(c.ctx, slog.LevelError, logEvent, slog.String("err", err.Error()))
+	c.log.LogAttrs(c.ctx, slog.LevelError, "call_init_failed", slog.String("stage", logEvent), slog.String("err", err.Error()))
 	c.sendJSON(map[string]string{"type": "error", "message": clientMsg})
 	t := time.NewTimer(200 * time.Millisecond) // let the error message flush
 	select {
@@ -303,7 +303,7 @@ func (c *call) failEarly(closeReason, clientMsg, logEvent string, err error) {
 	t.Stop()
 	c.cancel()
 	c.wg.Wait()
-	c.log.LogAttrs(context.Background(), slog.LevelInfo, "call_ended",
+	c.log.LogAttrs(context.WithoutCancel(c.ctx), slog.LevelInfo, "call_ended",
 		slog.String("hangup_reason", ""), slog.String("close_reason", closeReason),
 		slog.Int64("duration_ms", time.Since(c.start).Milliseconds()),
 		slog.Uint64("turns_answered", 0), slog.Uint64("cancelled", 0), slog.Uint64("discarded_empty", 0))
@@ -457,10 +457,11 @@ func (c *call) logEnded(stats session.Stats, ingestErr error) {
 			closeReason = ingestErr.Error()
 		}
 	}
+	logCtx := context.WithoutCancel(c.ctx)
 	if d, ok := c.tr.(interface{ Dropped() uint64 }); ok && d.Dropped() > 0 {
-		c.log.LogAttrs(context.Background(), slog.LevelWarn, "outbound_messages_dropped", slog.Uint64("count", d.Dropped()))
+		c.log.LogAttrs(logCtx, slog.LevelWarn, "outbound_messages_dropped", slog.Uint64("count", d.Dropped()))
 	}
-	c.log.LogAttrs(context.Background(), slog.LevelInfo, "call_ended", append(c.srv.cfg.Capabilities.StrategyAttrs(),
+	c.log.LogAttrs(logCtx, slog.LevelInfo, "call_ended", append(c.srv.cfg.Capabilities.StrategyAttrs(),
 		slog.String("hangup_reason", hReason), slog.String("close_reason", closeReason),
 		slog.Int64("duration_ms", time.Since(c.start).Milliseconds()),
 		slog.Uint64("turns_answered", stats.TurnsAnswered),

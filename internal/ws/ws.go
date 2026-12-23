@@ -159,7 +159,7 @@ func (u *Upgrader) Accept(w http.ResponseWriter, r *http.Request) (*Conn, error)
 	resp := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
 		AcceptKey(key) + "\r\n\r\n"
 	if _, err := nc.Write([]byte(resp)); err != nil {
-		nc.Close()
+		_ = nc.Close()
 		return nil, err
 	}
 	c := newConn(nc, rw.Reader, false)
@@ -202,7 +202,7 @@ func Dial(ctx context.Context, rawURL string, header http.Header) (*Conn, error)
 	if useTLS {
 		tc := tls.Client(nc, &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12})
 		if err := tc.HandshakeContext(ctx); err != nil {
-			nc.Close()
+			_ = nc.Close()
 			return nil, err
 		}
 		nc = tc
@@ -213,7 +213,7 @@ func Dial(ctx context.Context, rawURL string, header http.Header) (*Conn, error)
 
 	kb := make([]byte, 16)
 	if _, err := rand.Read(kb); err != nil {
-		nc.Close()
+		_ = nc.Close()
 		return nil, err
 	}
 	key := base64.StdEncoding.EncodeToString(kb)
@@ -229,23 +229,23 @@ func Dial(ctx context.Context, rawURL string, header http.Header) (*Conn, error)
 	req.Header.Set("Sec-WebSocket-Key", key)
 	req.Header.Set("Sec-WebSocket-Version", "13")
 	if err := req.Write(nc); err != nil {
-		nc.Close()
+		_ = nc.Close()
 		return nil, err
 	}
 	br := bufio.NewReader(nc)
 	resp, err := http.ReadResponse(br, req)
 	if err != nil {
-		nc.Close()
+		_ = nc.Close()
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		resp.Body.Close()
-		nc.Close()
+		_ = resp.Body.Close()
+		_ = nc.Close()
 		return nil, fmt.Errorf("ws: handshake failed: %s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
 	if resp.Header.Get("Sec-WebSocket-Accept") != AcceptKey(key) {
-		nc.Close()
+		_ = nc.Close()
 		return nil, errors.New("ws: bad Sec-WebSocket-Accept")
 	}
 	_ = nc.SetDeadline(time.Time{})

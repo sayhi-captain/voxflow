@@ -128,10 +128,10 @@ func (f *FallbackSynth) WarmLanguages(ctx context.Context, langs []string) error
 		if ctx.Err() != nil {
 			return err
 		}
-		f.cb.Trip("warm", err)
+		f.cb.Trip(ctx, "warm", err)
 		return warmLangsIfSupported(ctx, f.fallback, langs)
 	}
-	f.cb.MarkPrimaryHealthy()
+	f.cb.MarkPrimaryHealthy(ctx)
 	return nil
 }
 
@@ -158,7 +158,7 @@ func (f *FallbackSynth) Open(ctx context.Context, req provider.TTSRequest, sink 
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		f.cb.Trip("open", err)
+		f.cb.Trip(ctx, "open", err)
 		return f.fallback.Open(ctx, req, sink)
 	}
 
@@ -273,7 +273,7 @@ func (fi *fallbackInput) onPrimaryAudio(a provider.TTSAudio) {
 				return
 			}
 		} else if fi.ctx.Err() == nil {
-			fi.f.cb.Trip("stream", a.Err)
+			fi.f.cb.Trip(fi.ctx, "stream", a.Err)
 		}
 		fi.sink(a)
 		return
@@ -284,7 +284,7 @@ func (fi *fallbackInput) onPrimaryAudio(a provider.TTSAudio) {
 		fi.chunks = nil
 		fi.mu.Unlock()
 		if firstAudio {
-			fi.f.cb.MarkPrimaryHealthy()
+			fi.f.cb.MarkPrimaryHealthy(fi.ctx)
 		}
 		fi.sink(a)
 		return
@@ -308,7 +308,7 @@ func (fi *fallbackInput) failover(stage string, primaryErr error) error {
 
 	defer close(done)
 
-	fi.f.cb.Trip(stage, primaryErr)
+	fi.f.cb.Trip(fi.ctx, stage, primaryErr)
 	fbIn, err := fi.f.fallback.Open(fi.ctx, fi.req, fi.sink)
 	if err != nil {
 		fi.mu.Lock()

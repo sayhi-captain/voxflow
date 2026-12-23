@@ -22,7 +22,6 @@ type stubTransport struct {
 	CallTransport
 	frames [][]int16
 	feed   [][]int16
-	got    [][]int16
 }
 
 func (s *stubTransport) SendAudio(f []int16)                     { s.frames = append(s.frames, f) }
@@ -68,7 +67,7 @@ func TestReadyAdvertisesNegotiatedRates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
 	for {
 		op, data, err := c.ReadMessage()

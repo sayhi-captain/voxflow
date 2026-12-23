@@ -226,7 +226,7 @@ func (c *Client) CalibrateTimeout(ctx context.Context) (time.Duration, HealthSta
 	if err != nil {
 		return c.Timeout(), HealthStatus{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var h HealthStatus
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&h); err != nil {
 		return c.Timeout(), HealthStatus{}, err
@@ -312,7 +312,7 @@ func (c *Client) PredictTurnSync(ctx context.Context, req provider.TurnRequest) 
 		}
 		if resp.StatusCode == http.StatusNotFound {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			resp = nil
 		}
 	}
@@ -338,7 +338,7 @@ func (c *Client) PredictTurnSync(ctx context.Context, req provider.TurnRequest) 
 			return provider.TurnResult{Err: fmt.Errorf("inference: predict_turn rpc: %w", err)}
 		}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
@@ -429,7 +429,7 @@ func (c *Client) ClassifyBackchannelSync(ctx context.Context, req provider.Backc
 	if err != nil {
 		return provider.BackchannelResult{Err: fmt.Errorf("inference: classify_backchannel rpc: %w", err)}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if err != nil {
@@ -466,7 +466,7 @@ func (c *Client) Health(ctx context.Context) (HealthStatus, error) {
 	if err != nil {
 		return HealthStatus{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var h HealthStatus
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&h); err != nil {
 		return HealthStatus{}, err

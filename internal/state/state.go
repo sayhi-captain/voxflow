@@ -15,8 +15,10 @@ type Tags struct {
 	GenID    uint64 // agent side
 }
 
+// State is a node in the full-duplex turn state machine.
 type State uint8
 
+// Turn state machine states.
 const (
 	Idle State = iota
 	Listening
@@ -29,6 +31,7 @@ const (
 
 var stateNames = [...]string{"Idle", "Listening", "EvaluatingEOU", "Thinking", "Speaking", "InterruptPending", "Closing"}
 
+// String returns the canonical name of s.
 func (s State) String() string {
 	if int(s) < len(stateNames) {
 		return stateNames[s]
@@ -40,6 +43,7 @@ func (s State) String() string {
 // design 4.6 transition table.
 type Trigger uint8
 
+// State machine transition triggers.
 const (
 	SessionStartedNoGreeting Trigger = iota
 	SessionStartedGreeting
@@ -64,6 +68,7 @@ var triggerNames = [...]string{
 	"EchoCleanOnset", "TTSCompleted", "ResolvedResume", "ResolvedInterrupt", "Hangup",
 }
 
+// String returns the canonical name of t.
 func (t Trigger) String() string {
 	if int(t) < len(triggerNames) {
 		return triggerNames[t]

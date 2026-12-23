@@ -68,17 +68,20 @@ type Fixed struct {
 // NewFixed returns a fixed-silence policy with the window in samples.
 func NewFixed(windowSamples int64) *Fixed { return &Fixed{window: windowSamples} }
 
+// OnSpeechStart implements Endpoint.
 func (f *Fixed) OnSpeechStart(int64) {
 	f.speech = true
 	f.armed = false
 }
 
+// OnSpeechEnd implements Endpoint.
 func (f *Fixed) OnSpeechEnd(ts int64) {
 	f.speech = false
 	f.armed = true
 	f.endTs = ts
 }
 
+// Tick implements Endpoint.
 func (f *Fixed) Tick(now int64) Decision {
 	if !f.armed || f.speech {
 		return Decision{}
@@ -138,11 +141,13 @@ func NewDynamicWithClassifier(baseSamples, hesitationSamples, terminalSamples in
 	}
 }
 
+// OnSpeechStart implements Endpoint.
 func (d *Dynamic) OnSpeechStart(int64) {
 	d.speech = true
 	d.armed = false
 }
 
+// OnSpeechEnd implements Endpoint.
 func (d *Dynamic) OnSpeechEnd(ts int64) {
 	d.speech = false
 	d.armed = true
@@ -174,6 +179,7 @@ func (d *Dynamic) Signals() SignalSnapshot {
 	}
 }
 
+// Tick implements Endpoint.
 func (d *Dynamic) Tick(now int64) Decision {
 	if !d.armed || d.speech {
 		return Decision{}
@@ -286,6 +292,7 @@ func NewDynamicProb(cfg DynamicProbConfig) *DynamicProb {
 	}
 }
 
+// OnSpeechStart implements Endpoint.
 func (d *DynamicProb) OnSpeechStart(int64) {
 	d.speech = true
 	d.armed = false
@@ -293,6 +300,7 @@ func (d *DynamicProb) OnSpeechStart(int64) {
 	d.window = d.fallbackWindow()
 }
 
+// OnSpeechEnd implements Endpoint.
 func (d *DynamicProb) OnSpeechEnd(ts int64) {
 	d.speech = false
 	d.armed = true
@@ -418,6 +426,7 @@ func (d *DynamicProb) windowForProb(p float64) int64 {
 	return w
 }
 
+// Tick implements Endpoint.
 func (d *DynamicProb) Tick(now int64) Decision {
 	if !d.armed || d.speech {
 		return Decision{}

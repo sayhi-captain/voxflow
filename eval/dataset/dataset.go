@@ -22,6 +22,7 @@ const (
 	SpanNoise       = "noise"
 )
 
+// Span marks a labeled time interval or point event in an audio file.
 type Span struct {
 	Type    string `json:"type"`
 	StartMs int64  `json:"start_ms"`
@@ -29,6 +30,7 @@ type Span struct {
 	Text    string `json:"text,omitempty"`
 }
 
+// Annotation holds the ground-truth spans for one audio file.
 type Annotation struct {
 	Audio string `json:"audio"`
 	Lang  string `json:"lang"`
@@ -75,11 +77,13 @@ func (a *Annotation) Of(typ string) []Span {
 	return out
 }
 
+// Item references one annotated audio entry inside a dataset manifest.
 type Item struct {
 	ID         string `json:"id"`
 	Annotation string `json:"annotation"` // relative to the manifest
 }
 
+// Manifest describes a collection of annotated audio items and its content hash.
 type Manifest struct {
 	Name      string `json:"name"`
 	Lang      string `json:"lang"`
@@ -98,6 +102,7 @@ type Loaded struct {
 	Ann       *Annotation
 }
 
+// LoadAnnotation reads and validates a single JSON annotation file.
 func LoadAnnotation(path string) (*Annotation, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -143,9 +148,9 @@ func LoadManifest(path string) (*Manifest, error) {
 		if err != nil {
 			return nil, err
 		}
-		fmt.Fprintf(h, "%s\x00%d\x00", it.ID, len(annBytes))
+		_, _ = fmt.Fprintf(h, "%s\x00%d\x00", it.ID, len(annBytes))
 		h.Write(annBytes)
-		fmt.Fprintf(h, "%d\x00", len(audioBytes))
+		_, _ = fmt.Fprintf(h, "%d\x00", len(audioBytes))
 		h.Write(audioBytes)
 	}
 	m.Hash = hex.EncodeToString(h.Sum(nil))

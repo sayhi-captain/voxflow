@@ -10,6 +10,7 @@ import (
 	"time"
 )
 
+// Default circuit-breaker cooldown bounds for transient and permanent provider errors.
 const (
 	DefaultTransientCooldown    = 30 * time.Second
 	DefaultMaxTransientCooldown = 5 * time.Minute
@@ -215,7 +216,7 @@ func (cb *CircuitBreaker) ActiveCap(primaryLive, fallbackLive string) string {
 
 // Trip marks the primary degraded with exponential backoff based on whether
 // err is transient or permanent.
-func (cb *CircuitBreaker) Trip(stage string, err error) {
+func (cb *CircuitBreaker) Trip(ctx context.Context, stage string, err error) {
 	permanent := IsPermanentError(err)
 
 	cb.mu.Lock()
@@ -241,7 +242,8 @@ func (cb *CircuitBreaker) Trip(stage string, err error) {
 	cb.mu.Unlock()
 
 	if cb.log != nil && !alreadyInCooldown {
-		cb.log.LogAttrs(context.Background(), slog.LevelWarn, cb.component+"_fallback_activated",
+		cb.log.LogAttrs(ctx, slog.LevelWarn, "provider_fallback_activated",
+			slog.String("component", cb.component),
 			slog.String("primary", cb.primaryName),
 			slog.String("fallback", cb.fallbackName),
 			slog.String("stage", stage),
@@ -254,7 +256,7 @@ func (cb *CircuitBreaker) Trip(stage string, err error) {
 }
 
 // MarkPrimaryHealthy resets the breaker after a primary call succeeds.
-func (cb *CircuitBreaker) MarkPrimaryHealthy() {
+func (cb *CircuitBreaker) MarkPrimaryHealthy(ctx context.Context) {
 	cb.mu.Lock()
 	wasTripped := cb.primaryTripped
 	cb.primaryTripped = false
@@ -264,9 +266,10 @@ func (cb *CircuitBreaker) MarkPrimaryHealthy() {
 	cb.mu.Unlock()
 
 	if wasTripped && cb.log != nil {
-		cb.log.LogAttrs(context.Background(), slog.LevelInfo, cb.component+"_primary_recovered",
+		cb.log.LogAttrs(ctx, slog.LevelInfo, "provider_primary_recovered",
+			slog.String("component", cb.component),
 			slog.String("primary", cb.primaryName),
-			slog.String("active_"+cb.component+"_cap", pCap),
+			slog.String("active_cap", pCap),
 		)
 	}
 }

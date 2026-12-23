@@ -29,6 +29,7 @@ const defaultRTCDisconnectGrace = 12 * time.Second
 // ---- rtcTransport (implements live.CallTransport) --------------------------
 
 type rtcTransport struct {
+	ctx      context.Context
 	pc       *webrtc.PeerConnection
 	outTrack *webrtc.TrackLocalStaticSample
 	codec    AudioCodec
@@ -57,7 +58,7 @@ type rtcTransport struct {
 
 var _ live.CallTransport = (*rtcTransport)(nil)
 
-func newRTCTransport(pc *webrtc.PeerConnection, outTrack *webrtc.TrackLocalStaticSample, codec AudioCodec, remote string, disconnectGrace, connectTimeout time.Duration, log *slog.Logger) *rtcTransport {
+func newRTCTransport(ctx context.Context, pc *webrtc.PeerConnection, outTrack *webrtc.TrackLocalStaticSample, codec AudioCodec, remote string, disconnectGrace, connectTimeout time.Duration, log *slog.Logger) *rtcTransport {
 	if disconnectGrace <= 0 {
 		disconnectGrace = defaultRTCDisconnectGrace
 	}
@@ -65,6 +66,7 @@ func newRTCTransport(pc *webrtc.PeerConnection, outTrack *webrtc.TrackLocalStati
 		connectTimeout = rtcConnectTimeout
 	}
 	tr := &rtcTransport{
+		ctx:             ctx,
 		pc:              pc,
 		outTrack:        outTrack,
 		codec:           codec,
@@ -81,7 +83,7 @@ func newRTCTransport(pc *webrtc.PeerConnection, outTrack *webrtc.TrackLocalStati
 	tr.stateMu.Lock()
 	tr.connectTimer = time.AfterFunc(connectTimeout, func() {
 		if !tr.connected.Load() {
-			tr.log.LogAttrs(context.Background(), slog.LevelWarn, "webrtc_connect_timeout",
+			tr.log.LogAttrs(tr.ctx, slog.LevelWarn, "webrtc_connect_timeout",
 				slog.String("remote", tr.remote),
 				slog.Duration("timeout", connectTimeout),
 			)
@@ -177,7 +179,7 @@ func (tr *rtcTransport) armDisconnectTimer(st webrtc.PeerConnectionState) {
 			return
 		default:
 		}
-		tr.log.LogAttrs(context.Background(), slog.LevelWarn, "webrtc_disconnect_timeout",
+		tr.log.LogAttrs(tr.ctx, slog.LevelWarn, "webrtc_disconnect_timeout",
 			slog.String("remote", tr.remote),
 			slog.String("state", st.String()),
 			slog.Duration("grace", grace),
@@ -303,7 +305,7 @@ func (tr *rtcTransport) readRemoteTrack(remoteTrack *webrtc.TrackRemote) {
 				select {
 				case <-tr.doneCh:
 				default:
-					tr.log.LogAttrs(context.Background(), slog.LevelDebug, "webrtc_track_read_ended", slog.String("err", err.Error()))
+					tr.log.LogAttrs(tr.ctx, slog.LevelDebug, "webrtc_track_read_ended", slog.String("err", err.Error()))
 				}
 			}
 			return

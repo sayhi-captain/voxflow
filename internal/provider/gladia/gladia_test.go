@@ -42,7 +42,7 @@ func TestDialStreamAndClose(t *testing.T) {
 			if err != nil {
 				return
 			}
-			defer c.Close()
+			defer func() { _ = c.Close() }()
 			close(wsConnected)
 			// Emit partial (English) then final (Chinese) to verify code-switching metadata.
 			_ = c.WriteText(`{"type":"transcript","data":{"is_final":false,"utterance":{"text":"Hello","start":0.1,"end":0.4,"language":"en","confidence":0.91}}}`)

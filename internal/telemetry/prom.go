@@ -329,19 +329,19 @@ func (r *PromRegistry) WriteTo(w io.Writer) (int64, error) {
 		switch e.kind {
 		case "gauge":
 			writeHelpAndType(&buf, e.g.name, e.g.help, "gauge")
-			fmt.Fprintf(&buf, "%s %d\n", e.g.name, e.g.Value())
+			_, _ = fmt.Fprintf(&buf, "%s %d\n", e.g.name, e.g.Value())
 		case "counter":
 			writeHelpAndType(&buf, e.c.name, e.c.help, "counter")
-			fmt.Fprintf(&buf, "%s %d\n", e.c.name, e.c.Value())
+			_, _ = fmt.Fprintf(&buf, "%s %d\n", e.c.name, e.c.Value())
 		case "histogram":
 			writeHelpAndType(&buf, e.h.name, e.h.help, "histogram")
 			bounds, cum, count, sum := e.h.Snapshot()
 			for i, bound := range bounds {
-				fmt.Fprintf(&buf, "%s_bucket{le=\"%s\"} %d\n", e.h.name, formatFloat(bound), cum[i])
+				_, _ = fmt.Fprintf(&buf, "%s_bucket{le=\"%s\"} %d\n", e.h.name, formatFloat(bound), cum[i])
 			}
-			fmt.Fprintf(&buf, "%s_bucket{le=\"+Inf\"} %d\n", e.h.name, count)
-			fmt.Fprintf(&buf, "%s_sum %s\n", e.h.name, formatFloat(sum))
-			fmt.Fprintf(&buf, "%s_count %d\n", e.h.name, count)
+			_, _ = fmt.Fprintf(&buf, "%s_bucket{le=\"+Inf\"} %d\n", e.h.name, count)
+			_, _ = fmt.Fprintf(&buf, "%s_sum %s\n", e.h.name, formatFloat(sum))
+			_, _ = fmt.Fprintf(&buf, "%s_count %d\n", e.h.name, count)
 		}
 	}
 
@@ -369,9 +369,9 @@ func (r *PromRegistry) Handler() http.Handler {
 func writeHelpAndType(b *strings.Builder, name, help, typ string) {
 	if help != "" {
 		escaped := strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(help)
-		fmt.Fprintf(b, "# HELP %s %s\n", name, escaped)
+		_, _ = fmt.Fprintf(b, "# HELP %s %s\n", name, escaped)
 	}
-	fmt.Fprintf(b, "# TYPE %s %s\n", name, typ)
+	_, _ = fmt.Fprintf(b, "# TYPE %s %s\n", name, typ)
 }
 
 func formatFloat(v float64) string {

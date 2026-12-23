@@ -172,11 +172,19 @@ type PCMUCodec struct {
 // NewPCMUCodec returns a zero-dependency G.711 u-law codec.
 func NewPCMUCodec() *PCMUCodec { return &PCMUCodec{} }
 
-func (*PCMUCodec) MimeType() string  { return "audio/PCMU" }
-func (*PCMUCodec) ClockRate() uint32 { return 8000 }
-func (*PCMUCodec) Channels() uint16  { return 1 }
-func (*PCMUCodec) Close()            {}
+// MimeType implements AudioCodec.
+func (*PCMUCodec) MimeType() string { return "audio/PCMU" }
 
+// ClockRate implements AudioCodec.
+func (*PCMUCodec) ClockRate() uint32 { return 8000 }
+
+// Channels implements AudioCodec.
+func (*PCMUCodec) Channels() uint16 { return 1 }
+
+// Close implements AudioCodec.
+func (*PCMUCodec) Close() {}
+
+// Encode implements AudioCodec.
 func (*PCMUCodec) Encode(pcm16k []int16, dst []byte) (int, error) {
 	nOut := len(pcm16k) / 2
 	if len(dst) < nOut {
@@ -189,6 +197,7 @@ func (*PCMUCodec) Encode(pcm16k []int16, dst []byte) (int, error) {
 	return nOut, nil
 }
 
+// Decode implements AudioCodec.
 func (c *PCMUCodec) Decode(payload []byte, dst []int16) (int, error) {
 	nOut := len(payload) * 2
 	if len(dst) < nOut {

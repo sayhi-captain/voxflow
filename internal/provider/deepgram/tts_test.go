@@ -69,7 +69,7 @@ func TestTTSStreamSpeakFlushAndAudio(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		mu.Lock()
 		gotAuth = r.Header.Get("Authorization")
 		gotModel = r.URL.Query().Get("model")
@@ -114,7 +114,7 @@ func TestTTSStreamSpeakFlushAndAudio(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tts.Close()
+	defer func() { _ = tts.Close() }()
 
 	got := make(chan provider.TTSAudio, 8)
 	in, err := tts.Open(context.Background(), provider.TTSRequest{}, func(a provider.TTSAudio) {
@@ -170,7 +170,7 @@ func TestDeepgramTTSRetriesStalePooledConn(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		mu.Lock()
 		connNum++
 		id := connNum
@@ -216,7 +216,7 @@ func TestDeepgramTTSRetriesStalePooledConn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tts.Close()
+	defer func() { _ = tts.Close() }()
 
 	// Warm puts conn #1 (which closes immediately) into the pool.
 	if err := tts.Warm(context.Background()); err != nil {
@@ -261,7 +261,7 @@ func TestTTSResolveModelByLanguage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewTTS: %v", err)
 	}
-	defer tts.Close()
+	defer func() { _ = tts.Close() }()
 
 	// English uses cheapest Aura-1 model on /v1/speak.
 	model, endpoint := tts.ResolveModel("en-US")
@@ -296,7 +296,7 @@ func TestTTSFluxV2NoEarlyFlushAndSpeechMetadataCompletion(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		mu.Lock()
 		gotModel = r.URL.Query().Get("model")
 		mu.Unlock()
@@ -339,7 +339,7 @@ func TestTTSFluxV2NoEarlyFlushAndSpeechMetadataCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tts.Close()
+	defer func() { _ = tts.Close() }()
 
 	got := make(chan provider.TTSAudio, 8)
 	in, err := tts.Open(context.Background(), provider.TTSRequest{Language: "zh-CN"}, func(a provider.TTSAudio) {
@@ -404,7 +404,7 @@ func TestTTSSpeakAppendsSpaceBetweenEnglishChunks(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		for {
 			op, data, err := c.ReadMessage()
 			if err != nil {
@@ -439,7 +439,7 @@ func TestTTSSpeakAppendsSpaceBetweenEnglishChunks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tts.Close()
+	defer func() { _ = tts.Close() }()
 
 	done := make(chan struct{})
 	in, err := tts.Open(context.Background(), provider.TTSRequest{Language: "en-US"}, func(a provider.TTSAudio) {
@@ -482,7 +482,7 @@ func TestTTSAuraEarlyFlushDoesNotTruncateSubsequentChunks(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 
 		// Buffer incoming frames briefly so both early Flush and final Flush are
 		// sent by the client before the first Flushed ack is emitted.
@@ -538,7 +538,7 @@ func TestTTSAuraEarlyFlushDoesNotTruncateSubsequentChunks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tts.Close()
+	defer func() { _ = tts.Close() }()
 
 	got := make(chan provider.TTSAudio, 16)
 	in, err := tts.Open(context.Background(), provider.TTSRequest{Language: "en-US"}, func(a provider.TTSAudio) {
@@ -593,7 +593,7 @@ func TestTTSWarmLanguagesPrewarmsDistinctPools(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		m := r.URL.Query().Get("model")
 		mu.Lock()
 		warmedModels[m]++
@@ -613,7 +613,7 @@ func TestTTSWarmLanguagesPrewarmsDistinctPools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tts.Close()
+	defer func() { _ = tts.Close() }()
 
 	if err := tts.WarmLanguages(context.Background(), []string{"multi", "zh", "en", "zh-CN"}); err != nil {
 		t.Fatalf("WarmLanguages: %v", err)

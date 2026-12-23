@@ -6,6 +6,7 @@ package audio
 
 import "sync"
 
+// Kernel audio framing constants at 16 kHz mono PCM16.
 const (
 	SampleRate = 16000
 	// VADBlock is the Silero-compatible 32 ms block (512 samples).

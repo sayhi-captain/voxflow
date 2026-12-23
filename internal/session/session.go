@@ -279,6 +279,8 @@ func newGenState(chunkCfg chunker.Config) genState {
 	}
 }
 
+// Session orchestrates one full-duplex voice call across VAD, endpointing,
+// barge-in arbitration, LLM generation, and streaming TTS playout.
 type Session struct {
 	mu     sync.Mutex
 	d      Deps
@@ -451,7 +453,7 @@ func (s *Session) applyAdaptiveLocked(adj arbiter.AdaptiveAdjustment, ok bool) {
 			ae.SetWMaxSamples(clock.MsToSamples(int64(adj.WMaxMs)))
 		}
 		if s.d.Log != nil {
-			s.d.Log.LogAttrs(context.Background(), slog.LevelInfo, "adaptive_tuned",
+			s.d.Log.LogAttrs(s.ctx, slog.LevelInfo, "adaptive_tuned",
 				slog.String("target", adj.Target),
 				slog.String("reason", adj.Reason),
 				slog.Int("w_max_ms", adj.WMaxMs),
@@ -462,7 +464,7 @@ func (s *Session) applyAdaptiveLocked(adj arbiter.AdaptiveAdjustment, ok bool) {
 			s.barge.SetAdaptiveTuning(adj.DLongMs, adj.BCThreshold)
 		}
 		if s.d.Log != nil {
-			s.d.Log.LogAttrs(context.Background(), slog.LevelInfo, "adaptive_tuned",
+			s.d.Log.LogAttrs(s.ctx, slog.LevelInfo, "adaptive_tuned",
 				slog.String("target", adj.Target),
 				slog.String("reason", adj.Reason),
 				slog.Int("d_long_ms", adj.DLongMs),

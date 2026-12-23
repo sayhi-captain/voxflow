@@ -85,10 +85,10 @@ func (f *FallbackLLM) Warm(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return err
 		}
-		f.cb.Trip("warm", err)
+		f.cb.Trip(ctx, "warm", err)
 		return warmLLMIfSupported(ctx, f.fallback)
 	}
-	f.cb.MarkPrimaryHealthy()
+	f.cb.MarkPrimaryHealthy(ctx)
 	return nil
 }
 
@@ -119,7 +119,7 @@ func (f *FallbackLLM) Generate(ctx context.Context, req LLMRequest, sink func(LL
 			if !seen && ctx.Err() == nil {
 				switched = true
 				mu.Unlock()
-				f.cb.Trip("stream", c.Err)
+				f.cb.Trip(ctx, "stream", c.Err)
 				if err := f.fallback.Generate(ctx, req, sink); err != nil {
 					if ctx.Err() == nil {
 						sink(LLMChunk{Err: err})
@@ -129,7 +129,7 @@ func (f *FallbackLLM) Generate(ctx context.Context, req LLMRequest, sink func(LL
 			}
 			mu.Unlock()
 			if ctx.Err() == nil {
-				f.cb.Trip("stream", c.Err)
+				f.cb.Trip(ctx, "stream", c.Err)
 			}
 			sink(c)
 			return
@@ -139,7 +139,7 @@ func (f *FallbackLLM) Generate(ctx context.Context, req LLMRequest, sink func(LL
 			tokenSeen = true
 			mu.Unlock()
 			if first {
-				f.cb.MarkPrimaryHealthy()
+				f.cb.MarkPrimaryHealthy(ctx)
 			}
 			sink(c)
 			return
@@ -152,7 +152,7 @@ func (f *FallbackLLM) Generate(ctx context.Context, req LLMRequest, sink func(LL
 		if ctx.Err() != nil {
 			return err
 		}
-		f.cb.Trip("generate", err)
+		f.cb.Trip(ctx, "generate", err)
 		return f.fallback.Generate(ctx, req, sink)
 	}
 	return nil

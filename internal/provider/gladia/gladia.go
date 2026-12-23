@@ -22,6 +22,7 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/ws"
 )
 
+// Default endpoints and session parameters for Gladia Live V2 ASR.
 const (
 	DefaultURL            = "https://api.gladia.io/v2/live"
 	USURL                 = "https://us.api.gladia.io/v2/live"
@@ -268,7 +269,7 @@ func postInit(ctx context.Context, httpClient *http.Client, endpoint, apiKey str
 	if err != nil {
 		return initResponse{}, 0, fmt.Errorf("gladia: init session: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
 	if err != nil {

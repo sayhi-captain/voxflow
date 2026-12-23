@@ -5,6 +5,7 @@ package telemetry
 // EventType names a low-frequency control-plane event. Never per-frame audio.
 type EventType string
 
+// Control-plane timeline event types.
 const (
 	SessionStarted       EventType = "SessionStarted" // carries the run manifest
 	VADSpeechStart       EventType = "VADSpeechStart"
@@ -62,4 +63,5 @@ type Recorder interface {
 // Discard drops every event.
 type Discard struct{}
 
+// Emit implements Recorder.
 func (Discard) Emit(Event) {}

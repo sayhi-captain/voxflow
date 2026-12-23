@@ -45,7 +45,7 @@ func isValidSingleLanguage(s string) bool {
 			ch := p[j]
 			isLetter := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
 			isDigit := ch >= '0' && ch <= '9'
-			if !isLetter && !(i == 1 && isDigit) {
+			if !isLetter && (i != 1 || !isDigit) {
 				return false
 			}
 		}

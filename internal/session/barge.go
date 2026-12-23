@@ -15,6 +15,7 @@ import (
 // PlayoutAction names a server-to-client playback control directive.
 type PlayoutAction string
 
+// PlayoutAction values sent to the transport layer during barge-in.
 const (
 	PlayoutDuck   PlayoutAction = "duck"
 	PlayoutResume PlayoutAction = "resume"
@@ -317,7 +318,7 @@ func (s *Session) resumeFromPendingLocked(now int64, d arbiter.BargeDecision) {
 				slog.Float64("eff_floor_db", round1(effFloorDB)),
 			)
 		}
-		s.d.Log.LogAttrs(context.Background(), slog.LevelInfo, "barge_in_resumed", attrs...)
+		s.d.Log.LogAttrs(s.ctx, slog.LevelInfo, "barge_in_resumed", attrs...)
 	}
 }
 

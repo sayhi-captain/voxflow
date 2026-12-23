@@ -75,10 +75,10 @@ func (f *FallbackDialer) Dial(ctx context.Context, lang string) (Stream, error) 
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		f.cb.Trip("dial", err)
+		f.cb.Trip(ctx, "dial", err)
 		return f.fallback(ctx, lang)
 	}
-	f.cb.MarkPrimaryHealthy()
+	f.cb.MarkPrimaryHealthy(ctx)
 	return st, nil
 }
 
@@ -89,6 +89,6 @@ func (f *FallbackDialer) DialFallback(ctx context.Context, lang string) (Stream,
 	if f.fallback == nil {
 		return nil, errors.New("asrreg: no fallback ASR configured")
 	}
-	f.cb.Trip("stream_drop", errors.New("asr primary stream dropped"))
+	f.cb.Trip(ctx, "stream_drop", errors.New("asr primary stream dropped"))
 	return f.fallback(ctx, lang)
 }

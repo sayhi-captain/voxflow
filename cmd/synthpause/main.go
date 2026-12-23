@@ -21,7 +21,7 @@ func main() {
 
 	path, err := synth.Generate(p)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "synthpause:", err)
+		_, _ = fmt.Fprintln(os.Stderr, "synthpause:", err)
 		os.Exit(1)
 	}
 	fmt.Println(path)

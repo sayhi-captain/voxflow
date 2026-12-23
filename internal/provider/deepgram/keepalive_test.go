@@ -43,7 +43,7 @@ func TestKeepAliveSentOnIdleV1Listen(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		for {
 			op, data, err := c.ReadMessage()
 			if err != nil {
@@ -72,7 +72,7 @@ func TestKeepAliveSentOnIdleV1Listen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Dial failed: %v", err)
 	}
-	defer asr.Close()
+	defer func() { _ = asr.Close() }()
 
 	select {
 	case <-kaSignal:

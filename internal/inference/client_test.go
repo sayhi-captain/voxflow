@@ -163,7 +163,7 @@ func TestClientHealthAndListModels(t *testing.T) {
 func TestClientPredictTurnDropsResultWhenContextCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	hc := &http.Client{
-		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 			cancel()
 			return jsonResp(http.StatusOK, `{"eou_prob":0.95,"model_version":"v1","infer_ms":5}`), nil
 		}),
@@ -200,7 +200,7 @@ func TestClientCalibrateTimeout(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			hc := &http.Client{
-				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 					return jsonResp(http.StatusOK, tc.body), nil
 				}),
 			}

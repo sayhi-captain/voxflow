@@ -22,13 +22,13 @@ type fake struct {
 	controls []string
 }
 
-func (f *fake) handler(t *testing.T) http.HandlerFunc {
+func (f *fake) handler(_ *testing.T) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		c, err := (&ws.Upgrader{}).Accept(w, r)
 		if err != nil {
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		f.mu.Lock()
 		f.query, f.auth = r.URL.Query(), r.Header.Get("Authorization")
 		f.mu.Unlock()
@@ -128,7 +128,7 @@ func TestDialRequiresKeyAndSurfacesHandshakeFailure(t *testing.T) {
 	if _, err := Dial(context.Background(), Config{}); err == nil {
 		t.Fatal("expected missing key error")
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "invalid credentials", http.StatusUnauthorized)
 	}))
 	defer srv.Close()
@@ -144,7 +144,7 @@ func TestServerDropIsReportedAndClosesResults(t *testing.T) {
 		if err != nil {
 			return
 		}
-		c.CloseWith(ws.CloseInternalFail, "boom")
+		_ = c.CloseWith(ws.CloseInternalFail, "boom")
 	}))
 	defer srv.Close()
 	a, err := Dial(context.Background(), Config{APIKey: "k", URL: "ws" + strings.TrimPrefix(srv.URL, "http")})

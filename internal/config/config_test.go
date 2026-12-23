@@ -192,11 +192,11 @@ func TestContinuousResponsivenessAndExplicitOverride(t *testing.T) {
 	cfgPat := loadWith("0.15")
 	cfgBal := loadWith("0.5")
 	cfgSnap := loadWith("0.85")
-	if !(cfgPat.Endpoint.WMaxMs > cfgBal.Endpoint.WMaxMs && cfgBal.Endpoint.WMaxMs > cfgSnap.Endpoint.WMaxMs) {
+	if cfgPat.Endpoint.WMaxMs <= cfgBal.Endpoint.WMaxMs || cfgBal.Endpoint.WMaxMs <= cfgSnap.Endpoint.WMaxMs {
 		t.Fatalf("expected patient > balanced > snappy WMaxMs, got %d / %d / %d",
 			cfgPat.Endpoint.WMaxMs, cfgBal.Endpoint.WMaxMs, cfgSnap.Endpoint.WMaxMs)
 	}
-	if !(cfgPat.BargeIn.DLongMs > cfgBal.BargeIn.DLongMs && cfgBal.BargeIn.DLongMs > cfgSnap.BargeIn.DLongMs) {
+	if cfgPat.BargeIn.DLongMs <= cfgBal.BargeIn.DLongMs || cfgBal.BargeIn.DLongMs <= cfgSnap.BargeIn.DLongMs {
 		t.Fatalf("expected patient > balanced > snappy DLongMs, got %d / %d / %d",
 			cfgPat.BargeIn.DLongMs, cfgBal.BargeIn.DLongMs, cfgSnap.BargeIn.DLongMs)
 	}

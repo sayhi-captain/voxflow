@@ -79,7 +79,7 @@ func LoadWAV16k(path string) ([]int16, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	pcm, rate, err := ReadWAV(f)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -124,7 +124,7 @@ func SaveWAV(path string, pcm []int16, rate int) error {
 		return err
 	}
 	if err := WriteWAV(f, pcm, rate); err != nil {
-		f.Close()
+		_ = f.Close()
 		return err
 	}
 	return f.Close()
