@@ -24,9 +24,6 @@ type IDs struct {
 // Turn is the current user turn id (0 before the first turn opens).
 func (i *IDs) Turn() uint64 { return i.turn }
 
-// Gen is the most recently allocated generation id.
-func (i *IDs) Gen() uint64 { return i.gen }
-
 // Live is the committed generation id, or 0.
 func (i *IDs) Live() uint64 { return i.live }
 

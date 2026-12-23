@@ -2,8 +2,6 @@ package replay
 
 import (
 	"context"
-	"encoding/json"
-	"os"
 	"sort"
 
 	"github.com/sayhi-captain/voxflow/eval/dataset"
@@ -18,20 +16,6 @@ type ASREvent struct {
 	Final      bool    `json:"final"`
 	Language   string  `json:"language,omitempty"`
 	Confidence float64 `json:"confidence,omitempty"`
-}
-
-// LoadASREvents reads a JSON array of ASREvent from path and sorts it by AtMs.
-func LoadASREvents(path string) ([]ASREvent, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var evs []ASREvent
-	if err := json.Unmarshal(b, &evs); err != nil {
-		return nil, err
-	}
-	sort.SliceStable(evs, func(i, j int) bool { return evs[i].AtMs < evs[j].AtMs })
-	return evs, nil
 }
 
 // ASREventsFromAnnotation derives deterministic replay transcript events from

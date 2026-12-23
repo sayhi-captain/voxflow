@@ -47,7 +47,8 @@ type Engine interface {
 }
 
 // Model scores blocks with a speech probability. Implementations may carry
-// per-session state (Silero's LSTM) and must be allocation-free per call.
+// per-session state (Silero's LSTM); pure-Go implementations must be
+// allocation-free per call, and CGO adapters should reuse bounded session pools.
 type Model interface {
 	Probs(batch []Block, out []float32)
 	Release(session uint32)

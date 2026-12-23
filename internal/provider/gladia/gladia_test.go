@@ -16,12 +16,13 @@ import (
 
 func TestDialStreamAndClose(t *testing.T) {
 	var (
-		mu          sync.Mutex
-		gotAPIKey   string
-		gotInit     initRequest
-		gotBinary   []byte
-		sawStopMsg  bool
-		wsConnected = make(chan struct{})
+		mu             sync.Mutex
+		gotAPIKey      string
+		gotInit        initRequest
+		gotBinary      []byte
+		sawFinalizeMsg bool
+		sawStopMsg     bool
+		wsConnected    = make(chan struct{})
 	)
 
 	up := ws.Upgrader{}
@@ -54,6 +55,10 @@ func TestDialStreamAndClose(t *testing.T) {
 				if op == ws.OpBinary {
 					mu.Lock()
 					gotBinary = append(gotBinary, data...)
+					mu.Unlock()
+				} else if op == ws.OpText && strings.Contains(string(data), "finalize") {
+					mu.Lock()
+					sawFinalizeMsg = true
 					mu.Unlock()
 				} else if op == ws.OpText && strings.Contains(string(data), "stop_recording") {
 					mu.Lock()
@@ -122,6 +127,9 @@ func TestDialStreamAndClose(t *testing.T) {
 	}
 	if len(gotBinary) != 4 {
 		t.Fatalf("got %d binary bytes, want 4", len(gotBinary))
+	}
+	if !sawFinalizeMsg {
+		t.Fatal("expected finalize message on Finalize")
 	}
 	if !sawStopMsg {
 		t.Fatal("expected stop_recording message on Close")

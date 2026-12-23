@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
@@ -12,133 +11,127 @@ import (
 )
 
 const (
-	transientCooldown = 30 * time.Second
-	permanentCooldown = 5 * time.Minute
+	transientCooldown = provider.DefaultTransientCooldown
+	permanentCooldown = provider.DefaultPermanentCooldown
 )
 
-// FallbackSynth wraps a primary TTS Synth with a secondary fallback Synth.
-// When the primary fails during Warm, Open, Push, or before emitting its first
-// audio frame, FallbackSynth trips a circuit breaker for the primary and
-// transparently serves the turn (and subsequent turns during cooldown) from
-// the fallback synthesizer.
-type FallbackSynth struct {
-	primaryName  string
-	primaryCap   string
-	primary      Synth
-	fallbackName string
-	fallbackCap  string
-	fallback     Synth
-	log          *slog.Logger
-	now          func() time.Time
+// isPermanentTTSError delegates to the shared third-party permanent error detector.
+var isPermanentTTSError = provider.IsPermanentError
 
-	mu                  sync.Mutex
-	primaryDegradedTill time.Time
+// FallbackSynth wraps a primary TTS Synth with an optional secondary fallback
+// Synth backed by the shared provider.CircuitBreaker. When fallback is nil, all
+// calls pass straight through to primary.
+type FallbackSynth struct {
+	primary  Synth
+	fallback Synth
+	cb       *provider.CircuitBreaker
+	now      func() time.Time
 }
 
 var _ Synth = (*FallbackSynth)(nil)
 
 // NewFallback returns a Synth that fails over from primary to fallback.
+// fallback may be nil when no backup TTS provider is configured.
 func NewFallback(primaryName string, primary Synth, fallbackName string, fallback Synth, log *slog.Logger) *FallbackSynth {
-	return &FallbackSynth{
-		primaryName:  primaryName,
-		primaryCap:   primaryName,
-		primary:      primary,
-		fallbackName: fallbackName,
-		fallbackCap:  fallbackName,
-		fallback:     fallback,
-		log:          log,
-		now:          time.Now,
+	f := &FallbackSynth{
+		primary:  primary,
+		fallback: fallback,
+		now:      time.Now,
 	}
+	f.cb = provider.NewCircuitBreaker(provider.CircuitBreakerConfig{
+		Component:    "tts",
+		PrimaryName:  primaryName,
+		FallbackName: fallbackName,
+		Log:          log,
+		Now: func() time.Time {
+			if f.now != nil {
+				return f.now()
+			}
+			return time.Now()
+		},
+	})
+	return f
 }
 
 // WithCaps sets the provider/model capability labels reported by ActiveCap.
 func (f *FallbackSynth) WithCaps(primaryCap, fallbackCap string) *FallbackSynth {
-	if primaryCap != "" {
-		f.primaryCap = primaryCap
-	}
-	if fallbackCap != "" {
-		f.fallbackCap = fallbackCap
-	}
+	f.cb.SetCaps(primaryCap, fallbackCap)
 	return f
 }
 
-// ActiveCap returns the currently active TTS capability label (primary or
-// fallback when primary is in cooldown).
-func (f *FallbackSynth) ActiveCap() string {
-	if f.primaryDegraded() {
-		return f.fallbackCap
-	}
-	return f.primaryCap
+// WithCooldowns overrides the transient and permanent primary cooldown windows.
+// Non-positive values keep the existing cooldown.
+func (f *FallbackSynth) WithCooldowns(transient, permanent time.Duration) *FallbackSynth {
+	f.cb.SetCooldowns(transient, permanent)
+	return f
 }
 
-func isPermanentTTSError(err error) bool {
-	if err == nil {
-		return false
+// HasFallback reports whether a secondary TTS synthesizer is configured.
+func (f *FallbackSynth) HasFallback() bool { return f.fallback != nil }
+
+// ActiveCap returns the currently active TTS capability label. Once tripped,
+// it continues reporting fallbackCap through both open cooldown and half-open
+// probe states until the primary actually succeeds again.
+func (f *FallbackSynth) ActiveCap() string {
+	var pLive, fbLive string
+	if ac, ok := f.primary.(interface{ ActiveCap() string }); ok {
+		pLive = ac.ActiveCap()
 	}
-	msg := strings.ToLower(err.Error())
-	for _, tok := range []string{
-		"401", "402", "403",
-		"payment required",
-		"quota_exceeded",
-		"credits limit",
-		"unauthorized",
-		"forbidden",
-		"invalid api key",
-	} {
-		if strings.Contains(msg, tok) {
-			return true
+	if f.fallback != nil {
+		if ac, ok := f.fallback.(interface{ ActiveCap() string }); ok {
+			fbLive = ac.ActiveCap()
 		}
 	}
-	return false
-}
-
-func (f *FallbackSynth) primaryDegraded() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return !f.primaryDegradedTill.IsZero() && f.now().Before(f.primaryDegradedTill)
-}
-
-func (f *FallbackSynth) tripPrimary(stage string, err error) {
-	cooldown := transientCooldown
-	if isPermanentTTSError(err) {
-		cooldown = permanentCooldown
-	}
-	f.mu.Lock()
-	alreadyTripped := !f.primaryDegradedTill.IsZero() && f.now().Before(f.primaryDegradedTill)
-	f.primaryDegradedTill = f.now().Add(cooldown)
-	f.mu.Unlock()
-
-	if f.log != nil && !alreadyTripped {
-		f.log.LogAttrs(context.Background(), slog.LevelWarn, "tts_fallback_activated",
-			slog.String("primary", f.primaryName),
-			slog.String("fallback", f.fallbackName),
-			slog.String("stage", stage),
-			slog.Int64("cooldown_sec", int64(cooldown.Seconds())),
-			slog.String("err", err.Error()),
-		)
-	}
+	return f.cb.ActiveCap(pLive, fbLive)
 }
 
 func warmIfSupported(ctx context.Context, s Synth) error {
+	if s == nil {
+		return nil
+	}
 	if w, ok := s.(interface{ Warm(context.Context) error }); ok {
 		return w.Warm(ctx)
 	}
 	return nil
 }
 
+func warmLangsIfSupported(ctx context.Context, s Synth, langs []string) error {
+	if s == nil {
+		return nil
+	}
+	if len(langs) > 0 {
+		if wl, ok := s.(interface {
+			WarmLanguages(context.Context, []string) error
+		}); ok {
+			return wl.WarmLanguages(ctx, langs)
+		}
+	}
+	return warmIfSupported(ctx, s)
+}
+
 // Warm pre-warms the primary synthesizer, failing over to the fallback if
 // primary warmup fails (e.g. 402 quota exceeded or network error).
 func (f *FallbackSynth) Warm(ctx context.Context) error {
-	if f.primaryDegraded() {
-		return warmIfSupported(ctx, f.fallback)
+	return f.WarmLanguages(ctx, nil)
+}
+
+// WarmLanguages pre-warms the primary synthesizer for langs (falling back to
+// single-pool Warm when unsupported), failing over to the fallback on error.
+func (f *FallbackSynth) WarmLanguages(ctx context.Context, langs []string) error {
+	if f.fallback == nil {
+		return warmLangsIfSupported(ctx, f.primary, langs)
 	}
-	if err := warmIfSupported(ctx, f.primary); err != nil {
+	if f.cb.PrimaryDegraded() {
+		return warmLangsIfSupported(ctx, f.fallback, langs)
+	}
+	if err := warmLangsIfSupported(ctx, f.primary, langs); err != nil {
 		if ctx.Err() != nil {
 			return err
 		}
-		f.tripPrimary("warm", err)
-		return warmIfSupported(ctx, f.fallback)
+		f.cb.Trip("warm", err)
+		return warmLangsIfSupported(ctx, f.fallback, langs)
 	}
+	f.cb.MarkPrimaryHealthy()
 	return nil
 }
 
@@ -146,7 +139,10 @@ func (f *FallbackSynth) Warm(ctx context.Context) error {
 // fallback while primary is in cooldown). If primary fails on Open or before
 // emitting any audio, the turn seamlessly fails over to the fallback.
 func (f *FallbackSynth) Open(ctx context.Context, req provider.TTSRequest, sink func(provider.TTSAudio)) (provider.TTSInput, error) {
-	if f.primaryDegraded() {
+	if f.fallback == nil {
+		return f.primary.Open(ctx, req, sink)
+	}
+	if f.cb.PrimaryDegraded() {
 		return f.fallback.Open(ctx, req, sink)
 	}
 
@@ -162,16 +158,31 @@ func (f *FallbackSynth) Open(ctx context.Context, req provider.TTSRequest, sink 
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		f.tripPrimary("open", err)
+		f.cb.Trip("open", err)
 		return f.fallback.Open(ctx, req, sink)
 	}
 
 	fi.mu.Lock()
 	if fi.switched {
-		// onPrimaryAudio already failed over before Open returned.
+		done := fi.failoverDone
 		fb := fi.active
+		fbErr := fi.failoverErr
 		fi.mu.Unlock()
+		if done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			fi.mu.Lock()
+			fb = fi.active
+			fbErr = fi.failoverErr
+			fi.mu.Unlock()
+		}
 		if fb == nil {
+			if fbErr != nil {
+				return nil, fbErr
+			}
 			return nil, errors.New("tts fallback failed")
 		}
 		return fi, nil
@@ -208,11 +219,13 @@ type fallbackInput struct {
 	req  provider.TTSRequest
 	sink func(provider.TTSAudio)
 
-	mu        sync.Mutex
-	active    provider.TTSInput
-	switched  bool
-	audioSeen bool
-	chunks    []queuedChunk
+	mu           sync.Mutex
+	active       provider.TTSInput
+	switched     bool
+	failoverDone chan struct{}
+	failoverErr  error
+	audioSeen    bool
+	chunks       []queuedChunk
 }
 
 func (fi *fallbackInput) Push(text string, last bool) error {
@@ -223,8 +236,19 @@ func (fi *fallbackInput) Push(text string, last bool) error {
 	active := fi.active
 	switched := fi.switched
 	audioSeen := fi.audioSeen
+	done := fi.failoverDone
 	fi.mu.Unlock()
 
+	if active == nil && switched && done != nil {
+		select {
+		case <-done:
+		case <-fi.ctx.Done():
+			return fi.ctx.Err()
+		}
+		fi.mu.Lock()
+		active = fi.active
+		fi.mu.Unlock()
+	}
 	if active == nil {
 		return errors.New("tts: input not open")
 	}
@@ -232,8 +256,6 @@ func (fi *fallbackInput) Push(text string, last bool) error {
 	if err == nil || switched || audioSeen || fi.ctx.Err() != nil {
 		return err
 	}
-	// Primary Push failed before any audio was emitted: switch to fallback and
-	// replay all buffered chunks (including the one that just failed).
 	return fi.failover("push", err)
 }
 
@@ -251,14 +273,21 @@ func (fi *fallbackInput) onPrimaryAudio(a provider.TTSAudio) {
 				return
 			}
 		} else if fi.ctx.Err() == nil {
-			fi.f.tripPrimary("stream", a.Err)
+			fi.f.cb.Trip("stream", a.Err)
 		}
 		fi.sink(a)
 		return
 	}
 	if len(a.PCM) > 0 {
+		firstAudio := !fi.audioSeen
 		fi.audioSeen = true
-		fi.chunks = nil // no longer needed once audio flows
+		fi.chunks = nil
+		fi.mu.Unlock()
+		if firstAudio {
+			fi.f.cb.MarkPrimaryHealthy()
+		}
+		fi.sink(a)
+		return
 	}
 	fi.mu.Unlock()
 	fi.sink(a)
@@ -271,13 +300,20 @@ func (fi *fallbackInput) failover(stage string, primaryErr error) error {
 		return primaryErr
 	}
 	fi.switched = true
+	done := make(chan struct{})
+	fi.failoverDone = done
 	replay := append([]queuedChunk(nil), fi.chunks...)
 	fi.chunks = nil
 	fi.mu.Unlock()
 
-	fi.f.tripPrimary(stage, primaryErr)
+	defer close(done)
+
+	fi.f.cb.Trip(stage, primaryErr)
 	fbIn, err := fi.f.fallback.Open(fi.ctx, fi.req, fi.sink)
 	if err != nil {
+		fi.mu.Lock()
+		fi.failoverErr = err
+		fi.mu.Unlock()
 		return err
 	}
 

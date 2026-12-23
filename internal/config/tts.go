@@ -56,8 +56,12 @@ func applyTTSEnv(cfg *Config, getenv func(string) string, str func(string, *stri
 	str(pre+"_MODEL", &cfg.TTS.Model)
 	str(pre+"_URL", &cfg.TTS.URL)
 	str(pre+"_VERSION", &cfg.TTS.Version)
-	if err := num(pre+"_MAX_BUFFER_DELAY_MS", &cfg.TTS.MaxBufferDelayMs); err != nil {
-		return err
+	if get(pre+"_MAX_BUFFER_DELAY_MS") != "" {
+		var v int
+		if err := num(pre+"_MAX_BUFFER_DELAY_MS", &v); err != nil {
+			return err
+		}
+		cfg.TTS.MaxBufferDelayMs = &v
 	}
 	return applyTTSFallbackEnv(cfg, getenv, str)
 }
@@ -142,17 +146,7 @@ func detectFallbackTTS(cfg *Config, get func(string) string) (ttsreg.Spec, bool)
 			if get("DEEPGRAM_TTS_API_KEY") != "" || get("DEEPGRAM_API_KEY") != "" {
 				return spec, true
 			}
-		case "openai":
-			// Only auto-fallback to OpenAI TTS when a dedicated OPENAI_TTS_API_KEY
-			// is set, or when OPENAI_API_KEY is pointing to official OpenAI (not a
-			// third-party LLM gateway like DeepSeek/OpenRouter).
-			if get("OPENAI_TTS_API_KEY") != "" {
-				return spec, true
-			}
-			base := strings.ToLower(strings.TrimSpace(cfg.LLM.BaseURL))
-			if get("OPENAI_API_KEY") != "" && (base == "" || strings.Contains(base, "api.openai.com")) {
-				return spec, true
-			}
+
 		default:
 			for _, k := range spec.KeyEnvs {
 				if get(k) != "" {

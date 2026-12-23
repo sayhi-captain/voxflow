@@ -81,13 +81,6 @@ func (v *Virtual) AdvanceTo(t time.Duration) {
 	}
 }
 
-// Pending reports the number of armed timers (useful in tests).
-func (v *Virtual) Pending() int {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return len(v.h)
-}
-
 func (v *Virtual) schedule(t *vtimer, d time.Duration) {
 	if d < 0 {
 		d = 0

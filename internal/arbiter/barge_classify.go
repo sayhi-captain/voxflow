@@ -4,6 +4,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/sayhi-captain/voxflow/internal/lang"
 	"github.com/sayhi-captain/voxflow/internal/provider"
 )
 
@@ -16,7 +17,7 @@ func normalizeBargeText(s string) (spaced, compact string) {
 	lastCompact := false
 	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
 		if unicode.IsLetter(r) || unicode.IsNumber(r) || r == '-' || r == '\'' {
-			comp := isCompactScript(r)
+			comp := lang.IsCompactScript(r)
 			// Separate adjacent compact-script (Han/Kana/Hangul/Thai) and
 			// space-delimited tokens so code-switched utterances tokenize cleanly.
 			if !lastSpace && comp != lastCompact {
@@ -61,7 +62,7 @@ func measureUtteranceUnits(spaced string) (units int, compactRunes int, totalRun
 			continue
 		}
 		totalRunes += n
-		if isCompactScript(runes[0]) {
+		if lang.IsCompactScript(runes[0]) {
 			compactRunes += n
 			units += (n + 1) / 2
 		} else {

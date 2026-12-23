@@ -324,6 +324,62 @@ func TestDynamicProbTerminalFastPath(t *testing.T) {
 			t.Fatalf("high-prob terminal window = %d, want %d", d.Window(), wMin)
 		}
 	})
+
+	t.Run("weak_question_mark_does_not_override_low_model_prob", func(t *testing.T) {
+		d := NewDynamicProb(DynamicProbConfig{
+			FallbackSamples: fallback,
+			WMinSamples:     wMin,
+			WMaxSamples:     wMax,
+			TerminalSamples: terminal,
+			PHi:             0.92,
+			PLo:             0.60,
+			Classifier:      NewLexicalClassifier(LexicalConfig{}),
+		})
+		d.OnSpeechStart(0)
+		d.OnSpeechEnd(16000)
+		d.OnEOUProb(0.3747, 1, 18000)
+		d.OnText("Hello?")
+		if d.Window() != wMax {
+			t.Fatalf("low-prob question mark window = %d, want %d (must not cap to terminal %d)", d.Window(), wMax, terminal)
+		}
+	})
+
+	t.Run("weak_question_mark_caps_when_prob_at_or_above_plo", func(t *testing.T) {
+		d := NewDynamicProb(DynamicProbConfig{
+			FallbackSamples: fallback,
+			WMinSamples:     wMin,
+			WMaxSamples:     wMax,
+			TerminalSamples: terminal,
+			PHi:             0.92,
+			PLo:             0.60,
+			Classifier:      NewLexicalClassifier(LexicalConfig{}),
+		})
+		d.OnSpeechStart(0)
+		d.OnText("Ready?")
+		d.OnSpeechEnd(16000)
+		d.OnEOUProb(0.65, 1, 18000)
+		if d.Window() != terminal {
+			t.Fatalf("mid-prob question mark window = %d, want %d", d.Window(), terminal)
+		}
+	})
+
+	t.Run("weak_question_mark_caps_in_fallback_without_model", func(t *testing.T) {
+		d := NewDynamicProb(DynamicProbConfig{
+			FallbackSamples: fallback,
+			WMinSamples:     wMin,
+			WMaxSamples:     wMax,
+			TerminalSamples: terminal,
+			PHi:             0.92,
+			PLo:             0.60,
+			Classifier:      NewLexicalClassifier(LexicalConfig{}),
+		})
+		d.OnSpeechStart(0)
+		d.OnText("Hello?")
+		d.OnSpeechEnd(16000)
+		if d.Window() != terminal {
+			t.Fatalf("fallback question mark window = %d, want %d", d.Window(), terminal)
+		}
+	})
 }
 
 func TestSignalObserverSnapshots(t *testing.T) {

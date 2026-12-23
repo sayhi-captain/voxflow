@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/sayhi-captain/voxflow/internal/arbiter"
 	"github.com/sayhi-captain/voxflow/internal/audio"
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/provider"
@@ -30,7 +31,7 @@ func (s *Session) OnVAD(r vad.Result) {
 			s.userSpeaking = true
 			s.silenceTimeouts = 0
 		case vad.EventSpeechEnd:
-			s.emit(telemetry.VADSpeechEnd, r.EventTs, 0, 0, map[string]any{"decided_at": r.PtsSamples + audio.VADBlock})
+			s.emitVADSpeechEndLocked(r)
 			s.userSpeaking = false
 			s.lastSpeechMs = r.SpeechMs
 		}
@@ -43,9 +44,10 @@ func (s *Session) OnVAD(r vad.Result) {
 		if r.Event == vad.EventSpeechEnd && s.m.State() == state.InterruptPending && s.d.ASR != nil {
 			flushASR = s.d.ASR
 		}
+		sctx := s.ctx
 		s.mu.Unlock()
 		if flushASR != nil {
-			_ = flushASR.Finalize(context.Background())
+			_ = flushASR.Finalize(sctx)
 		}
 		s.dispatchBackchannel(bcDisp)
 		return
@@ -85,7 +87,7 @@ func (s *Session) OnVAD(r vad.Result) {
 			}
 		}
 	case vad.EventSpeechEnd:
-		s.emit(telemetry.VADSpeechEnd, r.EventTs, 0, 0, map[string]any{"decided_at": r.PtsSamples + audio.VADBlock})
+		s.emitVADSpeechEndLocked(r)
 		s.d.Policy.OnSpeechEnd(r.EventTs)
 		s.userSpeaking = false
 		s.lastVADSpeechAt = s.now()
@@ -156,7 +158,11 @@ func (s *Session) OnASR(r provider.ASRResult) {
 		if r.Confidence > 0 {
 			payload["conf"] = r.Confidence
 		}
-		s.emit(typ, now, s.gen, 0, payload)
+		lagMs := computeASRLagMs(now, r.EndSamples, 0)
+		if lagMs > 0 {
+			payload["asr_lag_ms"] = lagMs
+		}
+		s.emit(typ, now, s.gen, lagMs, payload)
 		d := s.barge.OnASR(s.peekBargeTextLocked(), r.Final, st == state.Speaking, st == state.InterruptPending, now)
 		bcDisp = s.handleBargeDecisionLocked(d, now)
 		s.mu.Unlock()
@@ -191,14 +197,18 @@ func (s *Session) OnASR(r provider.ASRResult) {
 	}
 	sig, ok := s.policySignalsLocked()
 	attachPolicySignals(payload, sig, ok)
-	s.emit(typ, now, 0, 0, payload)
+	vadRef := int64(0)
+	if s.m.State() == state.EvaluatingEOU {
+		vadRef = s.endTs
+	}
+	lagMs := computeASRLagMs(now, r.EndSamples, vadRef)
+	if lagMs > 0 {
+		payload["asr_lag_ms"] = lagMs
+	}
+	s.emit(typ, now, 0, lagMs, payload)
 	if s.m.State() == state.EvaluatingEOU {
 		if r.Final && s.partialGraceUntil > 0 && !s.hasPendingASRLocked() {
-			speechEnd := s.partialGraceSpeechEnd
-			s.partialGraceUntil = 0
-			s.partialGraceSpeechEnd = 0
-			s.pendingEnd = false
-			adoptPF = s.commitLocked(now, speechEnd, "silence", state.CommitReady, sig, ok)
+			adoptPF, predDisp, hasPred = s.resolvePartialGraceFinalLocked(now, sig, ok)
 		} else {
 			curText := s.peekUserTextLocked()
 			curNorm := normalizePrefetchText(curText)
@@ -329,15 +339,64 @@ func (s *Session) recordASRTextLocked(r provider.ASRResult, now int64) telemetry
 // prior text and streaming ASR has not yet produced any new normalized words
 // (a delayed ASRFinal that only finalizes the pre-resume clause does not clear it).
 func (s *Session) hasStalePreResumeTextLocked() bool {
-	return s.speechStartNormText != "" && normalizePrefetchText(s.peekUserTextLocked()) == s.speechStartNormText
+	if s.speechStartNormText == "" || normalizePrefetchText(s.peekUserTextLocked()) != s.speechStartNormText {
+		return false
+	}
+	if !s.userSpeaking && s.endTs > 0 && s.now()-s.endTs >= asrFinalGraceSamples {
+		s.speechStartNormText = ""
+		return false
+	}
+	return true
+}
+
+func (s *Session) resolvePartialGraceFinalLocked(now int64, sig arbiter.SignalSnapshot, hasSig bool) (*prefetchState, turnPredDispatch, bool) {
+	speechEnd := s.partialGraceSpeechEnd
+	s.partialGraceUntil = 0
+	s.partialGraceSpeechEnd = 0
+	curText := s.peekUserTextLocked()
+	if s.d.Predictor != nil && curText != "" && (curText != s.lastPredText || s.lastPredUnfinalized) {
+		// Re-arm the endpoint policy at the original acoustic speechEnd so the
+		// finalized text_prob re-evaluation can commit on the next tick (high
+		// EOU) or extend the silence window (low EOU on incomplete phrases).
+		s.d.Policy.OnSpeechEnd(speechEnd)
+		s.updatePolicyTextLocked()
+		if s.prefetch != nil && normalizePrefetchText(curText) != s.prefetch.normText {
+			s.cancelPrefetchLocked()
+		}
+		if s.predInFlight {
+			s.predPendingTextReeval = true
+			return nil, turnPredDispatch{}, false
+		}
+		if s.hasPauseAudioProb {
+			disp, ok := s.prepareTextReevalLocked(s.pauseAudioProb)
+			return nil, disp, ok
+		}
+		disp, ok := s.preparePredictionLocked()
+		return nil, disp, ok
+	}
+	s.pendingEnd = false
+	return s.commitLocked(now, speechEnd, "silence", state.CommitReady, sig, hasSig), turnPredDispatch{}, false
+}
+
+// hasAwaitingInitialASRLocked reports whether VAD observed speech in the current
+// turn while streaming ASR has not emitted any transcript yet and the post-speech
+// grace window has not elapsed.
+func (s *Session) hasAwaitingInitialASRLocked() bool {
+	if !s.d.RequireText || !s.spokeThisTurn || s.peekUserTextLocked() != "" {
+		return false
+	}
+	if !s.userSpeaking && s.endTs > 0 && s.now()-s.endTs >= asrFinalGraceSamples {
+		return false
+	}
+	return true
 }
 
 // hasPendingASRLocked reports whether the transcript clock has not yet caught
-// up with the acoustic clock: either ASR still holds an unfinalized interim
-// transcript, or the user started/resumed speaking after prior text and ASR
-// has not emitted any new words for the new speech segment yet.
+// up with the acoustic clock: ASR holds an unfinalized interim transcript, the
+// user resumed speaking after prior text without new words yet, or VAD heard
+// speech in this turn and ASR has not delivered its first transcript yet.
 func (s *Session) hasPendingASRLocked() bool {
-	return s.interim != "" || s.hasStalePreResumeTextLocked()
+	return s.interim != "" || s.hasStalePreResumeTextLocked() || s.hasAwaitingInitialASRLocked()
 }
 
 func (s *Session) peekFinalPrefixLocked() string {
@@ -381,4 +440,28 @@ func isDuplicateASRFinal(finals []string, lastEnd int64, r provider.ASRResult, u
 		return false
 	}
 	return !userSpeaking || (r.StartSamples > 0 && lastEnd > 0 && r.StartSamples < lastEnd)
+}
+
+func (s *Session) emitVADSpeechEndLocked(r vad.Result) {
+	decidedAt := r.PtsSamples + audio.VADBlock
+	payload := map[string]any{"decided_at": decidedAt}
+	if r.SpeechMs > 0 {
+		payload["speech_ms"] = round1(r.SpeechMs)
+	}
+	tailMs := 0.0
+	if decidedAt > r.EventTs {
+		tailMs = round1(clock.SamplesToMs(decidedAt - r.EventTs))
+		payload["vad_tail_ms"] = tailMs
+	}
+	s.emit(telemetry.VADSpeechEnd, r.EventTs, 0, tailMs, payload)
+}
+
+func computeASRLagMs(now, endSamples, vadEndTs int64) float64 {
+	if endSamples > 0 && now > endSamples {
+		return round1(clock.SamplesToMs(now - endSamples))
+	}
+	if vadEndTs > 0 && now > vadEndTs {
+		return round1(clock.SamplesToMs(now - vadEndTs))
+	}
+	return 0
 }

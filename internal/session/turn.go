@@ -126,7 +126,7 @@ func (s *Session) commitLocked(now, speechEnd int64, reason string, trig state.T
 	s.commitTs = now
 	s.gen = s.id.StartGen(false)
 	gen := s.gen
-	genCtx, genCancel := context.WithCancel(context.Background())
+	genCtx, genCancel := context.WithCancel(s.ctx)
 	s.genCtx = genCtx
 	adoptPF, savedMs := s.tryAdoptPrefetchLocked(text, gen, now)
 	if adoptPF != nil {

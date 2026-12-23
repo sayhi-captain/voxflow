@@ -162,6 +162,10 @@ type LLMConfig struct {
 	EnableThinking   bool           `json:"enable_thinking"`
 	AllowCompression bool           `json:"allow_compression"`
 	ExtraBody        map[string]any `json:"extra_body,omitempty"`
+	FallbackProvider string         `json:"fallback_provider,omitempty"`
+	FallbackAPIKey   Secret         `json:"-"`
+	FallbackModel    string         `json:"fallback_model,omitempty"`
+	FallbackBaseURL  string         `json:"fallback_base_url,omitempty"`
 }
 
 type TTSConfig struct {
@@ -171,7 +175,7 @@ type TTSConfig struct {
 	Model            string `json:"model,omitempty"`
 	Version          string `json:"version,omitempty"`
 	URL              string `json:"url,omitempty"`
-	MaxBufferDelayMs int    `json:"max_buffer_delay_ms,omitempty"`
+	MaxBufferDelayMs *int   `json:"max_buffer_delay_ms,omitempty"`
 	FallbackProvider string `json:"fallback_provider,omitempty"`
 	FallbackAPIKey   Secret `json:"-"`
 	FallbackVoiceID  string `json:"fallback_voice_id,omitempty"`

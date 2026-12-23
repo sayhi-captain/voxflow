@@ -62,6 +62,10 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 	str("OPENAI_MODEL", &cfg.LLM.Model)
 	str("OPENAI_BASE_URL", &cfg.LLM.BaseURL)
 	str("OPENAI_PROVIDER", &cfg.LLM.Provider)
+	str("VOXFLOW_LLM_FALLBACK_PROVIDER", &cfg.LLM.FallbackProvider)
+	str("VOXFLOW_LLM_FALLBACK_MODEL", &cfg.LLM.FallbackModel)
+	str("VOXFLOW_LLM_FALLBACK_BASE_URL", &cfg.LLM.FallbackBaseURL)
+	sec("VOXFLOW_LLM_FALLBACK_API_KEY", &cfg.LLM.FallbackAPIKey)
 	flag("OPENAI_ENABLE_THINKING", &cfg.LLM.EnableThinking)
 	flag("OPENAI_ALLOW_COMPRESSION", &cfg.LLM.AllowCompression)
 	if raw := strings.TrimSpace(getenv("OPENAI_EXTRA_BODY")); raw != "" {
@@ -112,10 +116,6 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 		}
 		cfg.WebRTC.ICEServers = list
 	}
-	str("VOXFLOW_ASR_FALLBACK_PROVIDER", &cfg.ASR.FallbackProvider)
-	str("VOXFLOW_ASR_FALLBACK_MODEL", &cfg.ASR.FallbackModel)
-	str("VOXFLOW_ASR_FALLBACK_URL", &cfg.ASR.FallbackURL)
-	sec("VOXFLOW_ASR_FALLBACK_API_KEY", &cfg.ASR.FallbackAPIKey)
 
 	for _, fn := range []func() error{
 		func() error { return num("VOXFLOW_WEBRTC_PORT", &cfg.WebRTC.Port) },

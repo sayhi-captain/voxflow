@@ -2,7 +2,9 @@ package vad
 
 import (
 	"fmt"
+	"math"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -49,10 +51,21 @@ type sileroSessionState struct {
 
 // SileroModel implements vad.Model for Silero v5 (16 kHz, 512-sample blocks),
 // maintaining per-session LSTM hidden state and 64-sample context windows.
+// If the underlying native runner fails, times out, or emits a non-finite
+// probability, SileroModel falls back to an in-process EnergyModel for that
+// block instead of silently returning 0 (which would deafen the session) and
+// notifies any registered error callback.
 type SileroModel struct {
 	runner   SileroRunner
+	fallback *EnergyModel
+
 	mu       sync.Mutex
 	sessions map[uint32]*sileroSessionState
+	onError  func(error)
+	fbBlock  [1]Block
+	fbOut    [1]float32
+
+	errCount atomic.Uint64
 }
 
 var _ Model = (*SileroModel)(nil)
@@ -78,14 +91,34 @@ func NewSileroModel(cfg SileroConfig) (*SileroModel, error) {
 func NewSileroModelWithRunner(runner SileroRunner) *SileroModel {
 	return &SileroModel{
 		runner:   runner,
+		fallback: NewEnergyModel(-32, 6),
 		sessions: make(map[uint32]*sileroSessionState),
 	}
 }
 
+// WithErrorCallback registers a non-blocking callback invoked whenever
+// SileroRunner fails or produces a non-finite probability and SileroModel
+// falls back to EnergyModel.
+func (m *SileroModel) WithErrorCallback(fn func(error)) *SileroModel {
+	m.mu.Lock()
+	m.onError = fn
+	m.mu.Unlock()
+	return m
+}
+
+// Errors returns the cumulative number of runner errors / non-finite outputs
+// that triggered energy-VAD fallback.
+func (m *SileroModel) Errors() uint64 {
+	return m.errCount.Load()
+}
+
 // Probs implements Model by running one Silero v5 step per block in batch.
 func (m *SileroModel) Probs(batch []Block, out []float32) {
+	var firstErr error
+	var cb func(error)
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	cb = m.onError
 	for i, b := range batch {
 		st := m.sessions[b.Session]
 		if st == nil {
@@ -104,13 +137,32 @@ func (m *SileroModel) Probs(batch []Block, out []float32) {
 			st.inBuf[sileroContextSamples+j] = 0
 		}
 		prob, err := m.runner.RunStep(st.inBuf[:], st.state[:])
+		if err == nil && (math.IsNaN(float64(prob)) || math.IsInf(float64(prob), 0)) {
+			err = fmt.Errorf("vad: silero returned non-finite probability: %v", prob)
+		}
 		if err != nil {
-			out[i] = 0
+			m.errCount.Add(1)
+			if firstErr == nil {
+				firstErr = err
+			}
+			m.fbBlock[0] = b
+			m.fallback.Probs(m.fbBlock[:], m.fbOut[:])
+			out[i] = m.fbOut[0]
 		} else {
+			if prob < 0 {
+				prob = 0
+			} else if prob > 1 {
+				prob = 1
+			}
 			out[i] = prob
 		}
 		// Keep last 64 samples of this block as context for the next block.
 		copy(st.ctx[:], st.inBuf[sileroInputSamples-sileroContextSamples:])
+	}
+	m.mu.Unlock()
+
+	if firstErr != nil && cb != nil {
+		cb(firstErr)
 	}
 }
 

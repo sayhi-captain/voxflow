@@ -212,6 +212,13 @@ type DynamicProbConfig struct {
 	Classifier TurnClassifier
 }
 
+// strongTerminalConfidence is the minimum TurnClassifier confidence required
+// to cap a low-probability model EOU prediction (p < PLo) at TerminalSamples.
+// Explicit terminal phrases (0.9-1.0) and dedicated model classifiers qualify;
+// weak punctuation-only heuristics (0.85, e.g. trailing "?") do not override
+// a neural EOU model that predicts the user has not finished speaking.
+const strongTerminalConfidence = 0.9
+
 // DynamicProb maps asynchronous EOU probability predictions p to a silence
 // window W(p) in [WMinSamples, WMaxSamples] (or up to WMaxDigitSamples during
 // digit dictation). W(p) is computed when OnEOUProb arrives (or when text
@@ -230,6 +237,7 @@ type DynamicProb struct {
 	lastProb     float64
 	digitMode    bool
 	terminalMode bool
+	terminalConf float64
 	lastKind     TurnKind
 }
 
@@ -299,16 +307,21 @@ func (d *DynamicProb) OnSpeechEnd(ts int64) {
 func (d *DynamicProb) OnText(text string) {
 	nextDigit := isDigitDictation(text)
 	nextKind := TurnNeutral
+	nextConf := 0.0
 	if d.cfg.Classifier != nil {
-		nextKind, _ = d.cfg.Classifier.Classify(text)
+		nextKind, nextConf = d.cfg.Classifier.Classify(text)
 	}
 	nextTerminal := !nextDigit && d.cfg.TerminalSamples > 0 && nextKind == TurnTerminal
+	if !nextTerminal {
+		nextConf = 0
+	}
 	d.lastKind = nextKind
-	if nextDigit == d.digitMode && nextTerminal == d.terminalMode {
+	if nextDigit == d.digitMode && nextTerminal == d.terminalMode && nextConf == d.terminalConf {
 		return
 	}
 	d.digitMode = nextDigit
 	d.terminalMode = nextTerminal
+	d.terminalConf = nextConf
 	if d.armed && !d.speech {
 		if d.hasProb {
 			d.window = d.windowForProb(d.lastProb)
@@ -375,6 +388,13 @@ func (d *DynamicProb) fallbackWindow() int64 {
 	return w
 }
 
+func (d *DynamicProb) terminalCapApplies(p float64) bool {
+	if !d.terminalMode || d.cfg.TerminalSamples <= 0 {
+		return false
+	}
+	return d.terminalConf >= strongTerminalConfidence || p >= d.cfg.PLo
+}
+
 func (d *DynamicProb) windowForProb(p float64) int64 {
 	var w int64
 	if p >= d.cfg.PHi {
@@ -392,7 +412,7 @@ func (d *DynamicProb) windowForProb(p float64) int64 {
 			w = wMax - int64(math.Round(ratio*span))
 		}
 	}
-	if d.terminalMode && d.cfg.TerminalSamples > 0 && w > d.cfg.TerminalSamples {
+	if d.terminalCapApplies(p) && w > d.cfg.TerminalSamples {
 		return d.cfg.TerminalSamples
 	}
 	return w
@@ -410,6 +430,7 @@ func (d *DynamicProb) Tick(now int64) Decision {
 	d.hasProb = false
 	d.digitMode = false
 	d.terminalMode = false
+	d.terminalConf = 0
 	d.lastKind = TurnNeutral
 	return Decision{Commit: true, SpeechEndTs: d.endTs, SilenceSamples: sil}
 }

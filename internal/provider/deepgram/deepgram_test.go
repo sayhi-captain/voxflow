@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -159,5 +161,44 @@ func TestServerDropIsReportedAndClosesResults(t *testing.T) {
 	}
 	if a.Err() == nil {
 		t.Fatal("abnormal close should be reported by Err()")
+	}
+}
+
+func TestApplyLanguageQuery(t *testing.T) {
+	cases := []struct {
+		model     string
+		lang      string
+		wantLang  string
+		wantHints []string
+	}{
+		{"nova-3", "", "en-US", nil},
+		{"nova-3", "zh-CN", "zh-CN", nil},
+		{"nova-3", "multi", "multi", nil},
+		{"nova-3", "zh,en", "multi", []string{"zh", "en"}},
+		{"nova-3", " zh , en ", "multi", []string{"zh", "en"}},
+		{"nova-2", "zh,en", "multi", nil},
+	}
+	for _, tc := range cases {
+		q := url.Values{}
+		applyLanguageQuery(q, tc.model, tc.lang)
+		if got := q.Get("language"); got != tc.wantLang {
+			t.Errorf("model=%s lang=%q: language = %q, want %q", tc.model, tc.lang, got, tc.wantLang)
+		}
+		if got := q["language_hint"]; !reflect.DeepEqual(got, tc.wantHints) {
+			t.Errorf("model=%s lang=%q: language_hint = %v, want %v", tc.model, tc.lang, got, tc.wantHints)
+		}
+	}
+}
+
+func TestParseResultLanguages(t *testing.T) {
+	// Nova-3 language=multi returns languages inside channel.alternatives[0].
+	r1, ok := parseResult([]byte(`{"type":"Results","start":0.0,"duration":0.5,"is_final":true,"channel":{"alternatives":[{"transcript":"Hello.","confidence":0.99,"languages":["en"]}]}}`))
+	if !ok || r1.Language != "en" || r1.Text != "Hello." {
+		t.Fatalf("r1 = (%+v, %v), want Language=en Text=Hello.", r1, ok)
+	}
+	// Explicit channel.detected_language takes precedence over alternatives[0].languages.
+	r2, ok := parseResult([]byte(`{"type":"Results","start":0.5,"duration":0.5,"is_final":true,"channel":{"detected_language":"zh-CN","alternatives":[{"transcript":"你好","confidence":0.98,"languages":["zh"]}]}}`))
+	if !ok || r2.Language != "zh-CN" || r2.Text != "你好" {
+		t.Fatalf("r2 = (%+v, %v), want Language=zh-CN Text=你好", r2, ok)
 	}
 }

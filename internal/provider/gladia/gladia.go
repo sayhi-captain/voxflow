@@ -26,7 +26,7 @@ const (
 	DefaultURL            = "https://api.gladia.io/v2/live"
 	USURL                 = "https://us.api.gladia.io/v2/live"
 	EUURL                 = "https://eu.api.gladia.io/v2/live"
-	DefaultModel          = "solaria-1"
+	DefaultModel          = "solaria-3"
 	DefaultEndpointingSec = 0.25
 )
 
@@ -136,15 +136,57 @@ func buildLanguageConfig(lang string) languageConfig {
 	}
 }
 
+// ResolveModel selects the lowest-cost Gladia model supporting language.
+// Empty / "multi" defaults to solaria-3 (cheapest, 42+ languages incl. zh/en
+// with code-switching). For a comma-separated language list, solaria-3 is used
+// when it covers every listed language; otherwise it falls back to solaria-1.
+func ResolveModel(language, preferred string) string {
+	pref := strings.TrimSpace(preferred)
+	lang := strings.TrimSpace(strings.ToLower(language))
+	if lang == "" || lang == "multi" {
+		if pref != "" {
+			return pref
+		}
+		return DefaultModel
+	}
+	if strings.Contains(lang, ",") {
+		parts := strings.Split(lang, ",")
+		sol3 := ASRModels[0]
+		allCovered := true
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			if !sol3.SupportsLanguage(p) {
+				allCovered = false
+				break
+			}
+		}
+		if allCovered {
+			if pref != "" {
+				return pref
+			}
+			return DefaultModel
+		}
+		return "solaria-1"
+	}
+	if _, model, ok := provider.SelectModel(ASRModels, lang, pref); ok && model != "" {
+		return model
+	}
+	if pref != "" {
+		return pref
+	}
+	return DefaultModel
+}
+
 // Dial initializes a Gladia Live V2 session via HTTP POST and connects to the
 // returned WebSocket URL for 16 kHz mono PCM16 streaming audio.
 func Dial(ctx context.Context, cfg Config) (*ASR, error) {
 	if strings.TrimSpace(cfg.APIKey) == "" {
 		return nil, errors.New("gladia: APIKey is required")
 	}
-	if strings.TrimSpace(cfg.Model) == "" {
-		cfg.Model = DefaultModel
-	}
+	cfg.Model = ResolveModel(cfg.Language, cfg.Model)
 	if strings.TrimSpace(cfg.URL) == "" {
 		cfg.URL = DefaultURL
 	}
@@ -249,10 +291,14 @@ func postInit(ctx context.Context, httpClient *http.Client, endpoint, apiKey str
 // Push sends raw 16 kHz mono PCM16 little-endian audio as a WebSocket binary frame.
 func (a *ASR) Push(pcm []byte, _ int64) error { return a.conn.WriteBinary(pcm) }
 
-// Finalize is a no-op for Gladia Live V2: Gladia's stop_recording message closes
-// the session permanently, while low-latency endpointing (0.15 s) finalizes
-// utterances automatically on silence.
-func (a *ASR) Finalize(context.Context) error { return nil }
+// Finalize sends Gladia Live V2's finalize control frame to flush the current
+// utterance immediately without closing the session.
+func (a *ASR) Finalize(context.Context) error {
+	if a.closed.Load() {
+		return nil
+	}
+	return a.conn.WriteText(`{"type":"finalize"}`)
+}
 
 // Results delivers partial and final transcripts; it is closed when the stream ends.
 func (a *ASR) Results() <-chan provider.ASRResult { return a.results }

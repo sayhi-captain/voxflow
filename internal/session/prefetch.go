@@ -146,7 +146,7 @@ func (s *Session) maybePreparePrefetchLocked(eouProb, audioProb float64) (prefet
 	}
 	s.cancelPrefetchLocked()
 	s.prefetchSeq++
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(s.ctx)
 	pf := &prefetchState{
 		seq:       s.prefetchSeq,
 		turnID:    turn,

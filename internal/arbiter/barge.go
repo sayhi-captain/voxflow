@@ -75,7 +75,7 @@ func DefaultBargeConfig() BargeConfig {
 		DVerifyMs:              450,
 		DLongMs:                700,
 		FalseInterruptResumeMs: 600,
-		NoTextTimeoutMs:        1500,
+		NoTextTimeoutMs:        1100,
 		BoundaryStartMs:        500,
 		BoundaryEndMs:          800,
 		AECWarmupMs:            0,
@@ -149,6 +149,7 @@ type BargeDecision struct {
 	Text        string
 	Confidence  float64
 	IntentLabel string
+	InferMs     uint32
 }
 
 // BargeArbiter implements the two-stage full-duplex barge-in state helper:
@@ -172,14 +173,18 @@ type BargeArbiter struct {
 
 	// Echo gate energy tracking (dBFS) — SNR-adaptive across headsets,
 	// speakerphones, and 8 kHz PSTN lines.
-	lastMicDB    float64
-	hasMicEnergy bool
-	lastRefDB    float64
-	hasRefEnergy bool
-	noiseFloorDB float64
-	noiseFrames  int
-	speechPeakDB float64
-	speechFrames int
+	lastMicDB            float64
+	hasMicEnergy         bool
+	lastRefDB            float64
+	hasRefEnergy         bool
+	noiseFloorDB         float64
+	noiseFrames          int
+	speechPeakDB         float64
+	speechFrames         int
+	pendingPeakDB        float64
+	falseBargeCount      int
+	echoFloorBoostDB     float64
+	echoRefMarginBoostDB float64
 
 	// Active overlap tracking
 	onsetActive        bool
@@ -268,6 +273,7 @@ func (b *BargeArbiter) ResetPending() {
 	b.speechEnded = false
 	b.speechEndTs = 0
 	b.pendingStartTs = 0
+	b.pendingPeakDB = -120.0
 	b.pendingText = ""
 	b.classifiedText = ""
 	b.classifyDispatched = false

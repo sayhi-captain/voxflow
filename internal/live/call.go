@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,6 +36,8 @@ type call struct {
 	hangupCh     chan string
 	hangupMu     sync.Mutex
 	hangupReason string
+
+	rec *callRecorder
 }
 
 func (c *call) sendJSON(v any) {
@@ -43,30 +46,97 @@ func (c *call) sendJSON(v any) {
 	}
 }
 
-// callRecorder forwards session telemetry to Prometheus, logs and the client.
+type recorderItem struct {
+	hasEvent bool
+	ev       telemetry.Event
+	rawMsg   any
+}
+
+// callRecorder forwards session telemetry and transcript frames to Prometheus,
+// logs and the client off the session mutex via a single FIFO channel so JSON
+// marshaling never extends the session critical section and transcript messages
+// never overtake earlier ASRPartial/ASRFinal/TurnCommitted events.
 type callRecorder struct {
 	c    *call
 	prom *telemetry.PromRegistry
+	ch   chan recorderItem
+	done chan struct{}
+	mu   sync.Mutex
+	shut bool
 }
 
-func (r callRecorder) Emit(e telemetry.Event) {
-	if r.prom != nil {
-		r.prom.ObserveEvent(e)
+func newCallRecorder(c *call, prom *telemetry.PromRegistry) *callRecorder {
+	r := &callRecorder{
+		c:    c,
+		prom: prom,
+		ch:   make(chan recorderItem, 512),
+		done: make(chan struct{}),
 	}
-	if e.Type == telemetry.InferenceDegraded {
-		comp, _ := e.Payload["component"].(string)
-		errMsg, _ := e.Payload["error"].(string)
-		r.c.log.LogAttrs(context.Background(), slog.LevelWarn, "inference_degraded",
-			slog.Uint64("turn", e.TurnID), slog.Uint64("gen", e.GenID),
-			slog.String("component", comp), slog.String("err", errMsg))
+	go r.run()
+	return r
+}
+
+func (r *callRecorder) enqueue(item recorderItem) {
+	r.mu.Lock()
+	if r.shut {
+		r.mu.Unlock()
+		return
 	}
+	select {
+	case r.ch <- item:
+	default:
+	}
+	r.mu.Unlock()
+}
+
+func (r *callRecorder) Emit(e telemetry.Event) {
+	// Keep transport generation tagging synchronous so subsequent audio frames
+	// are tagged with the new gen_id before any async telemetry fan-out.
 	if e.Type == telemetry.TTSFirstAudio && e.GenID > 0 {
 		r.c.tr.OnNewGeneration(e.GenID)
 	}
-	r.c.sendJSON(struct {
-		Type  string          `json:"type"`
-		Event telemetry.Event `json:"event"`
-	}{"event", e})
+	r.enqueue(recorderItem{hasEvent: true, ev: e})
+}
+
+func (r *callRecorder) SendJSON(v any) {
+	r.enqueue(recorderItem{rawMsg: v})
+}
+
+func (r *callRecorder) run() {
+	defer close(r.done)
+	for item := range r.ch {
+		if !item.hasEvent {
+			r.c.sendJSON(item.rawMsg)
+			continue
+		}
+		e := item.ev
+		if r.prom != nil {
+			r.prom.ObserveEvent(e)
+		}
+		if e.Type == telemetry.InferenceDegraded {
+			comp, _ := e.Payload["component"].(string)
+			errMsg, _ := e.Payload["error"].(string)
+			r.c.log.LogAttrs(context.Background(), slog.LevelWarn, "inference_degraded",
+				slog.Uint64("turn", e.TurnID), slog.Uint64("gen", e.GenID),
+				slog.String("component", comp), slog.String("err", errMsg))
+		}
+		r.c.sendJSON(struct {
+			Type  string          `json:"type"`
+			Event telemetry.Event `json:"event"`
+		}{"event", e})
+	}
+}
+
+func (r *callRecorder) Close() {
+	r.mu.Lock()
+	if r.shut {
+		r.mu.Unlock()
+		return
+	}
+	r.shut = true
+	close(r.ch)
+	r.mu.Unlock()
+	<-r.done
 }
 
 func (s *Server) buildEndpointPolicy() (arbiter.Endpoint, error) {
@@ -115,6 +185,8 @@ func (s *Server) RunTransportCall(tr CallTransport, initialLang string) {
 		hangupCh: make(chan string, 1),
 		log:      s.log.With(slog.String("call_id", callUUID), slog.String("transport", tr.TransportName())),
 	}
+	c.rec = newCallRecorder(c, s.cfg.Prom)
+	defer c.rec.Close()
 	caps := s.effectiveCapabilities()
 	c.log.LogAttrs(ctx, slog.LevelInfo, "call_started", append([]slog.Attr{
 		slog.String("remote", tr.RemoteAddr()),
@@ -151,8 +223,8 @@ func (s *Server) RunTransportCall(tr CallTransport, initialLang string) {
 	sess := c.newSession(clk, policy, asr, initialLang, rawAudio)
 	sess.Start(nil)
 	c.startAutoHangup()
-	c.warmProvider("tts", s.cfg.TTS)
-	c.warmProvider("llm", s.cfg.LLM)
+	c.warmProvider("tts", s.cfg.TTS, initialLang)
+	c.warmProvider("llm", s.cfg.LLM, "")
 	s.cfg.Pacer.Add(id, s.cfg.PacerClock.Now(), func(pacer.Due) { sess.PumpFrame() })
 	asrDone := startASRForwarder(asr, sess)
 
@@ -182,6 +254,7 @@ func (s *Server) RunTransportCall(tr CallTransport, initialLang string) {
 	_ = asr.Close()
 	<-asrDone
 	sess.Close()
+	c.rec.Close()
 	c.wg.Wait()
 	c.logEnded(sess.Stats(), ingestErr)
 }
@@ -246,7 +319,7 @@ func (c *call) newSession(clk *clock.Anchored, policy arbiter.Endpoint, asr *swi
 		ID: c.id, CallUUID: c.uuid, Clock: clk, Cfg: s.cfg.Experiment, Policy: policy, ASR: asr,
 		Predictor: s.cfg.Predictor, Backchannel: s.cfg.Backchannel, BargeCfg: s.cfg.BargeCfg,
 		RawAudio: rawAudio, LLM: s.cfg.LLM, STTS: s.cfg.TTS,
-		Log: c.log, Caps: s.cfg.Capabilities, System: s.cfg.System, Language: sessionLang,
+		Log: c.log, Caps: s.effectiveCapabilities(), System: s.cfg.System, Language: sessionLang,
 		RequireText:             true,
 		MaxSilenceTimeouts:      s.cfg.MaxSilenceTimeouts,
 		MaxHistory:              s.cfg.MaxHistory,
@@ -265,12 +338,12 @@ func (c *call) newSession(clk *clock.Anchored, policy arbiter.Endpoint, asr *swi
 			default:
 			}
 		},
-		Rec: callRecorder{c: c, prom: s.cfg.Prom},
+		Rec: c.rec,
 		OnText: func(role, text string) {
-			c.sendJSON(map[string]string{"type": "transcript", "role": role, "text": text})
+			c.rec.SendJSON(map[string]string{"type": "transcript", "role": role, "text": text})
 		},
 		OnTextDelta: func(role, delta string) {
-			c.sendJSON(map[string]string{"type": "transcript_delta", "role": role, "text": delta})
+			c.rec.SendJSON(map[string]string{"type": "transcript_delta", "role": role, "text": delta})
 		},
 		OnPlayoutControl: func(ctrl session.PlayoutControl) {
 			c.tr.OnPlayoutControl(ctrl)
@@ -320,10 +393,27 @@ func (c *call) startAutoHangup() {
 	}()
 }
 
+func parseWarmLangs(spec string) []string {
+	parts := strings.Split(spec, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		l := strings.ToLower(strings.TrimSpace(p))
+		if l == "" || l == "multi" || l == "auto" {
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
 // warmProvider opens TTS/LLM connections early so the first reply skips handshake latency.
-func (c *call) warmProvider(name string, v any) {
-	w, ok := v.(interface{ Warm(context.Context) error })
-	if !ok {
+func (c *call) warmProvider(name string, v any, langSpec string) {
+	langs := parseWarmLangs(langSpec)
+	wl, hasLangWarm := v.(interface {
+		WarmLanguages(context.Context, []string) error
+	})
+	w, hasWarm := v.(interface{ Warm(context.Context) error })
+	if !(len(langs) > 0 && hasLangWarm) && !hasWarm {
 		return
 	}
 	c.wg.Add(1)
@@ -331,7 +421,13 @@ func (c *call) warmProvider(name string, v any) {
 		defer c.wg.Done()
 		wctx, wcancel := context.WithTimeout(c.ctx, 10*time.Second)
 		defer wcancel()
-		if err := w.Warm(wctx); err != nil && !errors.Is(err, context.Canceled) {
+		var err error
+		if len(langs) > 0 && hasLangWarm {
+			err = wl.WarmLanguages(wctx, langs)
+		} else {
+			err = w.Warm(wctx)
+		}
+		if err != nil && !errors.Is(err, context.Canceled) {
 			c.log.LogAttrs(wctx, slog.LevelWarn, "provider_warmup_failed",
 				slog.String("component", name), slog.String("err", err.Error()))
 		}

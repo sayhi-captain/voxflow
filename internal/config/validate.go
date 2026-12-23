@@ -72,7 +72,7 @@ func (c Config) Validate() error {
 	if c.Endpoint.PPrefetch < 0 || c.Endpoint.PPrefetch > 1 {
 		errs = append(errs, errors.New("endpoint.p_prefetch must be in [0, 1]"))
 	}
-	if c.TTS.MaxBufferDelayMs < 0 {
+	if c.TTS.MaxBufferDelayMs != nil && *c.TTS.MaxBufferDelayMs < 0 {
 		errs = append(errs, errors.New("tts.max_buffer_delay_ms must be >= 0"))
 	}
 	if m, err := c.NewVADModel(); err != nil {

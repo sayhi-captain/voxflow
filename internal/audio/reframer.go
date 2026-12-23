@@ -59,6 +59,3 @@ func (r *Reframer) Push(pts int64, pcm []int16, emit func(pts int64, block []int
 	}
 	return err
 }
-
-// Buffered returns the number of samples waiting for a full block.
-func (r *Reframer) Buffered() int { return r.n }

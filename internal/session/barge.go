@@ -226,7 +226,7 @@ func (s *Session) handleBargeDecisionLocked(d arbiter.BargeDecision, now int64) 
 		}
 		s.cancelBackchannelLocked()
 		s.bcSeq++
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(s.ctx)
 		s.bcCancel = cancel
 		return &bcDispatch{
 			classifier: s.d.Backchannel,
@@ -293,19 +293,31 @@ func (s *Session) resumeFromPendingLocked(now int64, d arbiter.BargeDecision) {
 	if d.IntentLabel != "" {
 		payload["intent_label"] = d.IntentLabel
 	}
-	s.emit(telemetry.BackchannelFiltered, now, gen, 0, payload)
+	if d.InferMs > 0 {
+		payload["bc_infer_ms"] = d.InferMs
+	}
+	s.emit(telemetry.BackchannelFiltered, now, gen, float64(d.InferMs), payload)
 	s.notifyPlayoutControlLocked(PlayoutControl{
 		Action: PlayoutResume,
 		GenID:  gen,
 		RampMs: cfg.DuckRampMs,
 	})
 	if s.d.Log != nil {
-		s.d.Log.LogAttrs(context.Background(), slog.LevelInfo, "barge_in_resumed",
+		attrs := []slog.Attr{
 			slog.Uint64("gen", gen),
 			slog.String("reason", d.Reason),
 			slog.String("text", d.Text),
 			slog.Uint64("speech_ms", uint64(d.SpeechMs)),
-		)
+		}
+		if d.Reason == "no_text_timeout" || d.Reason == "false_interrupt_timeout" {
+			micDB, refDB, effFloorDB := s.barge.EchoDebugStats()
+			attrs = append(attrs,
+				slog.Float64("mic_db", round1(micDB)),
+				slog.Float64("ref_db", round1(refDB)),
+				slog.Float64("eff_floor_db", round1(effFloorDB)),
+			)
+		}
+		s.d.Log.LogAttrs(context.Background(), slog.LevelInfo, "barge_in_resumed", attrs...)
 	}
 }
 
@@ -373,6 +385,9 @@ func (s *Session) interruptLocked(now int64, d arbiter.BargeDecision) {
 	}
 	if d.Text != "" {
 		intPayload["text"] = d.Text
+	}
+	if d.InferMs > 0 {
+		intPayload["bc_infer_ms"] = d.InferMs
 	}
 	s.emit(telemetry.UserInterrupted, now, gen, detectMs, intPayload)
 	s.emit(telemetry.TTSCancelled, now, gen, detectMs, map[string]any{

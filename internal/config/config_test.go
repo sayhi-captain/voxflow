@@ -251,8 +251,8 @@ func TestPhase3LowLatencyEnvOverridesAndValidation(t *testing.T) {
 	if cfg.Session.FillerDelayMs != 0 {
 		t.Fatalf("FillerDelayMs = %d, want 0", cfg.Session.FillerDelayMs)
 	}
-	if cfg.TTS.MaxBufferDelayMs != 0 {
-		t.Fatalf("MaxBufferDelayMs = %d, want 0", cfg.TTS.MaxBufferDelayMs)
+	if cfg.TTS.MaxBufferDelayMs != nil {
+		t.Fatalf("MaxBufferDelayMs = %v, want nil", *cfg.TTS.MaxBufferDelayMs)
 	}
 
 	env := baseEnv()
@@ -265,8 +265,19 @@ func TestPhase3LowLatencyEnvOverridesAndValidation(t *testing.T) {
 		t.Fatalf("Load with Phase 3 overrides failed: %v", err)
 	}
 	if !cfg.Endpoint.EnablePrefetch || cfg.Endpoint.PPrefetch != 0.65 ||
-		cfg.Session.FillerDelayMs != 800 || cfg.TTS.MaxBufferDelayMs != 150 {
+		cfg.Session.FillerDelayMs != 800 || cfg.TTS.MaxBufferDelayMs == nil || *cfg.TTS.MaxBufferDelayMs != 150 {
 		t.Fatalf("unexpected overrides: endpoint=%+v session=%+v tts=%+v", cfg.Endpoint, cfg.Session, cfg.TTS)
+	}
+
+	// Explicit 0 must produce a non-nil pointer so Cartesia encodes max_buffer_delay_ms=0.
+	envZero := baseEnv()
+	envZero["CARTESIA_MAX_BUFFER_DELAY_MS"] = "0"
+	cfgZero, err := Load("", mapGetter(envZero))
+	if err != nil {
+		t.Fatalf("Load with explicit 0 max_buffer_delay_ms failed: %v", err)
+	}
+	if cfgZero.TTS.MaxBufferDelayMs == nil || *cfgZero.TTS.MaxBufferDelayMs != 0 {
+		t.Fatalf("expected explicit 0 pointer, got %v", cfgZero.TTS.MaxBufferDelayMs)
 	}
 	if got := cfg.ExperimentConfig().Endpoint.PPrefetch; got != 0.65 {
 		t.Fatalf("ExperimentConfig().Endpoint.PPrefetch = %v, want 0.65", got)
@@ -330,7 +341,7 @@ func TestGladiaASRSelection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load(gladia auto) failed: %v", err)
 	}
-	if cfg.ASR.Provider != "gladia" || cfg.ASR.Model != "solaria-1" || cfg.Session.DefaultLanguage != "multi" {
+	if cfg.ASR.Provider != "gladia" || cfg.ASR.Model != "solaria-3" || cfg.Session.DefaultLanguage != "multi" {
 		t.Fatalf("unexpected gladia config: asr=%+v default_lang=%q", cfg.ASR, cfg.Session.DefaultLanguage)
 	}
 
@@ -352,23 +363,23 @@ func TestTTSRegistrySelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.TTS.Provider != "cartesia" || cfg.TTS.Model != "sonic-3" {
+	if cfg.TTS.Provider != "cartesia" || cfg.TTS.Model != "sonic-3.6" {
 		t.Fatalf("unexpected default TTS: %+v", cfg.TTS)
 	}
 
-	// OpenAI TTS reuses OPENAI_API_KEY and needs no Cartesia credentials or voice ID.
+	// Deepgram TTS reuses DEEPGRAM_API_KEY and needs no Cartesia credentials or voice ID.
 	env := map[string]string{
 		"DEEPGRAM_API_KEY":     "dg-key",
 		"OPENAI_API_KEY":       "oa-key",
 		"OPENAI_MODEL":         "gpt-4o-mini",
-		"VOXFLOW_TTS_PROVIDER": "openai",
+		"VOXFLOW_TTS_PROVIDER": "deepgram",
 	}
 	cfg, err = Load("", mapGetter(env))
 	if err != nil {
-		t.Fatalf("Load(openai tts) failed: %v", err)
+		t.Fatalf("Load(deepgram tts) failed: %v", err)
 	}
-	if cfg.TTS.Provider != "openai" || cfg.TTS.Model != "gpt-4o-mini-tts" || cfg.TTS.VoiceID != "alloy" || string(cfg.TTS.APIKey) != "oa-key" {
-		t.Fatalf("unexpected openai TTS config: %+v", cfg.TTS)
+	if cfg.TTS.Provider != "deepgram" || cfg.TTS.Model != "aura-asteria-en" || cfg.TTS.VoiceID != "aura-asteria-en" || string(cfg.TTS.APIKey) != "dg-key" {
+		t.Fatalf("unexpected deepgram TTS config: %+v", cfg.TTS)
 	}
 
 	// Unknown TTS provider fails fast.
@@ -427,7 +438,7 @@ func TestTTSFallbackAutoDetectAndOverrides(t *testing.T) {
 		t.Fatalf("fallback TTS = %q (key=%q), want deepgram/dg-secret", cfg.TTS.FallbackProvider, cfg.TTS.FallbackAPIKey)
 	}
 
-	// Non-OpenAI LLM gateway without Deepgram or OPENAI_TTS_API_KEY must not auto-select openai TTS.
+	// Without another TTS vendor key present, no fallback TTS is auto-selected.
 	envNoDG := map[string]string{
 		"GLADIA_API_KEY":    "gl-secret",
 		"OPENAI_API_KEY":    "ds-secret",

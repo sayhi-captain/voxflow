@@ -264,35 +264,40 @@ func (p *Pool) maintainOnce() {
 		p.mu.Unlock()
 		return
 	}
-	// Take ownership of idle connections briefly to send keepalives without
-	// holding the pool mutex across network writes.
-	batch := p.idle
-	p.idle = nil
+	// Check at most len(p.idle) connections one at a time so remaining idle
+	// connections stay available to concurrent Acquire calls instead of
+	// forcing cold dials during keepalive sweeps.
+	checks := len(p.idle)
 	p.mu.Unlock()
 
-	var alive []pooledConn
-	for _, pc := range batch {
+	for i := 0; i < checks; i++ {
+		p.mu.Lock()
+		if p.closed || len(p.idle) == 0 {
+			p.mu.Unlock()
+			return
+		}
+		// Pop from the oldest slot (FIFO) and return healthy connections to the
+		// back so each sweep visits every idle connection once.
+		pc := p.idle[0]
+		copy(p.idle, p.idle[1:])
+		p.idle = p.idle[:len(p.idle)-1]
+		p.mu.Unlock()
+
 		if err := p.cfg.KeepAliveFn(pc.conn); err != nil {
+			_ = pc.conn.Close()
+			p.mu.Lock()
+			p.scheduleRefillLocked()
+			p.mu.Unlock()
+			continue
+		}
+
+		p.mu.Lock()
+		if p.closed || len(p.idle) >= p.cfg.Size {
+			p.mu.Unlock()
 			_ = pc.conn.Close()
 			continue
 		}
-		alive = append(alive, pc)
-	}
-
-	p.mu.Lock()
-	if p.closed {
+		p.idle = append(p.idle, pc)
 		p.mu.Unlock()
-		for _, pc := range alive {
-			_ = pc.conn.Close()
-		}
-		return
 	}
-	for _, pc := range alive {
-		if len(p.idle) < p.cfg.Size {
-			p.idle = append(p.idle, pc)
-		} else {
-			_ = pc.conn.Close()
-		}
-	}
-	p.mu.Unlock()
 }

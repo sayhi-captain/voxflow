@@ -48,5 +48,65 @@ func applyASREnv(cfg *Config, getenv func(string) string, str func(string, *stri
 	}
 	str(pre+"_LANGUAGE", &cfg.ASR.Language)
 	str(pre+"_LANGUAGE", &cfg.Session.DefaultLanguage)
+	return applyASRFallbackEnv(cfg, getenv, str)
+}
+
+// applyASRFallbackEnv resolves an optional secondary ASR vendor for automatic
+// circuit-breaker failover. Mirrors applyTTSFallbackEnv:
+//   - VOXFLOW_ASR_FALLBACK_PROVIDER=none disables fallback explicitly.
+//   - An explicit provider name uses its <NAME>_API_KEY (or VOXFLOW_ASR_FALLBACK_API_KEY).
+//   - When unset, auto-detects another registered ASR vendor whose API key is set.
+func applyASRFallbackEnv(cfg *Config, getenv func(string) string, str func(string, *string)) error {
+	get := func(k string) string { return strings.TrimSpace(getenv(k)) }
+	fbName := strings.ToLower(get("VOXFLOW_ASR_FALLBACK_PROVIDER"))
+	if fbName == "none" || fbName == "off" || fbName == "false" {
+		cfg.ASR.FallbackProvider = ""
+		cfg.ASR.FallbackAPIKey = ""
+		cfg.ASR.FallbackModel = ""
+		cfg.ASR.FallbackURL = ""
+		return nil
+	}
+	if fbName == "" {
+		fbName = strings.ToLower(strings.TrimSpace(cfg.ASR.FallbackProvider))
+	}
+	if fbName == "" {
+		for _, candidate := range asrreg.Names() {
+			if strings.EqualFold(candidate, cfg.ASR.Provider) {
+				continue
+			}
+			spec, ok := asrreg.Lookup(candidate)
+			if !ok {
+				continue
+			}
+			if get(spec.EnvPrefix()+"_API_KEY") != "" {
+				fbName = spec.Name
+				break
+			}
+		}
+	}
+	if fbName == "" || strings.EqualFold(fbName, cfg.ASR.Provider) {
+		return nil
+	}
+	spec, ok := asrreg.Lookup(fbName)
+	if !ok {
+		return fmt.Errorf("asr.fallback_provider: unknown provider %q (want %s)", fbName, strings.Join(asrreg.Names(), "|"))
+	}
+	cfg.ASR.FallbackProvider = spec.Name
+	if cfg.ASR.FallbackModel == "" {
+		cfg.ASR.FallbackModel = spec.DefaultModel
+	}
+	if cfg.ASR.FallbackURL == "" {
+		cfg.ASR.FallbackURL = spec.DefaultURL
+	}
+	pre := spec.EnvPrefix()
+	if k := get("VOXFLOW_ASR_FALLBACK_API_KEY"); k != "" {
+		cfg.ASR.FallbackAPIKey = Secret(k)
+	} else if k := get(pre + "_API_KEY"); k != "" {
+		cfg.ASR.FallbackAPIKey = Secret(k)
+	}
+	str(pre+"_MODEL", &cfg.ASR.FallbackModel)
+	str("VOXFLOW_ASR_FALLBACK_MODEL", &cfg.ASR.FallbackModel)
+	str(pre+"_URL", &cfg.ASR.FallbackURL)
+	str("VOXFLOW_ASR_FALLBACK_URL", &cfg.ASR.FallbackURL)
 	return nil
 }

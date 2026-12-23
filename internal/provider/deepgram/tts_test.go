@@ -255,3 +255,379 @@ func TestDeepgramTTSRetriesStalePooledConn(t *testing.T) {
 		t.Fatalf("samples = %v, want [42 99]", samples)
 	}
 }
+
+func TestTTSResolveModelByLanguage(t *testing.T) {
+	tts, err := NewTTS(TTSConfig{APIKey: "dg-secret"})
+	if err != nil {
+		t.Fatalf("NewTTS: %v", err)
+	}
+	defer tts.Close()
+
+	// English uses cheapest Aura-1 model on /v1/speak.
+	model, endpoint := tts.ResolveModel("en-US")
+	if model != DefaultTTSModel || endpoint != DefaultTTSURL {
+		t.Fatalf("en-US: got (%q, %q), want (%q, %q)", model, endpoint, DefaultTTSModel, DefaultTTSURL)
+	}
+
+	// Chinese automatically routes to Flux TTS on /v2/speak.
+	model, endpoint = tts.ResolveModel("zh-CN")
+	if model != DefaultFluxZHModel || endpoint != DefaultFluxTTSURL {
+		t.Fatalf("zh-CN: got (%q, %q), want (%q, %q)", model, endpoint, DefaultFluxZHModel, DefaultFluxTTSURL)
+	}
+
+	// Spanish routes to Aura-2 (cheaper than Flux).
+	model, endpoint = tts.ResolveModel("es")
+	if model != "aura-2-selena-es" || endpoint != DefaultTTSURL {
+		t.Fatalf("es: got (%q, %q), want (aura-2-selena-es, %q)", model, endpoint, DefaultTTSURL)
+	}
+
+	if got := tts.ActiveCap(); got != "deepgram/"+DefaultTTSModel {
+		t.Fatalf("initial ActiveCap = %q, want deepgram/%s", got, DefaultTTSModel)
+	}
+}
+
+func TestTTSFluxV2NoEarlyFlushAndSpeechMetadataCompletion(t *testing.T) {
+	var mu sync.Mutex
+	var gotModel string
+	var received []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&ws.Upgrader{}).Accept(w, r)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		mu.Lock()
+		gotModel = r.URL.Query().Get("model")
+		mu.Unlock()
+
+		for {
+			op, data, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			if op != ws.OpText {
+				continue
+			}
+			mu.Lock()
+			received = append(received, string(data))
+			mu.Unlock()
+			var m struct {
+				Type string `json:"type"`
+			}
+			_ = json.Unmarshal(data, &m)
+			switch m.Type {
+			case "Speak":
+				buf := make([]byte, 4)
+				binary.LittleEndian.PutUint16(buf[0:], 111)
+				binary.LittleEndian.PutUint16(buf[2:], 222)
+				_ = c.WriteBinary(buf)
+			case "Flush":
+				// Flux v2 emits SpeechMetadata as terminal signal when Flush is sent.
+				_ = c.WriteText(`{"type":"SpeechMetadata"}`)
+			case "Close":
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	tts, err := NewTTS(TTSConfig{
+		APIKey: "dg-secret",
+		URL:    "ws" + strings.TrimPrefix(srv.URL, "http"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tts.Close()
+
+	got := make(chan provider.TTSAudio, 8)
+	in, err := tts.Open(context.Background(), provider.TTSRequest{Language: "zh-CN"}, func(a provider.TTSAudio) {
+		got <- a
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if capStr := tts.ActiveCap(); capStr != "deepgram/"+DefaultFluxZHModel {
+		t.Fatalf("ActiveCap after zh Open = %q, want deepgram/%s", capStr, DefaultFluxZHModel)
+	}
+
+	// First chunk with last=false MUST NOT trigger an early Flush on Flux v2.
+	if err := in.Push("你好，", false); err != nil {
+		t.Fatalf("Push 1: %v", err)
+	}
+	if err := in.Push("我是语音助手。", true); err != nil {
+		t.Fatalf("Push 2: %v", err)
+	}
+
+	var sawFinal bool
+	var samples []int16
+	deadline := time.After(2 * time.Second)
+	for !sawFinal {
+		select {
+		case a := <-got:
+			if a.Err != nil {
+				t.Fatalf("unexpected err: %v", a.Err)
+			}
+			samples = append(samples, a.PCM...)
+			if a.Final {
+				sawFinal = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for Flux v2 SpeechMetadata completion")
+		}
+	}
+	if len(samples) != 4 {
+		t.Fatalf("samples len = %d, want 4", len(samples))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotModel != DefaultFluxZHModel {
+		t.Fatalf("gotModel = %q, want %q", gotModel, DefaultFluxZHModel)
+	}
+	// Expect exactly: Speak, Speak, Flush (no mid-turn early Flush), and no spurious spaces after CJK punctuation.
+	if len(received) < 3 ||
+		!strings.Contains(received[0], `"text":"你好，"`) ||
+		!strings.Contains(received[1], `"text":"我是语音助手。"`) ||
+		!strings.Contains(received[2], `"Flush"`) {
+		t.Fatalf("received = %v, want [Speak(你好，), Speak(我是语音助手。), Flush]", received)
+	}
+}
+
+func TestTTSSpeakAppendsSpaceBetweenEnglishChunks(t *testing.T) {
+	var mu sync.Mutex
+	var spoken []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&ws.Upgrader{}).Accept(w, r)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			op, data, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			if op != ws.OpText {
+				continue
+			}
+			var m struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			}
+			_ = json.Unmarshal(data, &m)
+			switch m.Type {
+			case "Speak":
+				mu.Lock()
+				spoken = append(spoken, m.Text)
+				mu.Unlock()
+			case "Flush":
+				_ = c.WriteText(`{"type":"Flushed","sequence_id":1}`)
+			case "Close":
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	tts, err := NewTTS(TTSConfig{
+		APIKey: "dg-secret",
+		URL:    "ws" + strings.TrimPrefix(srv.URL, "http"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tts.Close()
+
+	done := make(chan struct{})
+	in, err := tts.Open(context.Background(), provider.TTSRequest{Language: "en-US"}, func(a provider.TTSAudio) {
+		if a.Final {
+			close(done)
+		}
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := in.Push("Hello world.", false); err != nil {
+		t.Fatalf("Push 1: %v", err)
+	}
+	if err := in.Push("How are you?", true); err != nil {
+		t.Fatalf("Push 2: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Final")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(spoken) != 2 || spoken[0] != "Hello world. " || spoken[1] != "How are you?" {
+		t.Fatalf("spoken = %q, want [\"Hello world. \" \"How are you?\"]", spoken)
+	}
+}
+
+func TestTTSAuraEarlyFlushDoesNotTruncateSubsequentChunks(t *testing.T) {
+	// Reproduces the live multi-chunk Aura (/v1/speak) race: chunk 0 triggers an
+	// early Flush, then chunks 1..2 and final Flush arrive BEFORE the server
+	// finishes synthesizing chunk 0 and sends the first Flushed ack. The client
+	// must wait for ALL Flushed acks instead of closing after chunk 0.
+	flushCount := 0
+	var serverBuf []int16
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&ws.Upgrader{}).Accept(w, r)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+
+		// Buffer incoming frames briefly so both early Flush and final Flush are
+		// sent by the client before the first Flushed ack is emitted.
+		for {
+			op, data, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			if op != ws.OpText {
+				continue
+			}
+			var m struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			}
+			_ = json.Unmarshal(data, &m)
+			switch m.Type {
+			case "Speak":
+				switch {
+				case strings.HasPrefix(m.Text, "Hi there"):
+					serverBuf = append(serverBuf, 1001)
+				case strings.HasPrefix(m.Text, "I'm Vox"):
+					serverBuf = append(serverBuf, 2002)
+				case strings.HasPrefix(m.Text, "How can I help"):
+					serverBuf = append(serverBuf, 3003)
+				}
+			case "Flush":
+				flushCount++
+				if flushCount == 1 {
+					// Delay early-flush synthesis slightly so client sends chunks 1..2 + final Flush first.
+					time.Sleep(40 * time.Millisecond)
+				}
+				buf := make([]byte, len(serverBuf)*2)
+				for i, s := range serverBuf {
+					binary.LittleEndian.PutUint16(buf[2*i:], uint16(s))
+				}
+				serverBuf = serverBuf[:0]
+				if len(buf) > 0 {
+					_ = c.WriteBinary(buf)
+				}
+				_ = c.WriteText(`{"type":"Flushed","sequence_id":` + string(rune('0'+flushCount)) + `}`)
+			case "Close":
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	tts, err := NewTTS(TTSConfig{
+		APIKey: "dg-secret",
+		URL:    "ws" + strings.TrimPrefix(srv.URL, "http"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tts.Close()
+
+	got := make(chan provider.TTSAudio, 16)
+	in, err := tts.Open(context.Background(), provider.TTSRequest{Language: "en-US"}, func(a provider.TTSAudio) {
+		got <- a
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	if err := in.Push("Hi there, nice to meet you too!", false); err != nil {
+		t.Fatalf("Push 0: %v", err)
+	}
+	if err := in.Push("I'm Vox, your voice assistant.", false); err != nil {
+		t.Fatalf("Push 1: %v", err)
+	}
+	if err := in.Push("How can I help you today?", false); err != nil {
+		t.Fatalf("Push 2: %v", err)
+	}
+	if err := in.Push("", true); err != nil {
+		t.Fatalf("Push final: %v", err)
+	}
+
+	var samples []int16
+	var sawFinal bool
+	deadline := time.After(2 * time.Second)
+	for !sawFinal {
+		select {
+		case a := <-got:
+			if a.Err != nil {
+				t.Fatalf("unexpected err: %v", a.Err)
+			}
+			samples = append(samples, a.PCM...)
+			if a.Final {
+				sawFinal = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for all Aura chunks and Final")
+		}
+	}
+
+	if len(samples) != 3 || samples[0] != 1001 || samples[1] != 2002 || samples[2] != 3003 {
+		t.Fatalf("samples = %v, want [1001 2002 3003] (all chunks must be delivered)", samples)
+	}
+}
+
+func TestTTSWarmLanguagesPrewarmsDistinctPools(t *testing.T) {
+	var mu sync.Mutex
+	warmedModels := make(map[string]int)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&ws.Upgrader{}).Accept(w, r)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		m := r.URL.Query().Get("model")
+		mu.Lock()
+		warmedModels[m]++
+		mu.Unlock()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	tts, err := NewTTS(TTSConfig{
+		APIKey: "dg-secret",
+		URL:    "ws" + strings.TrimPrefix(srv.URL, "http"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tts.Close()
+
+	if err := tts.WarmLanguages(context.Background(), []string{"multi", "zh", "en", "zh-CN"}); err != nil {
+		t.Fatalf("WarmLanguages: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if warmedModels[DefaultTTSModel] < 1 {
+		t.Fatalf("expected default EN model %q to be pre-warmed, got %v", DefaultTTSModel, warmedModels)
+	}
+	if warmedModels[DefaultFluxZHModel] < 1 {
+		t.Fatalf("expected ZH model %q to be pre-warmed, got %v", DefaultFluxZHModel, warmedModels)
+	}
+	if len(warmedModels) != 2 {
+		t.Fatalf("expected exactly 2 deduplicated model pools, got %v", warmedModels)
+	}
+}

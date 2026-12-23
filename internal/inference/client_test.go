@@ -186,23 +186,123 @@ func TestClientPredictTurnDropsResultWhenContextCancelled(t *testing.T) {
 }
 
 func TestClientCalibrateTimeout(t *testing.T) {
-	hc := &http.Client{
-		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			return jsonResp(http.StatusOK, `{"ok":true,"detail":"ready","warmup_ms":250,"cpu_cores":4}`), nil
-		}),
+	cases := []struct {
+		name     string
+		body     string
+		want     time.Duration
+		wantWarm uint32
+	}{
+		{"clamped_low", `{"ok":true,"detail":"ready","warmup_ms":50,"cpu_cores":8}`, 650 * time.Millisecond, 50},
+		{"scaled_mid", `{"ok":true,"detail":"ready","warmup_ms":250,"cpu_cores":4}`, 1000 * time.Millisecond, 250},
+		{"clamped_high", `{"ok":true,"detail":"ready","warmup_ms":900,"cpu_cores":1}`, 1500 * time.Millisecond, 900},
+		{"not_ok_keeps_default", `{"ok":false,"detail":"warming","warmup_ms":250}`, DefaultTimeout, 250},
 	}
-	c, err := NewClient(Config{Address: "/run/voice/infer.sock", HTTPClient: hc})
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hc := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return jsonResp(http.StatusOK, tc.body), nil
+				}),
+			}
+			c, err := NewClient(Config{Address: "/run/voice/infer.sock", HTTPClient: hc})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, h, err := c.CalibrateTimeout(context.Background())
+			if err != nil {
+				t.Fatalf("CalibrateTimeout err = %v", err)
+			}
+			if h.WarmupMs != tc.wantWarm {
+				t.Fatalf("warmup_ms = %d, want %d", h.WarmupMs, tc.wantWarm)
+			}
+			if got != tc.want || c.Timeout() != tc.want {
+				t.Fatalf("timeout = %v, want %v", got, tc.want)
+			}
+		})
 	}
-	got, h, err := c.CalibrateTimeout(context.Background())
-	if err != nil {
-		t.Fatalf("CalibrateTimeout err = %v", err)
-	}
-	if h.WarmupMs != 250 || h.CPUCores != 4 {
-		t.Fatalf("health = %+v", h)
-	}
-	if got != 1000*time.Millisecond || c.Timeout() != 1000*time.Millisecond {
-		t.Fatalf("calibrated timeout = %v, want 1s", got)
-	}
+}
+
+func TestClientBackchannelAndErrorHandling(t *testing.T) {
+	t.Run("backchannel_success", func(t *testing.T) {
+		var got wireBackchannelRequest
+		hc := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path != "/v1/classify_backchannel" {
+					t.Errorf("path = %s", r.URL.Path)
+				}
+				if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+					return jsonResp(http.StatusBadRequest, "bad json"), nil
+				}
+				return jsonResp(http.StatusOK, `{"is_backchannel":true,"confidence":0.92,"intent_label":"backchannel","model_version":"bc-v1","infer_ms":12}`), nil
+			}),
+		}
+		c, err := NewClient(Config{Address: "127.0.0.1:9000", HTTPClient: hc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch := make(chan provider.BackchannelResult, 1)
+		if err := c.ClassifyBackchannel(context.Background(), provider.BackchannelRequest{
+			Tags:             state.Tags{Session: 2, TurnID: 5, GenID: 9},
+			Text:             "uh huh",
+			SpeechMs:         240,
+			AcousticFeatures: []float32{-18.5, -10.2},
+			Language:         "en-US",
+		}, func(res provider.BackchannelResult) { ch <- res }); err != nil {
+			t.Fatal(err)
+		}
+		res := <-ch
+		if res.Err != nil || !res.IsBackchannel || res.Confidence != 0.92 || res.IntentLabel != "backchannel" {
+			t.Fatalf("res = %+v", res)
+		}
+		if got.Text != "uh huh" || got.SpeechMs != 240 || len(got.AcousticFeatures) != 2 {
+			t.Fatalf("got = %+v", got)
+		}
+	})
+
+	t.Run("worker_and_http_errors", func(t *testing.T) {
+		hc := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/v1/predict_turn":
+					return jsonResp(http.StatusOK, `{"error":"model not loaded"}`), nil
+				case "/v1/classify_backchannel":
+					return jsonResp(http.StatusServiceUnavailable, "overloaded"), nil
+				default:
+					return jsonResp(http.StatusInternalServerError, "boom"), nil
+				}
+			}),
+		}
+		c, err := NewClient(Config{Address: "127.0.0.1:9000", HTTPClient: hc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := c.PredictTurnSync(context.Background(), provider.TurnRequest{
+			HasCachedAudioProb: true,
+			CachedAudioProb:    0.7,
+			UserText:           "hello",
+		})
+		if tr.Err == nil || !strings.Contains(tr.Err.Error(), "model not loaded") {
+			t.Fatalf("expected worker error, got %+v", tr)
+		}
+		br := c.ClassifyBackchannelSync(context.Background(), provider.BackchannelRequest{Text: "wait"})
+		if br.Err == nil || !strings.Contains(br.Err.Error(), "status 503") {
+			t.Fatalf("expected 503 error, got %+v", br)
+		}
+	})
+
+	t.Run("validation_errors", func(t *testing.T) {
+		if _, err := NewClient(Config{Address: ""}); err == nil {
+			t.Fatal("expected error for empty address")
+		}
+		c, err := NewClient(Config{Address: "/tmp/test.sock"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.PredictTurn(context.Background(), provider.TurnRequest{}, nil); err == nil {
+			t.Fatal("expected error for nil PredictTurn sink")
+		}
+		if err := c.ClassifyBackchannel(context.Background(), provider.BackchannelRequest{}, nil); err == nil {
+			t.Fatal("expected error for nil ClassifyBackchannel sink")
+		}
+	})
 }

@@ -194,13 +194,15 @@ type predState struct {
 	predCancel            context.CancelFunc
 	predSeq               uint64
 	predInFlight          bool
-	predPendingTextReeval bool // new ASR final arrived while a prediction was in flight
-	hasPauseAudioProb     bool // acoustic EOU probability cached for the active pause
+	predDispatchedAt      int64 // sample clock when current PredictTurn was dispatched
+	predPendingTextReeval bool  // new ASR final arrived while a prediction was in flight
+	hasPauseAudioProb     bool  // acoustic EOU probability cached for the active pause
 	pauseAudioProb        float64
 	hasLastEOUProb        bool // latest fused EOU probability for the active pause
 	lastEOUProb           float64
 	lastPredText          string // user transcript sent in the last PredictTurn for this pause
 	lastPredUnfinalized   bool   // true when the last PredictTurn ran on an unfinalized partial
+	lastPredStaleMasked   bool   // true when stale pre-resume text was masked during PredictTurn
 	lastPartialReevalAt   int64  // sample clock of last partial-triggered text re-eval
 	partialGraceUntil     int64  // non-zero while holding CommitReady for pending ASRFinal
 	partialGraceSpeechEnd int64  // SpeechEndTs captured when the policy first decided to commit
@@ -278,10 +280,12 @@ func newGenState(chunkCfg chunker.Config) genState {
 }
 
 type Session struct {
-	mu sync.Mutex
-	d  Deps
-	m  state.Machine
-	id state.IDs
+	mu     sync.Mutex
+	d      Deps
+	m      state.Machine
+	id     state.IDs
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	tTrigger         int64 // samples
 	noSpeech         int64 // samples
@@ -360,8 +364,11 @@ func New(d Deps) *Session {
 		bcfg := barge.Config()
 		adaptive = arbiter.NewSessionAdapter(baseWMaxMs, bcfg.DLongMs, bcfg.BCThreshold)
 	}
+	sCtx, sCancel := context.WithCancel(context.Background())
 	return &Session{
 		d:                d,
+		ctx:              sCtx,
+		cancel:           sCancel,
 		tTrigger:         clock.MsToSamples(int64(c.Endpoint.TTriggerMs)),
 		noSpeech:         clock.MsToSamples(int64(c.Endpoint.NoSpeechTimeoutMs)),
 		routeDur:         time.Duration(c.Providers.MockRouteMs) * time.Millisecond,
@@ -394,6 +401,13 @@ func (s *Session) SetLanguage(lang string) {
 func (s *Session) updateDetectedLanguageLocked(asrLang, text string) {
 	if resolved := lang.ResolveTurnLanguage(asrLang, text); resolved != "" {
 		s.detectedLang = resolved
+		return
+	}
+	// Clear a stale detected language when the new transcript's script
+	// contradicts it (e.g. a transient non-Latin interim hallucination like
+	// Arabic "هلو" followed by Latin "Hello." without an explicit ASR tag).
+	if s.detectedLang != "" && lang.ResolveTurnLanguage(s.detectedLang, text) == "" {
+		s.detectedLang = ""
 	}
 }
 
@@ -555,6 +569,9 @@ func (s *Session) Close() {
 		return
 	}
 	s.closed = true
+	if s.cancel != nil {
+		s.cancel()
+	}
 	s.cancelPredictionLocked()
 	s.cancelPrefetchLocked()
 	s.cancelBackchannelLocked()

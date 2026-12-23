@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""voxflow Phase 1 Inference Worker (proto/inference.proto contract).
+"""voxflow Inference Worker (HTTP/1.1 + JSON / binary UDS/TCP contract).
 
 Serves PredictTurn, ListModels, and Health over a Unix domain socket
 (default /run/voice/infer.sock) or TCP HTTP port.
@@ -613,8 +613,8 @@ class TextEOUONNXPredictor(BasePredictor):
         # Warm up once at startup.
         try:
             self.predict_text("Hello, how can I help?", "I want to talk about", "en-US")
-        except Exception:
-            pass
+        except Exception as exc:
+            sys.stderr.write(f"[infer-worker] text_eou warmup failed: {exc}\n")
 
     def supports_language(self, language: str) -> bool:
         raw = (language or "").strip().lower()
@@ -684,8 +684,21 @@ def _text_eou_on_partial() -> bool:
     return os.environ.get("INFER_TEXT_EOU_ON_PARTIAL", "0").strip().lower() in ("1", "true", "yes")
 
 
+def _parse_prob_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        if math.isfinite(val):
+            return max(0.0, min(1.0, val))
+    except ValueError:
+        pass
+    return default
+
+
 class HybridEOUPredictor(BasePredictor):
-    """Runs acoustic Smart Turn and semantic Text EOU in parallel and fuses them."""
+    """Combines acoustic Smart Turn and semantic Text EOU with confidence short-circuit gating."""
 
     name = "voxflow-hybrid-eou"
     license_note = "BSD-2-Clause + LiveKit Model License"
@@ -695,15 +708,46 @@ class HybridEOUPredictor(BasePredictor):
         audio_pred: BasePredictor,
         text_pred: TextEOUONNXPredictor,
         text_on_partial: Optional[bool] = None,
+        skip_low: Optional[float] = None,
+        skip_high: Optional[float] = None,
     ) -> None:
         self._audio = audio_pred
         self._text = text_pred
         self._text_on_partial = _text_eou_on_partial() if text_on_partial is None else bool(text_on_partial)
+        self._skip_low = _parse_prob_env("INFER_TEXT_EOU_SKIP_LOW", 0.15) if skip_low is None else max(0.0, min(1.0, float(skip_low)))
+        self._skip_high = _parse_prob_env("INFER_TEXT_EOU_SKIP_HIGH", 0.92) if skip_high is None else max(0.0, min(1.0, float(skip_high)))
         self._pool = ThreadPoolExecutor(max_workers=4)
         self.version = f"{audio_pred.version}+{text_pred.version}"
         self.sha256 = audio_pred.sha256
         if getattr(text_pred, "languages", None):
             self.languages = list(text_pred.languages)
+
+    def _gating_enabled(self) -> bool:
+        return self._skip_low > 0.0 or self._skip_high < 1.0
+
+    def _should_short_circuit(self, audio_prob: float, user_text: str) -> bool:
+        if self._skip_low > 0.0 and audio_prob <= self._skip_low:
+            return True
+        if self._skip_high < 1.0 and audio_prob >= self._skip_high and not _has_trailing_digits(user_text):
+            return True
+        return False
+
+    def _run_audio_timed(
+        self, pcm16: bytes, agent_text: str, user_text: str, language: str, asr_confidence: Optional[float]
+    ) -> Tuple[float, float, float, int, float]:
+        t0 = time.monotonic()
+        (eou_p, audio_p, text_p), wait_ms = _run_tracking_lock_wait(
+            lambda: self._audio.predict(pcm16, agent_text, user_text, language, asr_confidence)
+        )
+        audio_ms = max(0, int((time.monotonic() - t0) * 1000 - wait_ms))
+        return eou_p, audio_p, text_p, audio_ms, wait_ms
+
+    def _run_text_timed(self, agent_text: str, user_text: str, language: str) -> Tuple[float, int, float]:
+        t0 = time.monotonic()
+        tp, wait_ms = _run_tracking_lock_wait(
+            lambda: self._text.predict_text(agent_text, user_text, language)
+        )
+        return tp, max(0, int((time.monotonic() - t0) * 1000 - wait_ms)), wait_ms
 
     def predict_detailed(
         self,
@@ -718,36 +762,59 @@ class HybridEOUPredictor(BasePredictor):
         text_supported = self._text.supports_language(language) if hasattr(self._text, "supports_language") else True
         skip_text = (not has_text) or (not text_supported) or (text_unfinalized and not self._text_on_partial)
         if skip_text:
-            t0 = time.monotonic()
-            (eou_p, audio_p, text_p), wait_ms = _run_tracking_lock_wait(
-                lambda: self._audio.predict(pcm16, agent_text, user_text, language, asr_confidence)
+            eou_p, audio_p, text_p, audio_ms, wait_ms = self._run_audio_timed(
+                pcm16, agent_text, user_text, language, asr_confidence
             )
-            audio_ms = max(0, int((time.monotonic() - t0) * 1000 - wait_ms))
             if text_unfinalized and not self._text_on_partial:
                 return PredictResult(audio_p, audio_p, 0.0, audio_infer_ms=audio_ms, lock_wait_ms=wait_ms)
             return PredictResult(eou_p, audio_p, text_p, audio_infer_ms=audio_ms, lock_wait_ms=wait_ms)
 
-        def _run_audio() -> Tuple[float, int, float]:
-            t0 = time.monotonic()
-            (_, ap, _), wait_ms = _run_tracking_lock_wait(
-                lambda: self._audio.predict(pcm16, agent_text, user_text, language, asr_confidence)
+        # Confidence short-circuit gating: run lightweight acoustic Smart Turn first
+        # and skip the 0.5B Text EOU model when audio_prob is outside the gray zone.
+        if self._gating_enabled():
+            _, audio_prob, _, audio_ms, audio_wait_ms = self._run_audio_timed(
+                pcm16, agent_text, user_text, language, asr_confidence
             )
-            return ap, max(0, int((time.monotonic() - t0) * 1000 - wait_ms)), wait_ms
-
-        def _run_text() -> Tuple[float, int, float]:
-            t0 = time.monotonic()
-            tp, wait_ms = _run_tracking_lock_wait(
-                lambda: self._text.predict_text(agent_text, user_text, language)
+            if self._should_short_circuit(audio_prob, user_text):
+                return PredictResult(
+                    eou_prob=fuse_eou_probs(audio_prob, 0.0, False),
+                    audio_prob=audio_prob,
+                    text_prob=0.0,
+                    audio_infer_ms=audio_ms,
+                    lock_wait_ms=audio_wait_ms,
+                )
+            try:
+                text_prob, text_ms, text_wait_ms = self._run_text_timed(agent_text, user_text, language)
+            except Exception as exc:
+                sys.stderr.write(f"[infer-worker] text_eou error (degrading to audio-only): {exc}\n")
+                return PredictResult(
+                    audio_prob, audio_prob, 0.0, audio_infer_ms=audio_ms, lock_wait_ms=audio_wait_ms
+                )
+            eou_prob = fuse_eou_probs(
+                audio_prob,
+                text_prob,
+                True,
+                asr_confidence=asr_confidence,
+                text_supported=text_supported,
+                text_unfinalized=text_unfinalized,
             )
-            return tp, max(0, int((time.monotonic() - t0) * 1000 - wait_ms)), wait_ms
+            return PredictResult(
+                eou_prob=eou_prob,
+                audio_prob=audio_prob,
+                text_prob=text_prob,
+                audio_infer_ms=audio_ms,
+                text_infer_ms=text_ms,
+                lock_wait_ms=audio_wait_ms + text_wait_ms,
+            )
 
-        fut_audio = self._pool.submit(_run_audio)
-        fut_text = self._pool.submit(_run_text)
+        fut_audio = self._pool.submit(self._run_audio_timed, pcm16, agent_text, user_text, language, asr_confidence)
+        fut_text = self._pool.submit(self._run_text_timed, agent_text, user_text, language)
 
-        audio_prob, audio_ms, audio_wait_ms = fut_audio.result()
+        _, audio_prob, _, audio_ms, audio_wait_ms = fut_audio.result()
         try:
             text_prob, text_ms, text_wait_ms = fut_text.result()
-        except Exception:
+        except Exception as exc:
+            sys.stderr.write(f"[infer-worker] text_eou error (degrading to audio-only): {exc}\n")
             return PredictResult(
                 audio_prob, audio_prob, 0.0, audio_infer_ms=audio_ms, lock_wait_ms=audio_wait_ms
             )
@@ -789,19 +856,21 @@ class HybridEOUPredictor(BasePredictor):
         asr_confidence: Optional[float] = None,
         text_unfinalized: bool = False,
     ) -> PredictResult:
-        """Run semantic Text EOU only and fuse with a cached acoustic probability."""
+        """Run semantic Text EOU only when cached audio_prob falls in the ambiguous gray zone."""
         ap = max(0.0, min(1.0, float(cached_audio_prob)))
         has_text = bool((user_text or "").strip())
         text_supported = self._text.supports_language(language) if hasattr(self._text, "supports_language") else True
-        if not has_text or not text_supported or (text_unfinalized and not self._text_on_partial):
+        if (
+            not has_text
+            or not text_supported
+            or (text_unfinalized and not self._text_on_partial)
+            or self._should_short_circuit(ap, user_text)
+        ):
             return PredictResult(fuse_eou_probs(ap, 0.0, False), ap, 0.0)
-        t0 = time.monotonic()
         try:
-            text_prob, wait_ms = _run_tracking_lock_wait(
-                lambda: self._text.predict_text(agent_text, user_text, language)
-            )
-            text_ms = max(0, int((time.monotonic() - t0) * 1000 - wait_ms))
-        except Exception:
+            text_prob, text_ms, wait_ms = self._run_text_timed(agent_text, user_text, language)
+        except Exception as exc:
+            sys.stderr.write(f"[infer-worker] text_eou error (degrading to audio-only): {exc}\n")
             return PredictResult(fuse_eou_probs(ap, 0.0, False), ap, 0.0)
         eou_prob = fuse_eou_probs(
             ap,
@@ -954,6 +1023,11 @@ class ONNXBackchannelClassifier(BaseBackchannelClassifier):
         raw = (text or "").strip()
         if not raw:
             return self._fallback.classify(text, speech_ms, acoustic_features, language, agent_text)
+        # Gray-zone gating: short-circuit obvious escape phrases, ?/! questions,
+        # and substantive multi-unit interruptions without invoking the ONNX model.
+        fb_is_bc, fb_conf, fb_label = self._fallback.classify(text, speech_ms, acoustic_features, language, agent_text)
+        if not fb_is_bc:
+            return fb_is_bc, fb_conf, fb_label
         np = self._np
         pair = f"{agent_text[-120:]} [SEP] {raw}" if agent_text else raw
         enc = self._tokenizer.encode(pair)
@@ -988,15 +1062,23 @@ def build_predictor(workers: int = 1) -> BasePredictor:
     backend = os.environ.get("INFER_BACKEND", "heuristic").strip().lower()
     model_path = os.environ.get("SMART_TURN_MODEL_PATH", "").strip()
     explicit_text_dir = os.environ.get("TEXT_EOU_MODEL_DIR", "").strip()
-    if explicit_text_dir:
+    disable_text_eou = explicit_text_dir.lower() in ("off", "none", "false", "disabled", "0")
+    if disable_text_eou:
+        text_dir = ""
+    elif explicit_text_dir:
         text_dir = explicit_text_dir if os.path.isdir(explicit_text_dir) else ""
-    elif backend == "auto":
+    elif backend in ("auto", "smart_turn_onnx"):
         text_dir = _discover_model_dir(
             "",
             candidates=("/models/turn-detector-v0.4.1-intl", "models/turn-detector-v0.4.1-intl"),
             search_roots=("/models", "models"),
             exclude_prefixes=("backchannel",),
         )
+        if not text_dir:
+            sys.stderr.write(
+                "[infer-worker] text EOU model not found under /models or models/; "
+                "running audio-only EOU (run ./scripts/fetch_models.sh --text-eou-intl to enable hybrid text+audio EOU)\n"
+            )
     else:
         text_dir = ""
     has_text_model = bool(text_dir and os.path.isdir(text_dir))
@@ -1168,7 +1250,8 @@ class WorkerState:
             t0 = time.monotonic()
             self.predictor.predict(b"\x00" * (16000 * 2 * 4), "Hello, how can I help?", "Hello, nice to meet you.", "en-US")
             self.warmup_ms = max(1, int((time.monotonic() - t0) * 1000))
-        except Exception:
+        except Exception as exc:
+            sys.stderr.write(f"[infer-worker] warmup failed: {exc}\n")
             self.warmup_ms = 0
 
 

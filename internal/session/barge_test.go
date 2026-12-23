@@ -264,6 +264,26 @@ func TestDynamicPerTurnLanguageDetection(t *testing.T) {
 	if got := lang.ResolveTurnLanguage("en", "自由潜水有点危险"); got != "zh" {
 		t.Fatalf("ResolveTurnLanguage(en, Han) = %q, want %q", got, "zh")
 	}
+
+	// Transient non-Latin interim hallucination (e.g. Arabic "هلو") followed by
+	// pure-Latin text ("Hello.") with empty ASR language must clear stale "ar"
+	// instead of locking effectiveLanguageLocked() on "ar" for the whole call.
+	s.SetLanguage("zh,en")
+	s.updateDetectedLanguageLocked("", "هلو")
+	if got := s.effectiveLanguageLocked(); got != "ar" {
+		t.Fatalf("effectiveLanguageLocked(ar interim) = %q, want %q", got, "ar")
+	}
+	s.updateDetectedLanguageLocked("", "Hello.")
+	if got := s.effectiveLanguageLocked(); got != "zh,en" {
+		t.Fatalf("effectiveLanguageLocked after Latin correction = %q, want %q", got, "zh,en")
+	}
+	// Compatible Latin ASR tag stays preserved across subsequent Latin text,
+	// and script-neutral punctuation/digits do not clear a detected language.
+	s.updateDetectedLanguageLocked("en", "Hello.")
+	s.updateDetectedLanguageLocked("", "123...")
+	if got := s.effectiveLanguageLocked(); got != "en" {
+		t.Fatalf("effectiveLanguageLocked after digits = %q, want %q", got, "en")
+	}
 }
 
 func TestWordTimestampAccurateTruncation(t *testing.T) {

@@ -1,7 +1,7 @@
 // Package asrreg is the registry of streaming-ASR vendors. Adding a vendor is
 // one Register call: config discovery (API key / model / URL env vars named
-// <NAME>_API_KEY, <NAME>_MODEL, <NAME>_URL, <NAME>_LANGUAGE), auto-selection and
-// dialing all derive from the Spec, so no switch statements elsewhere.
+// <NAME>_API_KEY, <NAME>_MODEL, <NAME>_URL, <NAME>_LANGUAGE), model
+// capabilities, auto-selection and dialing all derive from the Spec.
 package asrreg
 
 import (
@@ -24,30 +24,51 @@ type Params struct {
 	APIKey, Model, Language, URL string
 }
 
-// Spec describes one ASR vendor.
+// Spec describes one ASR vendor and its declared model capabilities.
 type Spec struct {
 	Name         string // lower-case id, also the env var prefix when upper-cased
 	DefaultModel string
 	DefaultURL   string
 	// DefaultLanguage applies when the user configured none ("" = keep global default).
 	DefaultLanguage string
+	Models          []provider.ModelCap
 	Dial            func(ctx context.Context, p Params) (Stream, error)
 }
 
 // EnvPrefix returns the env var prefix, e.g. "GLADIA".
 func (s Spec) EnvPrefix() string { return strings.ToUpper(s.Name) }
 
+// SupportsLanguage reports whether any declared model for this vendor covers lang.
+func (s Spec) SupportsLanguage(lang string) bool {
+	return provider.ModelsSupportLanguage(s.Models, lang)
+}
+
+// SelectModel picks the cheapest declared model supporting lang, honoring
+// preferred when it already supports lang.
+func (s Spec) SelectModel(lang, preferred string) (provider.ModelCap, string, bool) {
+	if len(s.Models) == 0 {
+		m := preferred
+		if m == "" {
+			m = s.DefaultModel
+		}
+		return provider.ModelCap{Model: m, Endpoint: s.DefaultURL}, m, m != ""
+	}
+	return provider.SelectModel(s.Models, lang, preferred)
+}
+
 // specs is ordered by auto-selection priority: multilingual-first.
 var specs = []Spec{
 	{
 		Name: "gladia", DefaultModel: gladia.DefaultModel, DefaultURL: gladia.DefaultURL,
 		DefaultLanguage: "multi",
+		Models:          gladia.ASRModels,
 		Dial: func(ctx context.Context, p Params) (Stream, error) {
 			return gladia.Dial(ctx, gladia.Config{APIKey: p.APIKey, Model: p.Model, Language: p.Language, URL: p.URL})
 		},
 	},
 	{
-		Name: "deepgram", DefaultModel: "nova-3", DefaultURL: deepgram.DefaultURL,
+		Name: "deepgram", DefaultModel: deepgram.DefaultASRModel, DefaultURL: deepgram.DefaultURL,
+		Models: deepgram.ASRModels,
 		Dial: func(ctx context.Context, p Params) (Stream, error) {
 			return deepgram.Dial(ctx, deepgram.Config{APIKey: p.APIKey, Model: p.Model, Language: p.Language, URL: p.URL})
 		},

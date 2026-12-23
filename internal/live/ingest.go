@@ -28,6 +28,9 @@ const (
 
 // callIngester feeds one call's microphone audio through the re-framer into
 // VAD, the raw ring and the session, and handles control messages.
+//
+// Lock ordering: langApplyMu -> asrRecMu. ringMu and asrRingMu are leaf locks
+// and must never be held while acquiring any other mutex.
 type callIngester struct {
 	srv     *Server
 	send    func(v any)
@@ -145,7 +148,9 @@ func (in *callIngester) feed(ctx context.Context, samples []int16) error {
 	nextPts := in.pts + int64(len(samples))
 	in.clk.Anchor(nextPts)
 	if in.rf != nil {
-		_ = in.rf.Push(in.pts, vadSamples, in.onBlock)
+		if err := in.rf.Push(in.pts, vadSamples, in.onBlock); err != nil {
+			in.log.LogAttrs(ctx, slog.LevelWarn, "reframer_push_failed", slog.String("err", err.Error()))
+		}
 	}
 
 	if !in.isReconnectingASR() {

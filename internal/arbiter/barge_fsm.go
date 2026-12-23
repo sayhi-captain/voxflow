@@ -24,6 +24,7 @@ func (b *BargeArbiter) OnVAD(r vad.Result, speaking, pending bool, now int64) Ba
 			b.echoBlockedActive = false
 			b.onsetActive = true
 			b.onsetStartTs = r.EventTs
+			b.pendingPeakDB = b.lastMicDB
 			b.speechEnded = false
 			b.speechEndTs = 0
 			return b.checkOnsetGate(now)
@@ -71,6 +72,7 @@ func (b *BargeArbiter) OnVAD(r vad.Result, speaking, pending bool, now int64) Ba
 				}
 				b.echoBlockedActive = false
 				b.onsetActive = true
+				b.pendingPeakDB = b.lastMicDB
 				if r.PtsSamples > b.agentStartTs {
 					b.onsetStartTs = r.PtsSamples
 				} else {
@@ -89,7 +91,7 @@ func (b *BargeArbiter) checkOnsetGate(now int64) BargeDecision {
 	if !b.onsetActive {
 		return BargeDecision{}
 	}
-	if now-b.onsetStartTs < b.onsetGateSamples {
+	if now-b.onsetStartTs < b.effectiveOnsetGateSamples() {
 		return BargeDecision{}
 	}
 	// Re-verify EchoGate at the end of the onset window so a single transient
@@ -139,6 +141,7 @@ func (b *BargeArbiter) OnASR(text string, final, speaking, pending bool, now int
 		if onset == 0 {
 			onset = now
 		}
+		b.onRealBarge()
 		return BargeDecision{
 			Action:      BargeInterrupt,
 			Reason:      "escape_keyword",
@@ -157,6 +160,7 @@ func (b *BargeArbiter) OnASR(text string, final, speaking, pending bool, now int
 	// If sustained speech already passed DLongMs while waiting for the first
 	// ASR transcript, interrupt immediately now that real speech is confirmed.
 	if !b.speechEnded && b.onsetStartTs > 0 && now-b.onsetStartTs >= b.dLongSamples {
+		b.onRealBarge()
 		return BargeDecision{
 			Action:   BargeInterrupt,
 			Reason:   "d_long",
@@ -205,6 +209,9 @@ func (b *BargeArbiter) Tick(speaking, pending bool, now int64) BargeDecision {
 	// NoTextTimeoutMs so the agent is never stuck ducked.
 	if !b.speechEnded && elapsed >= b.dLongSamples {
 		if !b.cfg.RequireTextForDLong || b.pendingText != "" {
+			if b.pendingText != "" {
+				b.onRealBarge()
+			}
 			return BargeDecision{
 				Action:   BargeInterrupt,
 				Reason:   "d_long",
@@ -213,7 +220,8 @@ func (b *BargeArbiter) Tick(speaking, pending bool, now int64) BargeDecision {
 				Text:     b.pendingText,
 			}
 		}
-		if elapsed >= b.noTextTimeoutSamples {
+		if elapsed >= b.effectiveNoTextTimeoutSamples() {
+			b.onFalseBarge()
 			return BargeDecision{
 				Action:      BargeResume,
 				Reason:      "no_text_timeout",
@@ -253,6 +261,7 @@ func (b *BargeArbiter) Tick(speaking, pending bool, now int64) BargeDecision {
 			}
 		}
 		if now-b.speechEndTs >= resumeWait {
+			b.onFalseBarge()
 			return BargeDecision{
 				Action:      BargeResume,
 				Reason:      "false_interrupt_timeout",
@@ -333,6 +342,7 @@ func (b *BargeArbiter) OnBackchannelResult(res provider.BackchannelResult, pendi
 				Text:        b.pendingText,
 				Confidence:  res.Confidence,
 				IntentLabel: res.IntentLabel,
+				InferMs:     res.InferMs,
 			}
 		}
 		// Low-confidence backchannel/noise with no ASR text yet (e.g. DVerify fired
@@ -344,6 +354,7 @@ func (b *BargeArbiter) OnBackchannelResult(res provider.BackchannelResult, pendi
 		}
 	}
 
+	b.onRealBarge()
 	return BargeDecision{
 		Action:      BargeInterrupt,
 		Reason:      "classifier_interrupt",
@@ -352,6 +363,7 @@ func (b *BargeArbiter) OnBackchannelResult(res provider.BackchannelResult, pendi
 		Text:        b.pendingText,
 		Confidence:  res.Confidence,
 		IntentLabel: res.IntentLabel,
+		InferMs:     res.InferMs,
 	}
 }
 

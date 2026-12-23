@@ -471,6 +471,63 @@ class TestHeuristicPredictor(unittest.TestCase):
         self.assertEqual(text.calls, 2)
         self.assertAlmostEqual(res4.text_prob, 0.94, places=4)
 
+    def test_hybrid_confidence_short_circuit_gating(self) -> None:
+        from server import BasePredictor, HybridEOUPredictor
+
+        class _ConfigurableAudio(BasePredictor):
+            version = "fake-audio"
+            sha256 = ""
+
+            def __init__(self, prob: float) -> None:
+                self.prob = prob
+                self.calls = 0
+
+            def predict(self, pcm16, agent_text, user_text, language, asr_confidence=None):
+                self.calls += 1
+                return self.prob, self.prob, 0.0
+
+        class _CountingText:
+            version = "fake-text"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def predict_text(self, agent_text, user_text, language):
+                self.calls += 1
+                return 0.50
+
+        audio = _ConfigurableAudio(0.95)
+        text = _CountingText()
+        hybrid = HybridEOUPredictor(audio, text, skip_low=0.15, skip_high=0.92)  # type: ignore[arg-type]
+
+        # 1. High acoustic confidence on normal text skips 0.5B TextEOU.
+        res_hi = hybrid.predict_detailed(b"\x00\x00" * 320, "Hi", "Sure, sounds good.", "en-US")
+        self.assertEqual(text.calls, 0)
+        self.assertAlmostEqual(res_hi.eou_prob, 0.95, places=4)
+        self.assertEqual(res_hi.text_prob, 0.0)
+
+        # 2. Trailing digits bypass high-confidence short-circuit so TextEOU can veto mid-number pauses.
+        res_digits = hybrid.predict_detailed(b"\x00\x00" * 320, "Hi", "My phone is 138", "zh-CN")
+        self.assertEqual(text.calls, 1)
+        self.assertAlmostEqual(res_digits.text_prob, 0.50, places=4)
+
+        # 3. Low acoustic confidence skips 0.5B TextEOU (both direct and cached-audio paths).
+        audio.prob = 0.10
+        res_lo = hybrid.predict_detailed(b"\x00\x00" * 320, "Hi", "I want to", "en-US")
+        self.assertEqual(text.calls, 1)
+        self.assertAlmostEqual(res_lo.eou_prob, 0.10, places=4)
+
+        res_cached = hybrid.predict_with_cached_audio_detailed(0.96, "Hi", "All done.", "en-US")
+        self.assertEqual(text.calls, 1)
+        self.assertAlmostEqual(res_cached.eou_prob, 0.96, places=4)
+
+        # 4. Disabling gating (skip_low=0.0, skip_high=1.0) always invokes TextEOU in parallel.
+        audio.prob = 0.96
+        hybrid_no_gate = HybridEOUPredictor(audio, text, skip_low=0.0, skip_high=1.0)  # type: ignore[arg-type]
+        res_full = hybrid_no_gate.predict_detailed(b"\x00\x00" * 320, "Hi", "Sure, sounds good.", "en-US")
+        self.assertEqual(text.calls, 2)
+        self.assertAlmostEqual(res_full.text_prob, 0.50, places=4)
+
 
 class TestMetricsAndMultiWorker(unittest.TestCase):
     def test_parse_worker_count_and_thread_scaling(self) -> None:

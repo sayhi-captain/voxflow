@@ -1,19 +1,11 @@
 // Package calibrate evaluates the Phase 1 G1 gate (relative PIR reduction >= 50%
-// vs the locked fixed-500 ms baseline and median Response Gap <= baseline + 100 ms)
-// and performs (p_hi, p_lo) threshold grid search on annotated datasets.
+// vs the locked fixed-500 ms baseline and median Response Gap <= baseline + 100 ms).
 package calibrate
 
 import (
 	"fmt"
-	"math"
-	"sort"
 
-	"github.com/sayhi-captain/voxflow/eval/dataset"
 	"github.com/sayhi-captain/voxflow/eval/scorers"
-	"github.com/sayhi-captain/voxflow/internal/clock"
-	"github.com/sayhi-captain/voxflow/internal/experiment"
-	"github.com/sayhi-captain/voxflow/internal/provider"
-	"github.com/sayhi-captain/voxflow/internal/replay"
 )
 
 const (
@@ -75,90 +67,4 @@ func CompareG1(baseline, candidate scorers.Summary) G1Report {
 
 	rep.Passed = pirOK && gapOK
 	return rep
-}
-
-// SampleItem holds preloaded audio, annotation, and optional ASR/predictor inputs
-// for fast repeated grid-search sweeps.
-type SampleItem struct {
-	ID        string
-	PCM       []int16
-	Ann       *dataset.Annotation
-	ASREvents []replay.ASREvent
-	Predictor func(clk clock.Clock) provider.TurnPredictor
-}
-
-// GridPoint is one evaluated (p_hi, p_lo) candidate.
-type GridPoint struct {
-	PHi     float64         `json:"p_hi"`
-	PLo     float64         `json:"p_lo"`
-	Summary scorers.Summary `json:"summary"`
-	Gate    G1Report        `json:"gate"`
-}
-
-// GridSearch sweeps valid (p_hi, p_lo) pairs (p_lo < p_hi) under dynamic_prob
-// and returns results sorted with G1-passing points first, then lowest PIR,
-// then lowest ResponseGapP50.
-func GridSearch(
-	baseCfg experiment.Config,
-	baseline scorers.Summary,
-	items []SampleItem,
-	pHiGrid []float64,
-	pLoGrid []float64,
-) ([]GridPoint, error) {
-	var results []GridPoint
-	for _, pHi := range pHiGrid {
-		for _, pLo := range pLoGrid {
-			if pLo >= pHi || pLo < 0 || pHi > 1 {
-				continue
-			}
-			cfg := baseCfg
-			cfg.Endpoint.Arm = experiment.ArmDynamicProb
-			cfg.Endpoint.PHi = pHi
-			cfg.Endpoint.PLo = pLo
-
-			var scores []scorers.FileScore
-			for _, it := range items {
-				res, err := replay.Run(cfg, it.PCM, replay.Options{
-					ASREvents:        it.ASREvents,
-					PredictorFactory: it.Predictor,
-				})
-				if err != nil {
-					return nil, fmt.Errorf("grid(p_hi=%.2f,p_lo=%.2f) %s: %w", pHi, pLo, it.ID, err)
-				}
-				scores = append(scores, scorers.ScoreFile(scorers.Input{
-					Ann:    it.Ann,
-					Events: res.Events,
-					WMinMs: float64(cfg.Endpoint.WMinMs),
-					TIntMs: float64(cfg.Barge.TIntMs),
-				}))
-			}
-			sum := scorers.Aggregate(scores)
-			results = append(results, GridPoint{
-				PHi:     pHi,
-				PLo:     pLo,
-				Summary: sum,
-				Gate:    CompareG1(baseline, sum),
-			})
-		}
-	}
-
-	sort.Slice(results, func(i, j int) bool {
-		a, b := results[i], results[j]
-		if a.Gate.Passed != b.Gate.Passed {
-			return a.Gate.Passed
-		}
-		ap, bp := valOrInf(a.Summary.PIR), valOrInf(b.Summary.PIR)
-		if ap != bp {
-			return ap < bp
-		}
-		return valOrInf(a.Summary.ResponseGapP50) < valOrInf(b.Summary.ResponseGapP50)
-	})
-	return results, nil
-}
-
-func valOrInf(p *float64) float64 {
-	if p == nil {
-		return math.Inf(1)
-	}
-	return *p
 }

@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -82,7 +83,7 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	llm, tts, err := initProviders(ctx, cfg, log)
+	llm, llmDialect, tts, err := initProviders(ctx, cfg, log)
 	if err != nil {
 		return err
 	}
@@ -90,7 +91,7 @@ func run() error {
 
 	// Pre-warm upstream provider pools at startup and probe availability so
 	// unhealthy primaries fail over before the first call arrives.
-	warmProvidersAtStartup(ctx, llm, tts, log)
+	warmProvidersAtStartup(ctx, llm, tts, parseWarmLanguages(cfg.Session.DefaultLanguage), log)
 
 	predictor, err := cfg.NewTurnPredictor()
 	if err != nil {
@@ -118,9 +119,16 @@ func run() error {
 	pw := pacer.New()
 	go pw.Run(ctx, pc)
 
-	asrProvider := cfg.ASR.Provider
-	ttsProvider := cfg.TTS.Provider
-	ttsCap := ttsProvider + "/" + cfg.TTS.Model
+	asrDialer := newASRFallbackDialer(cfg.ASR, log)
+	asrCap := asrDialer.ActiveCap()
+	if asrCap == "" {
+		asrCap = cfg.ASR.Provider + "/" + cfg.ASR.Model
+	}
+	llmCap := llm.ActiveCap()
+	if llmCap == "" {
+		llmCap = string(llmDialect) + "/" + cfg.LLM.Model
+	}
+	ttsCap := cfg.TTS.Provider + "/" + cfg.TTS.Model
 	if ac, ok := tts.(interface{ ActiveCap() string }); ok {
 		if liveCap := ac.ActiveCap(); liveCap != "" {
 			ttsCap = liveCap
@@ -131,8 +139,8 @@ func run() error {
 		Endpoint: cfg.EndpointStrategy(),
 		BargeIn:  arbiter.BargeTwoStage,
 		Intent:   "direct_llm",
-		ASR:      asrProvider + "/" + cfg.ASR.Model,
-		LLM:      string(llm.Dialect()) + "/" + cfg.LLM.Model,
+		ASR:      asrCap,
+		LLM:      llmCap,
 		TTS:      ttsCap,
 	}
 
@@ -151,12 +159,21 @@ func run() error {
 
 	prom := telemetry.NewPromRegistry()
 
+	var fallbackASRFn func(context.Context, string) (live.ASR, error)
+	if asrDialer.HasFallback() {
+		fallbackASRFn = func(ctx context.Context, lang string) (live.ASR, error) {
+			return asrDialer.DialFallback(ctx, lang)
+		}
+	}
+
 	srv, err := live.New(live.Config{
-		Experiment:              exp,
-		System:                  cfg.Session.SystemPrompt,
-		DefaultLanguage:         cfg.Session.DefaultLanguage,
-		NewASRWithLang:          newASRFactory(cfg.ASR),
-		NewFallbackASRWithLang:  newFallbackASRFactory(cfg.ASR),
+		Experiment:      exp,
+		System:          cfg.Session.SystemPrompt,
+		DefaultLanguage: cfg.Session.DefaultLanguage,
+		NewASRWithLang: func(ctx context.Context, lang string) (live.ASR, error) {
+			return asrDialer.Dial(ctx, lang)
+		},
+		NewFallbackASRWithLang:  fallbackASRFn,
 		LLM:                     llm,
 		TTS:                     tts,
 		NewVADModel:             cfg.NewVADModel,
@@ -203,11 +220,11 @@ func run() error {
 	}
 	defer rtcSrv.Close()
 
-	return serveHTTP(ctx, cfg, srv, rtcSrv, prom, log, caps, llm.Dialect())
+	return serveHTTP(ctx, cfg, srv, rtcSrv, prom, log, caps, llmDialect)
 }
 
-func initProviders(ctx context.Context, cfg config.Config, log *slog.Logger) (*openai.LLM, ttsreg.Synth, error) {
-	llm, err := openai.New(openai.Config{
+func initProviders(ctx context.Context, cfg config.Config, log *slog.Logger) (*provider.FallbackLLM, openai.Dialect, ttsreg.Synth, error) {
+	primaryLLM, err := openai.New(openai.Config{
 		APIKey:           string(cfg.LLM.APIKey),
 		Model:            cfg.LLM.Model,
 		BaseURL:          cfg.LLM.BaseURL,
@@ -220,11 +237,51 @@ func initProviders(ctx context.Context, cfg config.Config, log *slog.Logger) (*o
 		},
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, "", nil, err
 	}
+	var (
+		fbLLM     provider.LLM
+		fbLLMName string
+		fbLLMCap  string
+	)
+	if fbModel := strings.TrimSpace(cfg.LLM.FallbackModel); fbModel != "" {
+		fbKey := string(cfg.LLM.FallbackAPIKey)
+		if fbKey == "" {
+			fbKey = string(cfg.LLM.APIKey)
+		}
+		fbBase := strings.TrimSpace(cfg.LLM.FallbackBaseURL)
+		if fbBase == "" {
+			fbBase = cfg.LLM.BaseURL
+		}
+		fbProv := strings.TrimSpace(cfg.LLM.FallbackProvider)
+		if fbProv == "" {
+			fbProv = cfg.LLM.Provider
+		}
+		if secondary, fbErr := openai.New(openai.Config{
+			APIKey:           fbKey,
+			Model:            fbModel,
+			BaseURL:          fbBase,
+			Provider:         fbProv,
+			EnableThinking:   cfg.LLM.EnableThinking,
+			AllowCompression: cfg.LLM.AllowCompression,
+			OnTiming: func(t openai.Timing) {
+				logLLMTiming(ctx, log, t)
+			},
+		}); fbErr != nil {
+			log.LogAttrs(ctx, slog.LevelWarn, "llm_fallback_init_failed",
+				slog.String("model", fbModel), slog.String("err", fbErr.Error()))
+		} else {
+			fbLLM = secondary
+			fbLLMName = string(secondary.Dialect())
+			fbLLMCap = secondary.ActiveCap()
+		}
+	}
+	llm := provider.NewFallbackLLM(string(primaryLLM.Dialect()), primaryLLM, fbLLMName, fbLLM, log).
+		WithCaps(primaryLLM.ActiveCap(), fbLLMCap)
+
 	spec, ok := ttsreg.Lookup(cfg.TTS.Provider)
 	if !ok {
-		return nil, nil, fmt.Errorf("unknown TTS provider %q", cfg.TTS.Provider)
+		return nil, "", nil, fmt.Errorf("unknown TTS provider %q", cfg.TTS.Provider)
 	}
 	tts, err := spec.New(ttsreg.Params{
 		APIKey:           string(cfg.TTS.APIKey),
@@ -233,9 +290,10 @@ func initProviders(ctx context.Context, cfg config.Config, log *slog.Logger) (*o
 		Version:          cfg.TTS.Version,
 		URL:              cfg.TTS.URL,
 		MaxBufferDelayMs: cfg.TTS.MaxBufferDelayMs,
+		Log:              log,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, "", nil, err
 	}
 	if fbName := strings.TrimSpace(cfg.TTS.FallbackProvider); fbName != "" && cfg.TTS.FallbackAPIKey != "" {
 		if fbSpec, fbOK := ttsreg.Lookup(fbName); fbOK {
@@ -244,6 +302,7 @@ func initProviders(ctx context.Context, cfg config.Config, log *slog.Logger) (*o
 				VoiceID: cfg.TTS.FallbackVoiceID,
 				Model:   cfg.TTS.FallbackModel,
 				URL:     cfg.TTS.FallbackURL,
+				Log:     log,
 			})
 			if fbErr != nil {
 				log.LogAttrs(ctx, slog.LevelWarn, "tts_fallback_init_failed",
@@ -254,10 +313,23 @@ func initProviders(ctx context.Context, cfg config.Config, log *slog.Logger) (*o
 			}
 		}
 	}
-	return llm, tts, nil
+	return llm, primaryLLM.Dialect(), tts, nil
 }
 
-func warmProvidersAtStartup(ctx context.Context, llm *openai.LLM, tts ttsreg.Synth, log *slog.Logger) {
+func parseWarmLanguages(spec string) []string {
+	parts := strings.Split(spec, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		l := strings.ToLower(strings.TrimSpace(p))
+		if l == "" || l == "multi" || l == "auto" {
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+func warmProvidersAtStartup(ctx context.Context, llm *provider.FallbackLLM, tts ttsreg.Synth, langs []string, log *slog.Logger) {
 	wctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
@@ -274,6 +346,14 @@ func warmProvidersAtStartup(ctx context.Context, llm *openai.LLM, tts ttsreg.Syn
 	}()
 	go func() {
 		defer wg.Done()
+		if len(langs) > 0 {
+			if wl, ok := tts.(interface {
+				WarmLanguages(context.Context, []string) error
+			}); ok {
+				ttsErr = wl.WarmLanguages(wctx, langs)
+				return
+			}
+		}
 		if w, ok := tts.(interface{ Warm(context.Context) error }); ok {
 			ttsErr = w.Warm(wctx)
 		}
@@ -284,6 +364,9 @@ func warmProvidersAtStartup(ctx context.Context, llm *openai.LLM, tts ttsreg.Syn
 		slog.Bool("llm_ok", llmErr == nil),
 		slog.Bool("tts_ok", ttsErr == nil),
 		slog.Int64("elapsed_ms", time.Since(start).Milliseconds()),
+	}
+	if ac := llm.ActiveCap(); ac != "" {
+		attrs = append(attrs, slog.String("active_llm_cap", ac))
 	}
 	if ac, ok := tts.(interface{ ActiveCap() string }); ok {
 		attrs = append(attrs, slog.String("active_tts_cap", ac.ActiveCap()))
@@ -301,40 +384,44 @@ func warmProvidersAtStartup(ctx context.Context, llm *openai.LLM, tts ttsreg.Syn
 	log.LogAttrs(ctx, lvl, "providers_warmed", attrs...)
 }
 
-func newASRFactory(asrCfg config.ASRConfig) func(context.Context, string) (live.ASR, error) {
-	spec, ok := asrreg.Lookup(asrCfg.Provider)
-	return func(ctx context.Context, lang string) (live.ASR, error) {
-		if !ok {
+func newASRFallbackDialer(asrCfg config.ASRConfig, log *slog.Logger) *asrreg.FallbackDialer {
+	primarySpec, primaryOK := asrreg.Lookup(asrCfg.Provider)
+	primaryFn := func(ctx context.Context, lang string) (asrreg.Stream, error) {
+		if !primaryOK {
 			return nil, fmt.Errorf("unknown ASR provider %q", asrCfg.Provider)
 		}
-		return spec.Dial(ctx, asrreg.Params{APIKey: string(asrCfg.APIKey), Model: asrCfg.Model, Language: lang, URL: asrCfg.URL})
+		return primarySpec.Dial(ctx, asrreg.Params{APIKey: string(asrCfg.APIKey), Model: asrCfg.Model, Language: lang, URL: asrCfg.URL})
 	}
-}
-
-func newFallbackASRFactory(asrCfg config.ASRConfig) func(context.Context, string) (live.ASR, error) {
-	prov := strings.TrimSpace(asrCfg.FallbackProvider)
-	if prov == "" {
-		return nil
+	var (
+		fbFn   asrreg.DialFunc
+		fbName string
+		fbCap  string
+	)
+	if prov := strings.TrimSpace(asrCfg.FallbackProvider); prov != "" {
+		if fbSpec, fbOK := asrreg.Lookup(prov); fbOK {
+			apiKey := string(asrCfg.FallbackAPIKey)
+			if apiKey == "" {
+				apiKey = strings.TrimSpace(os.Getenv(fbSpec.EnvPrefix() + "_API_KEY"))
+			}
+			if apiKey != "" {
+				model := strings.TrimSpace(asrCfg.FallbackModel)
+				if model == "" {
+					model = fbSpec.DefaultModel
+				}
+				u := strings.TrimSpace(asrCfg.FallbackURL)
+				if u == "" {
+					u = fbSpec.DefaultURL
+				}
+				fbName = fbSpec.Name
+				fbCap = fbSpec.Name + "/" + model
+				fbFn = func(ctx context.Context, lang string) (asrreg.Stream, error) {
+					return fbSpec.Dial(ctx, asrreg.Params{APIKey: apiKey, Model: model, Language: lang, URL: u})
+				}
+			}
+		}
 	}
-	spec, ok := asrreg.Lookup(prov)
-	if !ok {
-		return nil
-	}
-	apiKey := string(asrCfg.FallbackAPIKey)
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(os.Getenv(spec.EnvPrefix() + "_API_KEY"))
-	}
-	model := strings.TrimSpace(asrCfg.FallbackModel)
-	if model == "" {
-		model = spec.DefaultModel
-	}
-	url := strings.TrimSpace(asrCfg.FallbackURL)
-	if url == "" {
-		url = spec.DefaultURL
-	}
-	return func(ctx context.Context, lang string) (live.ASR, error) {
-		return spec.Dial(ctx, asrreg.Params{APIKey: apiKey, Model: model, Language: lang, URL: url})
-	}
+	return asrreg.NewFallbackDialer(asrCfg.Provider, primaryFn, fbName, fbFn, log).
+		WithCaps(asrCfg.Provider+"/"+asrCfg.Model, fbCap)
 }
 
 func logLLMTiming(ctx context.Context, log *slog.Logger, t openai.Timing) {
@@ -351,8 +438,12 @@ func logLLMTiming(ctx context.Context, log *slog.Logger, t openai.Timing) {
 			lvl = slog.LevelError
 		}
 	}
+	callID := t.Tags.CallUUID
+	if callID == "" {
+		callID = strconv.FormatUint(uint64(t.Tags.Session), 10)
+	}
 	attrs := []slog.Attr{
-		slog.Int64("call_id", int64(t.Tags.Session)),
+		slog.String("call_id", callID),
 		slog.Uint64("turn", t.Tags.TurnID),
 		slog.Uint64("gen", t.Tags.GenID),
 	}
@@ -461,14 +552,20 @@ func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, rtcSrv 
 }
 
 func logListening(ctx context.Context, log *slog.Logger, cfg config.Config, rtcSrv *rtc.Server, caps session.Capabilities, dialect openai.Dialect) {
+	activeTTSModel := cfg.TTS.Model
+	if _, m, ok := strings.Cut(caps.TTS, "/"); ok && m != "" {
+		activeTTSModel = m
+	}
 	attrs := []slog.Attr{
 		slog.String("addr", cfg.Server.Addr),
 		slog.Int("webrtc_port", cfg.WebRTC.Port),
 		slog.String("webrtc_codec", rtcSrv.CodecMimeType()),
 		slog.String("language", cfg.Session.DefaultLanguage),
 		slog.String("asr_provider", cfg.ASR.Provider),
+		slog.String("asr_fallback_provider", cfg.ASR.FallbackProvider),
 		slog.String("tts_provider", cfg.TTS.Provider),
 		slog.String("tts_fallback_provider", cfg.TTS.FallbackProvider),
+		slog.String("llm_fallback_model", cfg.LLM.FallbackModel),
 		slog.String("vad_strategy", caps.VAD),
 		slog.String("endpoint_strategy", caps.Endpoint),
 		slog.String("barge_in_strategy", caps.BargeIn),
@@ -485,7 +582,8 @@ func logListening(ctx context.Context, log *slog.Logger, cfg config.Config, rtcS
 		slog.String("llm_dialect", string(dialect)),
 		slog.String("llm_model", cfg.LLM.Model),
 		slog.String("asr_model", cfg.ASR.Model),
-		slog.String("tts_model", cfg.TTS.Model),
+		slog.String("tts_model", activeTTSModel),
+		slog.String("tts_primary_model", cfg.TTS.Model),
 		slog.String("infer_socket", cfg.Inference.SocketPath),
 		slog.String("config_hash", cfg.ExperimentConfig().Hash()),
 		slog.Float64("responsiveness", cfg.EffectiveResponsiveness()),

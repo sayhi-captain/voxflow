@@ -7,6 +7,7 @@ import (
 
 	"github.com/sayhi-captain/voxflow/internal/arbiter"
 	"github.com/sayhi-captain/voxflow/internal/audio"
+	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/experiment"
 	"github.com/sayhi-captain/voxflow/internal/provider"
 	"github.com/sayhi-captain/voxflow/internal/state"
@@ -20,7 +21,7 @@ func (s *Session) pHi() float64 {
 	return experiment.Default().Endpoint.PHi
 }
 
-// maxTurnPredictorSamples caps raw audio sent to PredictTurn at 8 s (proto/inference.proto).
+// maxTurnPredictorSamples caps raw audio sent to PredictTurn at 8 s.
 const maxTurnPredictorSamples = 8 * audio.SampleRate
 
 // asrFinalGraceSamples is the maximum extra time (450 ms) we hold a
@@ -58,9 +59,10 @@ func (s *Session) preparePredictionLocked() (turnPredDispatch, bool) {
 	s.cancelPredictionLocked()
 	s.predSeq++
 	seq := s.predSeq
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(s.ctx)
 	s.predCancel = cancel
 	s.predInFlight = true
+	s.predDispatchedAt = s.now()
 	turn := s.id.Turn()
 	userText := s.peekUserTextLocked()
 	textUnfinalized := s.interim != ""
@@ -72,13 +74,15 @@ func (s *Session) preparePredictionLocked() (turnPredDispatch, bool) {
 	// If the user resumed speaking after an earlier clause and streaming ASR
 	// has not delivered any new words for the new speech segment yet, evaluate
 	// audio-only so stale pre-resume text cannot override low acoustic EOU.
-	if s.hasStalePreResumeTextLocked() {
+	staleMasked := s.hasStalePreResumeTextLocked()
+	if staleMasked {
 		userText = ""
 		asrConf = 0
 		textUnfinalized = false
 	}
 	s.lastPredText = userText
 	s.lastPredUnfinalized = textUnfinalized
+	s.lastPredStaleMasked = staleMasked
 	req := provider.TurnRequest{
 		Tags:            state.Tags{Session: s.d.ID, TurnID: turn},
 		AgentText:       s.lastAgentText,
@@ -109,9 +113,10 @@ func (s *Session) prepareTextReevalLocked(cachedAudioProb float64) (turnPredDisp
 	}
 	s.predSeq++
 	seq := s.predSeq
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(s.ctx)
 	s.predCancel = cancel
 	s.predInFlight = true
+	s.predDispatchedAt = s.now()
 	s.predPendingTextReeval = false
 	s.hasPauseAudioProb = true
 	s.pauseAudioProb = cachedAudioProb
@@ -120,6 +125,7 @@ func (s *Session) prepareTextReevalLocked(cachedAudioProb float64) (turnPredDisp
 	s.lastPredText = userText
 	textUnfinalized := s.interim != ""
 	s.lastPredUnfinalized = textUnfinalized
+	s.lastPredStaleMasked = false
 	asrConf := s.lastASRConfidence
 	if textUnfinalized {
 		asrConf = 0
@@ -205,6 +211,7 @@ func (s *Session) Tick() {
 		}
 	}
 	asr := s.d.ASR
+	sctx := s.ctx
 	s.mu.Unlock()
 
 	// ASR.Finalize, async TurnPredictor, BackchannelClassifier, and prefetch flush run outside the lock.
@@ -213,7 +220,7 @@ func (s *Session) Tick() {
 	}
 	if finalize {
 		if asr != nil {
-			_ = asr.Finalize(context.Background())
+			_ = asr.Finalize(sctx)
 		}
 		if hasPred {
 			s.dispatchPrediction(predDisp)
@@ -299,6 +306,11 @@ func (s *Session) onTurnPrediction(turnID, seq uint64, res provider.TurnResult) 
 	if res.QueueMs > 0 {
 		payload["queue_ms"] = res.QueueMs
 	}
+	if s.predDispatchedAt > 0 && now >= s.predDispatchedAt {
+		if rttMs := round1(clock.SamplesToMs(now - s.predDispatchedAt)); rttMs > 0 {
+			payload["uds_rtt_ms"] = rttMs
+		}
+	}
 	sig, ok := s.policySignalsLocked()
 	attachPolicySignals(payload, sig, ok)
 	s.emit(telemetry.TurnEvaluated, now, 0, float64(res.InferMs), payload)
@@ -319,6 +331,15 @@ func (s *Session) onTurnPrediction(turnID, seq uint64, res provider.TurnResult) 
 		}
 		if s.lastPredText != "" {
 			attrs = append(attrs, slog.String("user_text", s.lastPredText))
+		}
+		if s.lastPredUnfinalized {
+			attrs = append(attrs, slog.Bool("text_unfinalized", true))
+		}
+		if s.lastPredStaleMasked {
+			attrs = append(attrs, slog.Bool("stale_text_masked", true))
+		}
+		if langTag := s.effectiveLanguageLocked(); langTag != "" {
+			attrs = append(attrs, slog.String("lang", langTag))
 		}
 		if res.ModelVersion != "" {
 			attrs = append(attrs, slog.String("model_version", res.ModelVersion))

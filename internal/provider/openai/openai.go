@@ -135,6 +135,9 @@ func defaultHTTPClient() *http.Client {
 // Dialect returns the resolved upstream protocol dialect.
 func (l *LLM) Dialect() Dialect { return l.thinking.Dialect() }
 
+// ActiveCap reports the LLM dialect/model capability identifier.
+func (l *LLM) ActiveCap() string { return string(l.Dialect()) + "/" + l.cfg.Model }
+
 type chatTool struct {
 	Type     string           `json:"type"`
 	Function chatToolFunction `json:"function"`

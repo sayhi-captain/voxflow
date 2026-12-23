@@ -77,9 +77,6 @@ func NewSessionAdapter(baseWMaxMs, baseDLongMs int, baseBCThreshold float64) *Se
 // WMaxMs returns the current adapted maximum silence window in milliseconds.
 func (a *SessionAdapter) WMaxMs() int { return a.curWMaxMs }
 
-// BargeParams returns the current adapted (DLongMs, BCThreshold).
-func (a *SessionAdapter) BargeParams() (int, float64) { return a.curDLongMs, a.curBCThreshold }
-
 // OnSpeechResumed records an intra-turn pause where the user resumed speaking
 // before commit. Long thinking pauses expand WMaxMs so mid-sentence hesitations
 // are not prematurely cut off.

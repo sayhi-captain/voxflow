@@ -48,16 +48,6 @@ type LexicalConfig struct {
 	HesitationMaxWords int
 }
 
-// DefaultHesitationWords returns nil by default so core endpointing stays free
-// of hardcoded language word lists. Callers may supply custom domain/language
-// lists via LexicalConfig.
-func DefaultHesitationWords() []string { return nil }
-
-// DefaultTerminalPhrases returns nil by default so core endpointing stays free
-// of hardcoded language word lists. Callers may supply custom domain/language
-// lists via LexicalConfig.
-func DefaultTerminalPhrases() []string { return nil }
-
 // LexicalClassifier classifies turns using configurable local hesitation and
 // terminal phrase lists, with CJK-aware tokenization for Chinese utterances
 // that contain no whitespace between words.
@@ -87,7 +77,7 @@ func NewLexicalClassifier(cfg LexicalConfig) *LexicalClassifier {
 		if n := normalizeText(w); n != "" {
 			if _, seen := hes[n]; !seen {
 				hes[n] = struct{}{}
-				if containsCompactScript(n) {
+				if lang.ContainsCompactScript(n) {
 					cjkHes = append(cjkHes, n)
 				}
 			}
@@ -112,14 +102,6 @@ func NewLexicalClassifier(cfg LexicalConfig) *LexicalClassifier {
 	}
 }
 
-func isCompactScript(r rune) bool { return lang.IsCompactScript(r) }
-
-func containsCompactScript(s string) bool { return lang.ContainsCompactScript(s) }
-
-func isCJK(r rune) bool { return isCompactScript(r) }
-
-func containsCJK(s string) bool { return containsCompactScript(s) }
-
 // Classify implements TurnClassifier.
 func (c *LexicalClassifier) Classify(text string) (TurnKind, float64) {
 	trimmed := strings.TrimSpace(text)
@@ -131,7 +113,7 @@ func (c *LexicalClassifier) Classify(text string) (TurnKind, float64) {
 		return TurnTerminal, 1.0
 	}
 	for _, suf := range c.farewells {
-		if containsCJK(suf) {
+		if lang.ContainsCompactScript(suf) {
 			if strings.HasSuffix(norm, suf) {
 				return TurnTerminal, 0.9
 			}
@@ -168,7 +150,7 @@ func (c *LexicalClassifier) isHesitationUtterance(norm string) bool {
 			}
 			continue
 		}
-		if !containsCJK(f) {
+		if !lang.ContainsCompactScript(f) {
 			return false
 		}
 		n, ok := c.countMixedFieldHesitation(f)
@@ -191,9 +173,9 @@ func (c *LexicalClassifier) countMixedFieldHesitation(field string) (int, bool) 
 	total := 0
 	i := 0
 	for i < len(runes) {
-		cjkRun := isCJK(runes[i])
+		cjkRun := lang.IsCompactScript(runes[i])
 		j := i + 1
-		for j < len(runes) && isCJK(runes[j]) == cjkRun {
+		for j < len(runes) && lang.IsCompactScript(runes[j]) == cjkRun {
 			j++
 		}
 		seg := string(runes[i:j])

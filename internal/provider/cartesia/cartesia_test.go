@@ -143,7 +143,7 @@ func TestStreamingContextAndAudio(t *testing.T) {
 			t.Fatalf("req %d changed context", i)
 		}
 		of := r["output_format"].(map[string]any)
-		if r["model_id"] != "sonic-3" || r["voice"] != "voice-1" ||
+		if r["model_id"] != DefaultModel || r["voice"] != "voice-1" ||
 			of["container"] != "raw" || of["encoding"] != "pcm_s16le" || of["sample_rate"] != float64(16000) {
 			t.Fatalf("req %d fields: %v", i, r)
 		}
@@ -377,7 +377,7 @@ func TestChunkBoundaryInsideASampleDoesNotShiftAudio(t *testing.T) {
 }
 
 func TestMaxBufferDelayMsWireEncoding(t *testing.T) {
-	// Zero value must omit max_buffer_delay_ms from wire JSON.
+	// nil must omit max_buffer_delay_ms from wire JSON.
 	f1 := &fakeSrv{}
 	tts1, done1 := newTTS(t, f1)
 	defer done1()
@@ -399,11 +399,49 @@ func TestMaxBufferDelayMsWireEncoding(t *testing.T) {
 	f1.mu.Lock()
 	if _, exists := f1.reqs[0]["max_buffer_delay_ms"]; exists {
 		f1.mu.Unlock()
-		t.Fatalf("max_buffer_delay_ms should be omitted when 0, got %v", f1.reqs[0])
+		t.Fatalf("max_buffer_delay_ms should be omitted when nil, got %v", f1.reqs[0])
 	}
 	f1.mu.Unlock()
 
+	// Explicit 0 must be encoded as max_buffer_delay_ms: 0 (disables server buffering).
+	zero := 0
+	f0 := &fakeSrv{}
+	srv0 := httptest.NewServer(http.HandlerFunc(f0.handler))
+	defer srv0.Close()
+	tts0, err := New(Config{
+		APIKey:           "ck",
+		VoiceID:          "voice-1",
+		URL:              "ws" + strings.TrimPrefix(srv0.URL, "http"),
+		MaxBufferDelayMs: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tts0.Close()
+	fin0 := make(chan struct{})
+	in0, err := tts0.Open(context.Background(), provider.TTSRequest{}, func(a provider.TTSAudio) {
+		if a.Final {
+			close(fin0)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = in0.Push("hello", true)
+	select {
+	case <-fin0:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for explicit 0 max_buffer_delay_ms")
+	}
+	f0.mu.Lock()
+	val0, exists0 := f0.reqs[0]["max_buffer_delay_ms"]
+	f0.mu.Unlock()
+	if !exists0 || val0 != float64(0) {
+		t.Fatalf("explicit 0 max_buffer_delay_ms = (%v, %v), want (0, true)", val0, exists0)
+	}
+
 	// Positive value must be encoded as max_buffer_delay_ms.
+	delay := 150
 	f2 := &fakeSrv{}
 	srv := httptest.NewServer(http.HandlerFunc(f2.handler))
 	defer srv.Close()
@@ -411,7 +449,7 @@ func TestMaxBufferDelayMsWireEncoding(t *testing.T) {
 		APIKey:           "ck",
 		VoiceID:          "voice-1",
 		URL:              "ws" + strings.TrimPrefix(srv.URL, "http"),
-		MaxBufferDelayMs: 150,
+		MaxBufferDelayMs: &delay,
 	})
 	if err != nil {
 		t.Fatal(err)

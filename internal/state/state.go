@@ -9,9 +9,10 @@ import (
 
 // Tags scope every async message (design 6.1).
 type Tags struct {
-	Session uint32
-	TurnID  uint64 // user side
-	GenID   uint64 // agent side
+	Session  uint32
+	CallUUID string
+	TurnID   uint64 // user side
+	GenID    uint64 // agent side
 }
 
 type State uint8

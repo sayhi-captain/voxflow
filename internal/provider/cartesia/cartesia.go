@@ -42,21 +42,22 @@ const (
 type Config struct {
 	APIKey           string
 	VoiceID          string
-	Model            string // default "sonic-3"
+	Model            string // default "sonic-3.6"
 	Version          string // default DefaultVersion
 	URL              string // default DefaultURL (override in tests)
-	MaxBufferDelayMs int    // optional low-latency buffering cap in ms (0 omits)
+	MaxBufferDelayMs *int   // optional low-latency buffering cap in ms (nil omits; explicit 0 disables server buffering)
 }
 
 // TTS is a Cartesia streaming synthesizer. Safe for concurrent use.
 type TTS struct {
 	cfg Config
 
-	mu    sync.Mutex
-	conn  *ws.Conn
-	gen   uint64 // connection generation, so a stale reader cannot clobber a new conn
-	ctxs  map[string]*genCtx
-	dialM sync.Mutex // serializes dialing
+	mu          sync.Mutex
+	conn        *ws.Conn
+	gen         uint64 // connection generation, so a stale reader cannot clobber a new conn
+	ctxs        map[string]*genCtx
+	activeModel string
+	dialM       sync.Mutex // serializes dialing
 }
 
 var _ provider.StreamingTTS = (*TTS)(nil)
@@ -70,7 +71,7 @@ func New(cfg Config) (*TTS, error) {
 		return nil, errors.New("cartesia: VoiceID is required (set CARTESIA_VOICE_ID)")
 	}
 	if cfg.Model == "" {
-		cfg.Model = "sonic-3"
+		cfg.Model = DefaultModel
 	}
 	if cfg.Version == "" {
 		cfg.Version = DefaultVersion
@@ -81,8 +82,29 @@ func New(cfg Config) (*TTS, error) {
 	return &TTS{cfg: cfg, ctxs: make(map[string]*genCtx)}, nil
 }
 
+// ResolveModel selects the lowest-cost Cartesia model supporting reqLang,
+// honoring cfg.Model when it already covers the requested language.
+func (t *TTS) ResolveModel(reqLang string) string {
+	if _, model, ok := provider.SelectModel(TTSModels, reqLang, t.cfg.Model); ok && model != "" {
+		return model
+	}
+	return t.cfg.Model
+}
+
+// ActiveCap returns "cartesia/<model>" for the most recently resolved model.
+func (t *TTS) ActiveCap() string {
+	t.mu.Lock()
+	m := t.activeModel
+	t.mu.Unlock()
+	if m == "" {
+		m = t.cfg.Model
+	}
+	return "cartesia/" + m
+}
+
 type genCtx struct {
 	id    string
+	model string
 	lang  string // ISO 639-1 language code for Cartesia (empty when omitted)
 	t     *TTS
 	sink  func(provider.TTSAudio)
@@ -106,7 +128,7 @@ type genRequest struct {
 	ContextID        string       `json:"context_id"`
 	Continue         bool         `json:"continue"`
 	AddTimestamps    bool         `json:"add_timestamps,omitempty"`
-	MaxBufferDelayMs int          `json:"max_buffer_delay_ms,omitempty"`
+	MaxBufferDelayMs *int         `json:"max_buffer_delay_ms,omitempty"`
 }
 
 // cartesiaLanguage maps a BCP-47 tag (e.g. "zh-CN", "en-US") to Cartesia's
@@ -189,8 +211,10 @@ func (t *TTS) Open(ctx context.Context, req provider.TTSRequest, sink func(provi
 	if err != nil {
 		return nil, err
 	}
-	g := &genCtx{id: newContextID(), lang: cartesiaLanguage(req.Language), t: t, sink: sink, first: true}
+	model := t.ResolveModel(req.Language)
+	g := &genCtx{id: newContextID(), model: model, lang: cartesiaLanguage(req.Language), t: t, sink: sink, first: true}
 	t.mu.Lock()
+	t.activeModel = model
 	t.ctxs[g.id] = g
 	t.mu.Unlock()
 
@@ -227,7 +251,7 @@ func (in *input) Push(text string, last bool) error {
 		text += " "
 	}
 	b, err := json.Marshal(genRequest{
-		ModelID: in.g.t.cfg.Model, Transcript: text, Voice: in.g.t.cfg.VoiceID,
+		ModelID: in.g.model, Transcript: text, Voice: in.g.t.cfg.VoiceID,
 		Language:         in.g.lang,
 		OutputFormat:     outputFormat{Container: "raw", Encoding: "pcm_s16le", SampleRate: clock.SampleRate},
 		ContextID:        in.g.id,
@@ -313,8 +337,19 @@ func (t *TTS) readLoop(conn *ws.Conn, gen uint64) {
 		case "done":
 			t.deliver(g, provider.TTSAudio{Final: true}, true)
 		case "error":
-			t.deliver(g, provider.TTSAudio{Final: true,
-				Err: fmt.Errorf("cartesia: %d %s: %s", m.StatusCode, m.Title, m.Message)}, true)
+			var err error
+			if m.StatusCode > 0 {
+				msg := m.Message
+				if m.Title != "" && msg != "" {
+					msg = m.Title + ": " + msg
+				} else if m.Title != "" {
+					msg = m.Title
+				}
+				err = &provider.HTTPStatusError{Provider: "cartesia", StatusCode: m.StatusCode, Message: msg}
+			} else {
+				err = fmt.Errorf("cartesia: %s: %s", m.Title, m.Message)
+			}
+			t.deliver(g, provider.TTSAudio{Final: true, Err: err}, true)
 		}
 	}
 	// Connection lost: fail every live context and force a redial next time.

@@ -67,7 +67,7 @@ func (s *Session) buildLLMRequestLocked(turn, gen uint64, userText string, appen
 		sys += "Preferred language (BCP-47): " + strings.TrimSpace(s.lang) + ". Reply in this language unless the user speaks another language."
 	}
 	req := provider.LLMRequest{
-		Tags:     state.Tags{Session: s.d.ID, TurnID: turn, GenID: gen},
+		Tags:     state.Tags{Session: s.d.ID, CallUUID: s.d.CallUUID, TurnID: turn, GenID: gen},
 		UserText: userText,
 		System:   sys,
 		History:  h,

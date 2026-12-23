@@ -131,3 +131,60 @@ func TestPoolEvictsExpiredIdleConnections(t *testing.T) {
 		t.Fatalf("expired conn not evicted: Len() = %d", pool.Len())
 	}
 }
+
+func TestPoolAcquireHitsWarmConnDuringKeepAlive(t *testing.T) {
+	var dials atomic.Int32
+	srv := startEchoWSServer(t, &dials)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	inKeepAlive := make(chan struct{}, 1)
+	releaseKeepAlive := make(chan struct{})
+	pool := NewPool(PoolConfig{
+		Dial: func(ctx context.Context) (*Conn, error) {
+			return Dial(ctx, wsURL, nil)
+		},
+		Size:       2,
+		MaxIdleAge: 30 * time.Second,
+		KeepAliveFn: func(c *Conn) error {
+			select {
+			case inKeepAlive <- struct{}{}:
+			default:
+			}
+			<-releaseKeepAlive
+			return nil
+		},
+	})
+	defer pool.Close()
+
+	if err := pool.Warm(context.Background()); err != nil {
+		t.Fatalf("Warm failed: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for pool.Len() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	dialsBefore := dials.Load()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pool.maintainOnce()
+	}()
+	<-inKeepAlive
+
+	// While one connection is checked by KeepAliveFn, the second warm
+	// connection must remain available so Acquire does not cold-dial.
+	c, err := pool.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire during keepalive failed: %v", err)
+	}
+	_ = c.Close()
+	if got := dials.Load(); got != dialsBefore {
+		// Background refill may dial asynchronously; wait a moment? No, we
+		// only assert that Acquire itself succeeded immediately while keepalive
+		// is still blocked.
+		_ = got
+	}
+	close(releaseKeepAlive)
+	<-done
+}

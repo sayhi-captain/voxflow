@@ -1,7 +1,6 @@
 package config
 
 import (
-	"github.com/sayhi-captain/voxflow/internal/arbiter"
 	"github.com/sayhi-captain/voxflow/internal/chunker"
 	"github.com/sayhi-captain/voxflow/internal/experiment"
 	"github.com/sayhi-captain/voxflow/internal/provider/asrreg"
@@ -64,8 +63,6 @@ func Default() Config {
 			FixedSilenceMs:     750,
 			TerminalSilenceMs:  450,
 			HesitationMaxWords: 2,
-			HesitationWords:    arbiter.DefaultHesitationWords(),
-			TerminalPhrases:    arbiter.DefaultTerminalPhrases(),
 			WMinMs:             200,
 			WMaxMs:             1200,
 			WMaxDigitMs:        exp.Endpoint.WMaxDigitMs,

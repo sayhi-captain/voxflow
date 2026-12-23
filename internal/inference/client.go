@@ -1,5 +1,5 @@
 // Package inference implements the Go client for the out-of-process inference
-// worker (proto/inference.proto, served over unix:///run/voice/infer.sock).
+// worker (served over unix:///run/voice/infer.sock or TCP).
 //
 // It uses HTTP/1.1 + JSON over a Unix domain socket (or TCP host:port) with
 // zero third-party Go dependencies, mirroring the PredictTurn / ListModels /
@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/provider"
@@ -52,7 +53,7 @@ type Config struct {
 type Client struct {
 	scheme       string
 	host         string
-	timeout      time.Duration
+	timeoutNs    atomic.Int64
 	model        string
 	modelVersion string
 	experimentID string
@@ -123,15 +124,16 @@ func NewClient(cfg Config) (*Client, error) {
 		}
 	}
 
-	return &Client{
+	c := &Client{
 		scheme:       scheme,
 		host:         host,
-		timeout:      timeout,
 		model:        cfg.Model,
 		modelVersion: cfg.ModelVersion,
 		experimentID: cfg.ExperimentID,
 		http:         hc,
-	}, nil
+	}
+	c.timeoutNs.Store(int64(timeout))
+	return c, nil
 }
 
 func (c *Client) endpoint(path string) string {
@@ -208,26 +210,26 @@ type HealthStatus struct {
 }
 
 // Timeout returns the active PredictTurn deadline budget.
-func (c *Client) Timeout() time.Duration { return c.timeout }
+func (c *Client) Timeout() time.Duration { return time.Duration(c.timeoutNs.Load()) }
 
 // CalibrateTimeout queries GET /healthz on the worker and adapts the client's
 // PredictTurn deadline budget from the measured startup warmup latency
-// (clamped to [650ms, 1500ms]). Safe to call at startup before serving calls.
+// (clamped to [650ms, 1500ms]). Safe for concurrent calls.
 func (c *Client) CalibrateTimeout(ctx context.Context) (time.Duration, HealthStatus, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, c.endpoint("/healthz"), nil)
 	if err != nil {
-		return c.timeout, HealthStatus{}, err
+		return c.Timeout(), HealthStatus{}, err
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return c.timeout, HealthStatus{}, err
+		return c.Timeout(), HealthStatus{}, err
 	}
 	defer resp.Body.Close()
 	var h HealthStatus
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&h); err != nil {
-		return c.timeout, HealthStatus{}, err
+		return c.Timeout(), HealthStatus{}, err
 	}
 	if h.OK && h.WarmupMs > 0 {
 		auto := time.Duration(h.WarmupMs) * 4 * time.Millisecond
@@ -237,9 +239,9 @@ func (c *Client) CalibrateTimeout(ctx context.Context) (time.Duration, HealthSta
 		if auto > 1500*time.Millisecond {
 			auto = 1500 * time.Millisecond
 		}
-		c.timeout = auto
+		c.timeoutNs.Store(int64(auto))
 	}
-	return c.timeout, h, nil
+	return c.Timeout(), h, nil
 }
 
 // PredictTurn dispatches an asynchronous PredictTurn RPC to the worker and
@@ -268,7 +270,7 @@ func (c *Client) PredictTurn(ctx context.Context, req provider.TurnRequest, sink
 
 // PredictTurnSync executes one PredictTurn RPC synchronously with deadline enforcement.
 func (c *Client) PredictTurnSync(ctx context.Context, req provider.TurnRequest) provider.TurnResult {
-	deadline := c.timeout
+	deadline := c.Timeout()
 	if req.DeadlineMs > 0 {
 		deadline = time.Duration(req.DeadlineMs) * time.Millisecond
 	}
@@ -388,8 +390,8 @@ func (c *Client) ClassifyBackchannel(ctx context.Context, req provider.Backchann
 // with deadline enforcement (default 80 ms).
 func (c *Client) ClassifyBackchannelSync(ctx context.Context, req provider.BackchannelRequest) provider.BackchannelResult {
 	deadline := DefaultBackchannelTimeout
-	if c.timeout > 0 && c.timeout < deadline {
-		deadline = c.timeout
+	if t := c.Timeout(); t > 0 && t < deadline {
+		deadline = t
 	}
 	if req.DeadlineMs > 0 {
 		deadline = time.Duration(req.DeadlineMs) * time.Millisecond
@@ -454,7 +456,7 @@ func (c *Client) ClassifyBackchannelSync(ctx context.Context, req provider.Backc
 
 // Health calls GET /healthz on the worker.
 func (c *Client) Health(ctx context.Context) (HealthStatus, error) {
-	rctx, cancel := context.WithTimeout(ctx, c.timeout)
+	rctx, cancel := context.WithTimeout(ctx, c.Timeout())
 	defer cancel()
 	req, err := http.NewRequestWithContext(rctx, http.MethodGet, c.endpoint("/healthz"), nil)
 	if err != nil {
@@ -474,7 +476,7 @@ func (c *Client) Health(ctx context.Context) (HealthStatus, error) {
 
 // ListModels calls GET /v1/list_models on the worker.
 func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
-	rctx, cancel := context.WithTimeout(ctx, c.timeout)
+	rctx, cancel := context.WithTimeout(ctx, c.Timeout())
 	defer cancel()
 	req, err := http.NewRequestWithContext(rctx, http.MethodGet, c.endpoint("/v1/list_models"), nil)
 	if err != nil {

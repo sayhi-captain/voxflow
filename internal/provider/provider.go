@@ -10,10 +10,31 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/state"
 )
+
+// HTTPStatusError represents an upstream provider error carrying a structured
+// HTTP or protocol status code so callers (such as circuit breakers and
+// fallback wrappers) can classify auth/quota failures without fragile substring
+// matching on error messages.
+type HTTPStatusError struct {
+	Provider   string
+	StatusCode int
+	Message    string
+}
+
+func (e *HTTPStatusError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("%s: status %d: %s", e.Provider, e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("%s: status %d", e.Provider, e.StatusCode)
+}
+
+// HTTPStatus returns the numeric HTTP/protocol status code.
+func (e *HTTPStatusError) HTTPStatus() int { return e.StatusCode }
 
 // ASRResult is a partial or final transcript tagged with its pts range.
 type ASRResult struct {
@@ -180,7 +201,7 @@ type TurnPredictor interface {
 }
 
 // BackchannelRequest carries inputs for an asynchronous ClassifyBackchannel
-// RPC (proto/inference.proto) dispatched during InterruptPending arbitration.
+// RPC dispatched to the inference worker during InterruptPending arbitration.
 type BackchannelRequest struct {
 	Tags             state.Tags
 	Text             string    // current partial/final user transcript during overlap

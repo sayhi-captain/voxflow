@@ -144,11 +144,13 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
@@ -156,7 +158,15 @@ func init() {
 	RegisterSileroRunner(newONNXSileroRunner)
 }
 
-const maxSileroPoolSize = 4
+const (
+	maxSileroPoolSize        = 4
+	sileroPoolAcquireTimeout = 50 * time.Millisecond
+)
+
+// ErrSileroPoolTimeout is returned when all pooled ONNX Runtime sessions stay
+// busy past sileroPoolAcquireTimeout, letting SileroModel fall back to energy
+// VAD instead of stalling the call's ingest goroutine indefinitely.
+var ErrSileroPoolTimeout = errors.New("silero_onnx: session pool acquire timed out")
 
 // onnxSileroPool holds a bounded pool of independent ONNX Runtime sessions for
 // a given model path. Each session is checked out exclusively for the duration
@@ -243,6 +253,15 @@ func newONNXSileroRunner(modelPath string) (SileroRunner, error) {
 	return &onnxSileroRunner{pool: pool}, nil
 }
 
+func validateFiniteFloat32(name string, vals []float32) error {
+	for i, v := range vals {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return fmt.Errorf("silero_onnx: non-finite %s[%d]=%v", name, i, v)
+		}
+	}
+	return nil
+}
+
 func (r *onnxSileroRunner) RunStep(input []float32, state []float32) (float32, error) {
 	if len(input) != sileroInputSamples {
 		return 0, fmt.Errorf("silero_onnx: input len %d, want %d", len(input), sileroInputSamples)
@@ -250,11 +269,25 @@ func (r *onnxSileroRunner) RunStep(input []float32, state []float32) (float32, e
 	if len(state) != sileroStateLen {
 		return 0, fmt.Errorf("silero_onnx: state len %d, want %d", len(state), sileroStateLen)
 	}
+	if err := validateFiniteFloat32("input", input); err != nil {
+		return 0, err
+	}
 	if r.closed.Load() || r.pool == nil {
 		return 0, errors.New("silero_onnx: runner closed")
 	}
 
-	ctx := <-r.pool.slots
+	var ctx *C.voxflow_silero_ctx
+	select {
+	case ctx = <-r.pool.slots:
+	default:
+		timer := time.NewTimer(sileroPoolAcquireTimeout)
+		select {
+		case ctx = <-r.pool.slots:
+			timer.Stop()
+		case <-timer.C:
+			return 0, ErrSileroPoolTimeout
+		}
+	}
 	defer func() { r.pool.slots <- ctx }()
 
 	var prob C.float
@@ -269,7 +302,11 @@ func (r *onnxSileroRunner) RunStep(input []float32, state []float32) (float32, e
 		C.free(unsafe.Pointer(cErr))
 		return 0, fmt.Errorf("silero_onnx: run step: %s", msg)
 	}
-	return float32(prob), nil
+	out := float32(prob)
+	if math.IsNaN(float64(out)) || math.IsInf(float64(out), 0) {
+		return 0, fmt.Errorf("silero_onnx: non-finite output prob: %v", out)
+	}
+	return out, nil
 }
 
 func (r *onnxSileroRunner) Close() error {

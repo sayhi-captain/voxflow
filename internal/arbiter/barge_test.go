@@ -526,3 +526,103 @@ func TestBargeDoesNotResumeOnStaleBackchannelClassification(t *testing.T) {
 		t.Fatalf("expected EscapeMatcher BargeInterrupt, got %+v", dEsc)
 	}
 }
+
+func TestBargeDynamicallyTightensEchoGateAfterNoTextTimeoutAndRelaxesOnRealBarge(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	cfg.RequireTextForDLong = true
+	cfg.OnsetGateMs = 96
+	cfg.DVerifyMs = 450
+	cfg.DLongMs = 700
+	cfg.NoTextTimeoutMs = 1500
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate normal user speech peak (~ -18 dBFS, amplitude 4000) during Listening
+	// so the adaptive ceiling preserves headroom for genuine user speech.
+	userSpeech := make([]int16, 512)
+	for i := range userSpeech {
+		userSpeech[i] = 4000
+	}
+	for i := 0; i < 6; i++ {
+		b.OnMicBlock(userSpeech)
+	}
+
+	// Speaker bleed (~ -27 dBFS, amplitude 1460) penetrates AEC during agent playback.
+	bleed := make([]int16, 512)
+	for i := range bleed {
+		bleed[i] = 1460
+	}
+	b.OnAgentStart(msSamples(1000), true)
+	b.OnMicBlock(bleed)
+	b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), Speaking: true}, true, false, msSamples(2032))
+	if d := b.Tick(true, false, msSamples(2096)); d.Action != BargeEnterPending {
+		t.Fatalf("expected initial BargeEnterPending before adaptation, got %+v", d)
+	}
+	// Continuous bleed produces zero ASR text -> no_text_timeout triggers dynamic tightening.
+	if d := b.Tick(false, true, msSamples(3500)); d.Action != BargeResume || d.Reason != "no_text_timeout" {
+		t.Fatalf("expected BargeResume(no_text_timeout), got %+v", d)
+	}
+	b.ResetPending()
+
+	// Next playback: the exact same -27 dBFS speaker bleed must now be blocked by EchoGate.
+	b.OnMicBlock(bleed)
+	if d := b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(4000), Speaking: true}, true, false, msSamples(4032)); d.Action != BargeEchoSuspected || d.Reason != "below_energy_floor" {
+		t.Fatalf("expected adapted EchoGate to block repeated -27 dBFS bleed, got %+v", d)
+	}
+
+	// Genuine loud user speech (~ -18 dBFS) must STILL break through (with extended onset gate 96+32=128ms).
+	b.OnMicBlock(userSpeech)
+	b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(5000), Speaking: true}, true, false, msSamples(5032))
+	if d := b.Tick(true, false, msSamples(5096)); d.Action != BargeNone {
+		t.Fatalf("expected extended onset gate (128ms) to still wait at 96ms, got %+v", d)
+	}
+	if d := b.Tick(true, false, msSamples(5128)); d.Action != BargeEnterPending {
+		t.Fatalf("expected real user speech to enter pending at 128ms, got %+v", d)
+	}
+	// Confirmed real interruption relaxes adaptive boost smoothly.
+	d := b.OnASR("Hold on, let me check that", true, false, true, msSamples(5300))
+	if d.Action != BargeClassify {
+		t.Fatalf("expected BargeClassify on real interruption, got %+v", d)
+	}
+	beforeBoost := b.echoFloorBoostDB
+	res := ClassifyLocal(d.Text, d.SpeechMs)
+	if d = b.OnBackchannelResult(res, true, msSamples(5320)); d.Action != BargeInterrupt {
+		t.Fatalf("expected BargeInterrupt on real speech, got %+v", d)
+	}
+	if b.echoFloorBoostDB >= beforeBoost {
+		t.Fatalf("expected echoFloorBoostDB to relax after real interruption: before=%.1f after=%.1f", beforeBoost, b.echoFloorBoostDB)
+	}
+}
+
+func TestBargeEffectiveNoTextTimeoutTightensAndEchoDebugStats(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	cfg.RequireTextForDLong = true
+	cfg.DLongMs = 700
+	cfg.NoTextTimeoutMs = 1100
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := b.effectiveNoTextTimeoutSamples(); got != msSamples(1100) {
+		t.Fatalf("base effectiveNoTextTimeoutSamples = %d, want %d", got, msSamples(1100))
+	}
+
+	b.falseBargeCount = 2
+	if got := b.effectiveNoTextTimeoutSamples(); got != msSamples(800) {
+		t.Fatalf("tightened timeout with 2 false barges = %d, want %d", got, msSamples(800))
+	}
+
+	b.falseBargeCount = 10
+	if got := b.effectiveNoTextTimeoutSamples(); got != msSamples(700) {
+		t.Fatalf("clamped timeout = %d, want d_long %d", got, msSamples(700))
+	}
+
+	micDB, refDB, effFloorDB := b.EchoDebugStats()
+	if effFloorDB == 0 && micDB == 0 && refDB == 0 {
+		t.Fatal("expected non-trivial EchoDebugStats floor value")
+	}
+}

@@ -51,9 +51,6 @@ func (r *Resampler) Reset() {
 	r.pos = float64(r.half)
 }
 
-// Rates returns the configured input and output rates.
-func (r *Resampler) Rates() (inHz, outHz int) { return r.inHz, r.outHz }
-
 // Process consumes in and returns the newly available output samples. The
 // returned slice is owned by the caller. For equal rates it returns in itself.
 func (r *Resampler) Process(in []int16) []int16 {

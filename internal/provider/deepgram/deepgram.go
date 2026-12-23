@@ -12,29 +12,67 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/provider"
 	"github.com/sayhi-captain/voxflow/internal/ws"
 )
 
-const DefaultURL = "wss://api.deepgram.com/v1/listen"
+const (
+	DefaultURL               = "wss://api.deepgram.com/v1/listen"
+	DefaultKeepAliveInterval = 5 * time.Second
+)
+
+// nova3MultiHintAllowed lists the 55 language codes accepted by Deepgram's
+// Nova-3 multilingual language_hint parameter (passing an unsupported code
+// causes HTTP 400 INVALID_QUERY_PARAMETER on WebSocket handshake).
+var nova3MultiHintAllowed = map[string]bool{
+	"af": true, "ar": true, "be": true, "bn": true, "bs": true, "bg": true,
+	"ca": true, "zh": true, "zh-cn": true, "zh-hans": true, "zh-hk": true,
+	"hr": true, "cs": true, "da": true, "nl": true, "nl-be": true,
+	"en": true, "en-us": true, "en-gb": true, "en-au": true, "en-nz": true, "en-in": true, "en-ca": true,
+	"et": true, "fi": true, "fr": true, "gl": true, "de": true, "el": true,
+	"gu": true, "he": true, "hi": true, "hu": true, "id": true, "it": true,
+	"ja": true, "kn": true, "ko": true, "lv": true, "lt": true, "mk": true,
+	"ms": true, "mr": true, "no": true, "fa": true, "pl": true, "pt": true,
+	"ro": true, "ru": true, "sr": true, "sk": true, "sl": true, "es": true,
+	"sv": true, "tl": true, "ta": true, "te": true, "th": true, "tr": true,
+	"uk": true, "vi": true, "xh": true, "zu": true,
+}
+
+func isValidNova3Hint(code string) bool {
+	low := strings.ToLower(strings.TrimSpace(code))
+	if low == "" {
+		return false
+	}
+	if nova3MultiHintAllowed[low] {
+		return true
+	}
+	if i := strings.IndexByte(low, '-'); i > 0 {
+		return nova3MultiHintAllowed[low[:i]]
+	}
+	return false
+}
 
 // Config selects the model and endpoint. APIKey is required.
 type Config struct {
-	APIKey        string
-	Model         string // default "nova-3"
-	Language      string // default "en-US"
-	URL           string // default DefaultURL (override in tests)
-	EndpointingMs int    // optional Deepgram utterance endpointing in ms (default 150)
+	APIKey            string
+	Model             string        // default "nova-3"
+	Language          string        // default "en-US"; comma-separated list (e.g. "zh,en") maps to multi + language_hint
+	URL               string        // default DefaultURL (override in tests)
+	EndpointingMs     int           // optional Deepgram utterance endpointing in ms (default 150)
+	KeepAliveInterval time.Duration // idle KeepAlive interval on /v1/listen (default 5s; <0 disables)
 }
 
 // ASR is one streaming recognition session (one per call).
 type ASR struct {
-	conn    *ws.Conn
-	results chan provider.ASRResult
+	conn      *ws.Conn
+	results   chan provider.ASRResult
+	lastAudio atomic.Int64 // unix nanos of last Push (or Dial)
 
 	mu     sync.Mutex
 	err    error
@@ -44,23 +82,59 @@ type ASR struct {
 
 var _ provider.StreamingASR = (*ASR)(nil)
 
+// applyLanguageQuery translates voxflow's language selector into Deepgram query
+// parameters. Deepgram rejects comma-separated lists like "zh,en" in language=,
+// so multi-language lists map to language=multi plus repeated language_hint on
+// Nova-3 (filtered to Nova-3's supported hint allowlist to avoid HTTP 400).
+func applyLanguageQuery(q url.Values, model, language string) {
+	var parts []string
+	for _, p := range strings.Split(language, ",") {
+		if s := strings.TrimSpace(p); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	if len(parts) == 0 {
+		q.Set("language", "en-US")
+		return
+	}
+	if len(parts) == 1 {
+		q.Set("language", parts[0])
+		return
+	}
+	q.Set("language", "multi")
+	if strings.HasPrefix(strings.ToLower(model), "nova-3") {
+		for _, hint := range parts {
+			if isValidNova3Hint(hint) {
+				q.Add("language_hint", hint)
+			}
+		}
+	}
+}
+
+func supportsKeepAlive(rawURL, model string) bool {
+	if strings.Contains(strings.ToLower(rawURL), "/v2/listen") {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(model), "flux") {
+		return false
+	}
+	return true
+}
+
 // Dial opens the stream for 16 kHz mono PCM16 audio.
 func Dial(ctx context.Context, cfg Config) (*ASR, error) {
 	if cfg.APIKey == "" {
 		return nil, errors.New("deepgram: APIKey is required")
 	}
 	if cfg.Model == "" {
-		cfg.Model = "nova-3"
-	}
-	if cfg.Language == "" {
-		cfg.Language = "en-US"
+		cfg.Model = DefaultASRModel
 	}
 	if cfg.URL == "" {
 		cfg.URL = DefaultURL
 	}
 	q := url.Values{}
 	q.Set("model", cfg.Model)
-	q.Set("language", cfg.Language)
+	applyLanguageQuery(q, cfg.Model, cfg.Language)
 	q.Set("encoding", "linear16")
 	q.Set("sample_rate", strconv.Itoa(clock.SampleRate))
 	q.Set("channels", "1")
@@ -79,13 +153,42 @@ func Dial(ctx context.Context, cfg Config) (*ASR, error) {
 		return nil, fmt.Errorf("deepgram: %w", err)
 	}
 	a := &ASR{conn: conn, results: make(chan provider.ASRResult, 256), done: make(chan struct{})}
+	a.lastAudio.Store(time.Now().UnixNano())
 	go a.readLoop()
+	kaInterval := cfg.KeepAliveInterval
+	if kaInterval == 0 {
+		kaInterval = DefaultKeepAliveInterval
+	}
+	if kaInterval > 0 && supportsKeepAlive(cfg.URL, cfg.Model) {
+		go a.keepAliveLoop(kaInterval)
+	}
 	return a, nil
 }
 
 // Push sends raw PCM16 little-endian audio. ptsSamples is unused by the wire
 // protocol (Deepgram times audio by position in the stream).
-func (a *ASR) Push(pcm []byte, _ int64) error { return a.conn.WriteBinary(pcm) }
+func (a *ASR) Push(pcm []byte, _ int64) error {
+	a.lastAudio.Store(time.Now().UnixNano())
+	return a.conn.WriteBinary(pcm)
+}
+
+func (a *ASR) keepAliveLoop(interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-a.done:
+			return
+		case now := <-t.C:
+			if a.closed.Load() {
+				return
+			}
+			if now.Sub(time.Unix(0, a.lastAudio.Load())) >= interval {
+				_ = a.conn.WriteText(`{"type":"KeepAlive"}`)
+			}
+		}
+	}
+}
 
 // Finalize asks Deepgram to flush buffered audio into a final result.
 func (a *ASR) Finalize(context.Context) error {
@@ -123,10 +226,34 @@ type resultsMsg struct {
 	Channel  struct {
 		DetectedLanguage string `json:"detected_language"`
 		Alternatives     []struct {
-			Transcript string  `json:"transcript"`
-			Confidence float64 `json:"confidence"`
+			Transcript string   `json:"transcript"`
+			Confidence float64  `json:"confidence"`
+			Languages  []string `json:"languages"`
 		} `json:"alternatives"`
 	} `json:"channel"`
+}
+
+func parseResult(data []byte) (provider.ASRResult, bool) {
+	var m resultsMsg
+	if json.Unmarshal(data, &m) != nil || m.Type != "Results" || len(m.Channel.Alternatives) == 0 {
+		return provider.ASRResult{}, false
+	}
+	alt := m.Channel.Alternatives[0]
+	if alt.Transcript == "" {
+		return provider.ASRResult{}, false
+	}
+	detectedLang := m.Channel.DetectedLanguage
+	if detectedLang == "" && len(alt.Languages) > 0 {
+		detectedLang = alt.Languages[0]
+	}
+	return provider.ASRResult{
+		Text:         alt.Transcript,
+		Final:        m.IsFinal,
+		StartSamples: int64(m.Start * clock.SampleRate),
+		EndSamples:   int64((m.Start + m.Duration) * clock.SampleRate),
+		Confidence:   alt.Confidence,
+		Language:     detectedLang,
+	}, true
 }
 
 func (a *ASR) readLoop() {
@@ -146,21 +273,8 @@ func (a *ASR) readLoop() {
 		if op != ws.OpText {
 			continue
 		}
-		var m resultsMsg
-		if json.Unmarshal(data, &m) != nil || m.Type != "Results" || len(m.Channel.Alternatives) == 0 {
-			continue // Metadata, UtteranceEnd, SpeechStarted, ...
-		}
-		alt := m.Channel.Alternatives[0]
-		if alt.Transcript == "" {
-			continue
-		}
-		a.results <- provider.ASRResult{
-			Text:         alt.Transcript,
-			Final:        m.IsFinal,
-			StartSamples: int64(m.Start * clock.SampleRate),
-			EndSamples:   int64((m.Start + m.Duration) * clock.SampleRate),
-			Confidence:   alt.Confidence,
-			Language:     m.Channel.DetectedLanguage,
+		if res, ok := parseResult(data); ok {
+			a.results <- res
 		}
 	}
 }
