@@ -22,6 +22,38 @@ jobs:
       - name: allocation guards
         run: make bench-allocs
 
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.1
+
+  web-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: browser client unit tests
+        run: make web-test
+
+  worker-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: inference worker unit tests
+        run: python3 -m unittest discover -s inference-worker -p 'test_*.py' -v
+
   tier-a-smoke:
     runs-on: ubuntu-latest
     needs: test

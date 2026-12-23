@@ -29,8 +29,8 @@ Phase 2 establishes production-grade **full-duplex barge-in** for `voxflow`, for
 Core Phase 2 contracts across the codebase:
 
 - `internal/state/state.go`: `InterruptPending` state and `EchoCleanOnset` / `ResolvedResume` / `ResolvedInterrupt` transitions.
-- `proto/inference.proto`: `ClassifyBackchannel(BackchannelRequest) returns (BackchannelResponse)`.
-- `internal/experiment/config.go`: `Barge{OnsetGateMs: 96, DVerifyMs: 450, DLongMs: 700, TIntMs: 1000}` and `Playout{SendAheadMs: 100, ClientBufferEstimateMs: 150, FadeOutMs: 10}`.
+- `internal/inference/client.go` & `inference-worker/server.py`: `POST /v1/classify_backchannel` (HTTP/1.1 UDS).
+- `internal/experiment/config.go` (offline replay defaults): `Barge{OnsetGateMs: 96, DVerifyMs: 450, DLongMs: 700, TIntMs: 1000}` and `Playout{SendAheadMs: 100, ClientBufferEstimateMs: 150, FadeOutMs: 10}`; live server defaults in `internal/config/defaults.go` use `OnsetGateMs: 80`, `DVerifyMs: 250`, `DLongMs: 500`, `EchoEnergyFloorDB: -32.0`, `DuckGain: 0.02`, `DuckRampMs: 20`.
 - `internal/telemetry/event.go`: `InterruptPending`, `BackchannelFiltered`, `EchoSuspected`, `UserInterrupted`, `TTSCancelled`, `PlayoutAck`.
 - `eval/scorers/scorers.go`: `FBR` (`false_barge_in_rate`), `InterruptionRecall` (`interruption_recall`), `Time-to-Stop`, and `False-Interrupt Resume Rate`.
 
@@ -61,7 +61,7 @@ stateDiagram-v2
 
 ```mermaid
 flowchart LR
-    subgraph Client["Browser / WebRTC Client (web/{app,waveform,transport}.js)"]
+    subgraph Client["Browser / WebRTC Client (web/{app,waveform,transport,arch-graph,inspector,i18n}.js)"]
         Mic["Mic + Browser AEC3 + 16kHz FIR"]
         Player["WebRTC Remote Audio / AudioWorklet Player (Duck / Resume / Fade+Flush / PlayoutAck)"]
     end
@@ -116,26 +116,26 @@ flowchart LR
 Implemented in `internal/arbiter/barge.go`, cleanly decoupled from EOU (`arbiter.go`):
 
 - **Stage 1: Fast Entry to `InterruptPending` (`< 100 ms`)**
-  - Trigger: State is `Speaking`, current turn is `interruptible`, `EchoGate` passes, and Silero VAD continuous speech reaches `OnsetGateMs` (default `96 ms`, 3 × 32 ms frames).
+  - Trigger: State is `Speaking`, current turn is `interruptible`, `EchoGate` passes, and Silero VAD continuous speech reaches `OnsetGateMs` (live default `80 ms`; offline replay baseline `96 ms`, 3 × 32 ms frames).
   - Action: Transition `Speaking --EchoCleanOnset--> InterruptPending`, emit `telemetry.InterruptPending`, keep `genCtx` alive, send `duck` (attenuate gain) to the client, and record acoustic-truth `bargeStartTs`.
 - **Stage 2: Parallel Final Arbitration (`100–450 ms`)**
   1. **Optional Domain Escape Hook (`<= 150 ms`)**: Caller-supplied `BargeConfig.EscapeMatcher` or `INFER_ESCAPE_PHRASES` (the kernel contains **zero hardcoded language lexicons**); matching immediately triggers `ResolvedInterrupt`.
   2. **Sustained Speech Fallback (`DLongMs`)**: Continuous user speech reaching `DLongMs` (dynamically tuned by continuous `VOXFLOW_RESPONSIVENESS` and language-agnostic `SessionAdapter`) triggers `ResolvedInterrupt`.
-  3. **Async `ClassifyBackchannel` (`<= 80 ms` budget)**: Dispatches over HTTP/1.1 UDS to `POST /v1/classify_backchannel`. Runs the zero-weight language-agnostic `UniversalBackchannelClassifier` by default, or hot-swaps to `ONNXBackchannelClassifier` when `BACKCHANNEL_MODEL_DIR` is configured.
+  3. **Async `ClassifyBackchannel` (`<= 80 ms` budget)**: Dispatches over HTTP/1.1 UDS to `POST /v1/classify_backchannel`. Runs the zero-weight language-agnostic `UniversalBackchannelClassifier` by default, or hot-swaps to `ONNXBackchannelClassifier` when `BACKCHANNEL_MODEL_DIR` is configured—applying a **gray-zone pre-filter** before ONNX inference (short-circuiting escape phrases, `?`/`!` punctuation, and substantive multi-unit interruptions so only ambiguous short utterances hit the model). Under [Route A (Phase 6)](./compact-eou-backchannel-plan.md), this head converges with Text EOU into a single compact multilingual dual-head encoder.
   4. **False-Interruption Timeout Recovery**: If user speech ends during `InterruptPending` (e.g., cough or door slam) and no valid ASR or renewed VAD arrives within `false_interrupt_resume_ms`, automatically transitions via `ResolvedResume`.
 
 ### 4.3 Atomic Cancellation, Fade-out & Client Flush
 
 On `ResolvedInterrupt` (`session.interruptLocked`):
 
-1. **Server Source Stop**: Calls `s.id.CancelGen(gen)` and `s.genCancel()`, terminating in-flight LLM streams, in-flight tool executions (recording any already-dispatched side-effect tool audits synchronously on rollback), and Cartesia Streaming TTS, closing `s.ttsIn` and draining `s.pcm`.
+1. **Server Source Stop**: Calls `s.id.CancelGen(gen)` and `s.genCancel()`, terminating in-flight LLM streams, in-flight tool executions (recording any already-dispatched side-effect tool audits synchronously on rollback), and Streaming TTS (Cartesia / Deepgram), closing `s.ttsIn` and draining `s.pcm`.
 2. **Telemetry**: Emits `telemetry.UserInterrupted` (`barge_detect_ms`, `arbitration_ms`, `reason`) and `telemetry.TTSCancelled` (`reason: "user_barge_in"`).
 3. **Next-Turn Handoff**: Advances `s.id.NextTurn()`, promotes `barge.finals`/`barge.interim` to `s.finals`/`s.interim`, and preserves `s.userSpeaking` / `s.pendingEnd` seamlessly into Phase 1 EOU.
 4. **Playout Control Wire Protocol (`internal/live/transport.go` & `web/transport.js` / `web/player-worklet.js`)**:
 
 ```json
-// Server -> Client: soft pause / volume ducking
-{"type": "playout_control", "action": "duck", "gen_id": 4, "gain": 0.15, "ramp_ms": 20}
+// Server -> Client: soft pause / volume ducking (default DuckGain = 0.02)
+{"type": "playout_control", "action": "duck", "gen_id": 4, "gain": 0.02, "ramp_ms": 20}
 
 // Server -> Client: false-interrupt resume
 {"type": "playout_control", "action": "resume", "gen_id": 4, "ramp_ms": 20}
@@ -157,7 +157,7 @@ On `ResolvedInterrupt` (`session.interruptLocked`):
 
 - `internal/live/transport.go` defines the unified `CallTransport` seam shared by WebSocket (`ws_transport.go`) and **Pion WebRTC** (`internal/rtc/`).
 - `internal/rtc/` uses Opus 20 ms frames over UDP/SRTP with default Pion RTCP/NACK interceptors (`webrtc.RegisterDefaultInterceptors`), per-peer serialized `/rtc/restart` ICE restart handling, and a **12-second transient disconnect grace timer** (`Disconnected`/`Failed` arm the grace window; `Connected` cancels it; `Closed` tears down immediately).
-- Browser transport logic is cleanly encapsulated in `web/transport.js` alongside `web/waveform.js` and `web/app.js`.
+- Browser transport logic is cleanly encapsulated in `web/transport.js` alongside `web/waveform.js`, `web/app.js`, `web/arch-graph.js`, `web/inspector.js`, and `web/i18n.js`.
 
 ### 4.6 Evaluation, Duplex Replay & G2 Gate
 

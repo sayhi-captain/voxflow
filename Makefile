@@ -2,7 +2,7 @@ GO      ?= go
 OUT     ?= out
 DATASET ?= $(OUT)/pause-set
 
-.PHONY: all fmt fmt-check vet test race web-test bench-allocs smoke synth baseline proto clean
+.PHONY: all fmt fmt-check vet test race web-test bench-allocs smoke synth baseline clean
 
 all: fmt-check vet race
 
@@ -41,10 +41,6 @@ synth:
 # Fixed-silence baseline on the pause set: PIR + Response Gap before any model exists.
 baseline: synth
 	$(GO) run ./cmd/replay -dataset $(DATASET)/manifest.json -out $(OUT)/baseline-fixed500 -fixed-ms 500
-
-# Requires protoc + protoc-gen-go + protoc-gen-go-grpc (needed from Phase 1).
-proto:
-	protoc -I proto --go_out=. --go-grpc_out=. proto/inference.proto
 
 clean:
 	rm -rf $(OUT)

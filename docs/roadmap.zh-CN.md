@@ -13,9 +13,9 @@ voxflow 已完成全双工语音验证内核（Phases 0–5）的核心建设：
 
 | 能力域 | 当前已验证状态 |
 | :--- | :--- |
-| **声学与语义 EOU（G1）** | 进程内 Silero VAD v5（CGO ONNX **有界会话池**）+ Smart Turn v3.2 int8 ONNX（23 语种）+ LiveKit Turn Detector `v0.4.1-intl`（14 语种），按 **ASR 置信度与语种支持度动态融合**，走 **HTTP/1.1 长连接零 Base64 二进制 UDS**（`/v1/predict_turn_bin`，默认权限 `0660`，按 ORT 会话独立加锁与不可变 `PredictResult`）+ 语言无关 `SessionAdapter`。**G1 PASS**：相对 `fixed-500ms` 基线 PIR `-67.9%`，Response Gap P50 `-64.0 ms`。 |
-| **全双工打断（G2 / G2-CS / G2-ML）** | 两阶段 `Speaking -> InterruptPending (duck) -> Speaking (resume) / Listening (flush)`，配备 **SNR 自适应 `EchoGate`**、零硬编码 `UniversalBackchannelClassifier` + 可插拔 **`ONNXBackchannelClassifier`**（`BACKCHANNEL_MODEL_DIR`）、可选业务 `EscapeMatcher` 钩子、**Cartesia 词级时间戳截断**（`add_timestamps: true`），以及 Pion WebRTC（Opus 20 ms + RTCP/NACK 拦截器 + 串行化 ICE Restart + 12 秒瞬断宽限 + 浏览器原生 AEC3）与模块化 ES 前端（`web/{app,waveform,transport}.js`）。**G2、G2-CS 与 G2-ML（JA/KO/ES/FR/DE/AR/TH 及混说）全部 PASS**。 |
-| **低延迟与 Agent 运行时（P0 + P1）** | 标点不敏感且零副作用的推测式 LLM 预取（`prefetch.go`，配置工具时自动跳过）、`VOXFLOW_FILLER_DIR` 预缓存 WAV 填充语（`filler.go`）、可打断工具调用（`tools.go` 含同步副作用回滚审计 + 确定性 **G3 工具取消门禁**）、连续 `VOXFLOW_RESPONSIVENESS` `[0.0, 1.0]` 响应度控制、统一声明式 **`internal/lang`** Unicode 脚本与 BCP-47 包、空闲自动挂起且有界追赶的哈希时间轮 Pacer、多进程 `inference-worker` + **鉴权保护的 Prometheus `/metrics`**（支持 `Authorization: Bearer` / `?token=`），以及 8 kHz G.711 / Twilio Media Streams 适配器（`internal/telephony/twilio.go`）。 |
+| **声学与语义 EOU（G1）** | 进程内 Silero VAD v5（CGO ONNX **有界会话池**）+ Smart Turn v3.2 int8 ONNX（23 语种）+ LiveKit Turn Detector `v0.4.1-intl`（14 语种），内置 **置信度短路门控**（`INFER_TEXT_EOU_SKIP_LOW=0.15` / `INFER_TEXT_EOU_SKIP_HIGH=0.92`，含尾随数字旁路保护；`INFER_TEXT_EOU_ON_PARTIAL=0` 跳过未定稿 partial）与 **ASR 置信度/语种支持度动态融合**，走 **HTTP/1.1 长连接零 Base64 二进制 UDS**（`/v1/predict_turn_bin`，默认权限 `0660`，按 ORT 会话独立加锁与不可变 `PredictResult`）+ 语言无关 `SessionAdapter`。**G1 PASS**：相对 `fixed-500ms` 基线 PIR `-67.9%`，Response Gap P50 `-64.0 ms`。 |
+| **全双工打断（G2 / G2-CS / G2-ML）** | 两阶段 `Speaking -> InterruptPending (duck) -> Speaking (resume) / Listening (flush)`，配备 **SNR 自适应 `EchoGate`**、零硬编码 `UniversalBackchannelClassifier` + 带 **灰区前置过滤** 的可插拔 **`ONNXBackchannelClassifier`**（`BACKCHANNEL_MODEL_DIR`）、可选业务 `EscapeMatcher` 钩子、**Cartesia 词级时间戳截断**（`add_timestamps: true`），以及 Pion WebRTC（Opus 20 ms + RTCP/NACK 拦截器 + 串行化 ICE Restart + 12 秒瞬断宽限 + 浏览器原生 AEC3）与模块化 ES 前端（`web/{app,waveform,transport,arch-graph,inspector,i18n}.js`）。**G2、G2-CS 与 G2-ML（JA/KO/ES/FR/DE/AR/TH 及混说）全部 PASS**。 |
+| **低延迟与 Agent 运行时（P0 + P1）** | 端到端流式 LLM → 分句器 → 流式 TTS（Cartesia `sonic-3.6` 与 Deepgram `aura`/`flux`，支持 WS 连接池与通话启动预热）、声明式按语种最低成本模型路由（`internal/provider/capabilities.go`）与 ASR/LLM/TTS 统一熔断降级、标点不敏感且零副作用的推测式 LLM 预取（`prefetch.go`，配置工具时自动跳过）、`VOXFLOW_FILLER_DIR` 预缓存 WAV 填充语（`filler.go`）、可打断工具调用（`tools.go` 含同步副作用回滚审计 + 确定性 **G3 工具取消门禁**）、连续 `VOXFLOW_RESPONSIVENESS` `[0.0, 1.0]` 响应度控制、统一声明式 **`internal/lang`** Unicode 脚本与 BCP-47 包、空闲自动挂起且有界追赶的哈希时间轮 Pacer、多进程 `inference-worker` + **鉴权保护的 Prometheus `/metrics`**（支持 `Authorization: Bearer` / `?token=`），以及 8 kHz G.711 / Twilio Media Streams 适配器（`internal/telephony/{twilio,signature}.go`）。 |
 
 ### 为什么需要 Roadmap v3？
 
@@ -42,11 +42,11 @@ flowchart LR
         P1C["8 kHz G.711 重采样 +\nTwilio Media Streams 适配器"]
     end
 
-    subgraph P2["P2: 延迟触发 / 指标驱动演进"]
+    subgraph P2["P2 / Phase 6: 推理演进与指标触发项"]
         P2A["服务端 NS / BVC\n（PSTN / 嘈杂呼叫中心触发）"]
         P2B["GPU / Triton 动态批处理\n（50+ 并发通话触发）"]
-        P2C["多语言 ONNX 附和词模型\n（3+ 语种或真实 FBR > 5-10%）"]
-        P2D["端到端任务完成门禁\n（G3 Eval 扩展）"]
+        P2C["路线 A：紧凑双头多语言语义模型\n（Slice 6.1 短路门控已完成；6.2–6.4 规划中）"]
+        P2D["端到端任务完成门禁\n（G3 核心已落地，待扩 LLM-Judge）"]
     end
 
     P0A --> P1A
@@ -82,7 +82,7 @@ P0 聚焦在 Go 内核与评测框架内获得最高投入产出比的延迟与�
 
 ### 3.3 Cartesia 与分句器低延迟调优
 
-- **Cartesia Sonic-3（`internal/provider/cartesia`）**：支持 `CARTESIA_MAX_BUFFER_DELAY_MS`（`max_buffer_delay_ms`），调优至 `150–250 ms` 可有效压低首块 `s5_tts_ttfb_ms` 而不破坏流式连贯性。
+- **Cartesia Sonic-3.6（`internal/provider/cartesia`）**：支持 `CARTESIA_MAX_BUFFER_DELAY_MS`（`max_buffer_delay_ms`），调优至 `150–250 ms` 可有效压低首块 `s5_tts_ttfb_ms` 而不破坏流式连贯性。
 - **流式分句器（`internal/chunker`）**：采用双脚本阈值（CJK `MinSentenceCJK=3` / `FirstClauseCJK=8`；英文 `MinSentence=8` / `FirstClause=18` / `FirstChunkMaxWords=8`），在混说场景下确保最早的自然子句切分，同时避免误切小数点（`3.5`）、缩写（`e.g.`）或英文单词内部。
 
 ### 3.4 中英混说双工评测套件（G2-CS）
@@ -122,7 +122,7 @@ stateDiagram-v2
 ### 4.3 服务端 8 kHz G.711 电话重采样与 Twilio Media Streams
 
 - **纯 Go 编解码与重采样（`internal/audio/resample.go`）**：零外部依赖的 ITU-T G.711 μ-law/A-law 编解码表及 8 kHz ↔ 16 kHz 抗混叠多相 FIR 重采样器。
-- **Twilio Media Streams 适配器（`internal/telephony/twilio.go`）**：实现 `connected`/`start`/`media`/`stop` 协议解析与打断时 `clear` 排空指令。
+- **Twilio Media Streams 适配器与签名校验（`internal/telephony/{twilio,signature}.go`）**：实现 `connected`/`start`/`media`/`stop` 协议解析、打断时 `clear` 排空指令，以及 `ValidateTwilioSignature`（`X-Twilio-Signature` HMAC-SHA1 常量时间校验）。
 
 ## 5. P2：指标触发式延迟演进项
 
@@ -132,7 +132,7 @@ stateDiagram-v2
 | :--- | :--- | :--- | :--- |
 | **服务端降噪（NS / BVC）** | 浏览器 WebRTC 原生 AEC3 + `EchoGate` 在耳机/常规环境已达成 `0%` FBR；浏览器音频叠加服务端降噪易引入失真并消耗每帧 5–15 ms CPU。 | PSTN/Twilio 嘈杂环境通话占比 > 15%，或背景旁白导致线上 FBR > `10%`。 | 在 VAD/ASR 前挂载可插拔 `AudioPreprocessor`（Krisp / DeepFilterNet / RNNoise），仅对 `telephony` 或 `aec_enabled=false` 会话开启。 |
 | **GPU / Triton 动态批处理** | 多进程 CPU INT8 ONNX 在 8–16 vCPU 节点上即可稳定支撑 30–50 并发通话且满足 `150–250 ms` 预算，无需 GPU 成本。 | 单节点持续并发 **>= 50 路**，或 `inference-worker` 排队等待 `P95 > 40 ms` / 降级率 `> 1%`。 | 在现有 `TurnPredictor` UDS/gRPC 接口后接入 NVIDIA Triton（`max_queue_delay_microseconds: 5000`）。 |
-| **多语言 ONNX 附和词分类器** | **已完成架构落地**（`BACKCHANNEL_MODEL_DIR` 热插拔 `ONNXBackchannelClassifier` + 零硬编码 `UniversalBackchannelClassifier` 兜底）。 | 线上需要更精细的单词语义消歧时挂载蒸馏多语言 INT8 ONNX 权重（`mDeBERTa-v3-xs` / `MiniLM`）。 | 通过 `BACKCHANNEL_MODEL_DIR` 挂载至 `POST /v1/classify_backchannel`。 |
+| **紧凑双头多语言语义模型（Phase 6 / 路线 A）** | **Slice 6.1 已落地**（`HybridEOUPredictor` 置信度短路门控 + `ONNXBackchannelClassifier` 灰区前置过滤）；当前 `Qwen2.5-0.5B`（378 MB）仍是 CPU 高并发瓶颈。 | 单进程 CPU 语义推理需压低至 `< 25 ms`、RSS `< 100 MB`，或同时启用文本 EOU 与高精度多语言 Backchannel 分类。 | 按 [路线 A 完整迭代方案](./compact-eou-backchannel-plan.zh-CN.md) 推进 **Slices 6.2–6.4**：基于 `jhu-clsp/mmBERT-small`（或 `mDeBERTa-v3-xs`）蒸馏单一双头 INT8 ONNX 模型，合并替代 `turn-detector-v0.4.1-intl` 与独立 Backchannel ONNX。 |
 | **端到端任务完成门禁（G3）** | **确定性核心已落地**（`eval/calibrate/g3_tool_eval_test.go`：多轮工具完成、参数完整性、Prometheus 计数与中途打断清理）。 | 接入首个生产级 LLM-as-a-judge 模拟用户评测集。 | 扩展多轮模拟用户回放框架以评估开放式任务成功率。 |
 
 ## 6. 目标延迟预算（P0 + P1 组合）

@@ -17,6 +17,7 @@
 | **Phase 3** | 低延迟 P0 闭环：安全推测执行（`EnablePrefetch` / `PPrefetch`，配置工具时自动跳过零副作用预取）、预缓存 PCM 填充语（`FillerManager` / `FillerDelayMs`）、Cartesia `max_buffer_delay_ms` 调优、中英混说双工打断（`g2_codeswitch_test.go`）与 G2-CS 校准 | **P0 已完成（G2-CS PASS）；路线图见 [`docs/roadmap.zh-CN.md`](./docs/roadmap.zh-CN.md)** |
 | **Phase 4** | 多语言文本 EOU 动态融合（`text_prob`，LiveKit Turn Detector `v0.4.1-intl` + Smart Turn 按 ASR 置信度与语种支持度动态加权）、语言无关会话内在线自适应（`SessionAdapter`）、P1 可打断工具调用（含同步副作用回滚审计）、多进程 `inference-worker`（`INFER_WORKERS`）+ 鉴权保护的 Prometheus `/metrics`、8 kHz G.711 电话重采样与 Twilio Media Streams 适配器 | **已完成** |
 | **Phase 5** | 去硬编码与通用多语言全双工引擎重构：全面移除 Go/Python 双端硬编码中英词表，落地语言无关声学/结构打断分类器与可插拔多语言 ONNX 分类模型（`BACKCHANNEL_MODEL_DIR`）、SNR 自适应 `EchoGate`、连续 `VOXFLOW_RESPONSIVENESS` `[0.0, 1.0]` 控制、全 Unicode 脚本语言识别与通用流式分句、标点不敏感推测预取、Cartesia 词级时间戳精确截断（`add_timestamps`）、`VOXFLOW_FILLER_DIR` 实时加载与零 Base64 二进制 UDS 推理协议（`/v1/predict_turn_bin`） | **已完成** |
+| **Phase 6** | **路线 A：推理效率与紧凑双头多语言语义模型**——Slice 6.1 落地 `HybridEOUPredictor` 声学置信度短路门控（`INFER_TEXT_EOU_SKIP_LOW/HIGH` + 尾随数字旁路保护）与 `ONNXBackchannelClassifier` 灰区前置过滤；Slices 6.2–6.4 将以单个 `< 100 MB` INT8 多语言双头编码器（`mmBERT-small` / `mDeBERTa-v3-xs`）合并替代 378 MB `Qwen2.5-0.5B` 与独立 Backchannel ONNX（[迭代方案](./docs/compact-eou-backchannel-plan.zh-CN.md)） | **Slice 6.1 已完成；Slices 6.2–6.4 规划中** |
 
 ## 整体架构
 
@@ -33,10 +34,10 @@
 
 ### 核心机制
 
-- **话轮结束判断（EOU）与防抢话**：并行执行声学停顿韵律模型（`Smart Turn v3.2`）与语义完整度模型（`LiveKit Turn Detector v0.4.1-intl`），按 ASR 置信度、语种支持度与文本终态动态融合，并通过 `dynamic_prob` 将 `eou_prob` 线性映射至等待窗口 `[w_min, w_max]`。配合 `450 ms` 音文同步屏障（缓存 `audio_prob` 等待 ASR 终稿复判）、通用尾随数字延长（`w_max_digit_ms`）以及无语种依赖的 `SessionAdapter` 在线适应，有效避免慢语速停顿或报号时的误抢话。
-- **两阶段全双工打断与附和词/逃生词仲裁**：在 `Speaking` 期间，通过回声门控且持续达到 `OnsetGateMs` 的语音会先进入 `InterruptPending` 并下发 `duck` 软暂停（保持 `genCtx` 存活）。Stage 2 并行执行可选业务逃生钩子（`EscapeMatcher` / `INFER_ESCAPE_PHRASES`）、`ClassifyBackchannel`（`<= 80 ms` 预算，零硬编码声学/结构分类或可插拔 ONNX）与持续说话兜底（`DLongMs`）：附和词/噪声执行 `resume` 无缝续播；真实打断则原子取消 LLM/工具/TTS、下发 `10 ms` 淡出 `flush`、将叠声 ASR 无损晋升为下一轮首段，并基于 `PlayoutAck` 与 Cartesia 词级时间戳精确截断 `s.hist`。
+- **话轮结束判断（EOU）与防抢话**：先运行声学停顿韵律模型（`Smart Turn v3.2`），通过 **置信度短路门控**（默认 `audio_prob <= 0.15` 或 `>= 0.92` 直接短路跳过 0.5B 文本推理，尾随数字时自动绕过高置信度短路；`INFER_TEXT_EOU_ON_PARTIAL=0` 默认跳过未定稿 partial）仅在语义灰区调用 `LiveKit Turn Detector v0.4.1-intl`，再按 ASR 置信度、语种支持度与文本终态动态融合，并通过 `dynamic_prob` 线性映射至等待窗口 `[w_min, w_max]`。配合 `450 ms` 音文同步屏障（缓存 `audio_prob` 等待 ASR 终稿复判）、通用尾随数字延长（`w_max_digit_ms`）与无语种依赖的 `SessionAdapter` 在线适应，在降本提速的同时避免慢语速停顿或报号时的误抢话。
+- **两阶段全双工打断与附和词/逃生词仲裁**：在 `Speaking` 期间，通过回声门控且持续达到 `OnsetGateMs` 的语音会先进入 `InterruptPending` 并下发 `duck` 软暂停（保持 `genCtx` 存活）。Stage 2 并行执行可选业务逃生钩子（`EscapeMatcher` / `INFER_ESCAPE_PHRASES`）、`ClassifyBackchannel`（`<= 80 ms` 预算，零硬编码声学/结构分类或带灰区前置过滤的可插拔 ONNX）与持续说话兜底（`DLongMs`）：附和词/噪声执行 `resume` 无缝续播；真实打断则原子取消 LLM/工具/TTS、下发 `10 ms` 淡出 `flush`、将叠声 ASR 无损晋升为下一轮首段，并基于 `PlayoutAck` 与 Cartesia 词级时间戳精确截断 `s.hist`。
 - **语音检测与 SNR 自适应 `EchoGate`**：进程内通过有界 CGO ONNX 会话池直调 Silero VAD v5（`32 ms` 帧亚毫秒级，支持零 CGO 能量 VAD 兜底）。`EchoGate` 持续追踪环境底噪、人声峰值与 `Pacer` 回传的参考播报能量，在过滤扬声器回声漏音的同时保留耳机、免提与 8 kHz 电话场景下的双讲灵敏度。
-- **消除三方厂商耗时与抖动对听说体验的影响**：通过严格零副作用的推测式 LLM 预取（`eou_prob >= 0.60`）、应对长尾/工具耗时的 `0 ms` 预缓存 PCM 填充语、全 Unicode 首子句流式分句、Cartesia `max_buffer_delay_ms` 缓冲调优、空闲自动挂起且有界追赶的哈希时间轮 `Pacer`，以及带 `asrRing` 音频重放的异步 ASR 重连与主备切换，将三方接口抖动与断连与用户体感彻底解耦。
+- **消除三方厂商耗时与抖动对听说体验的影响**：全链路采用端到端流式管线（LLM SSE 逐 token 经首子句分句器实时推入流式 TTS），配合严格零副作用的推测式 LLM 预取（`eou_prob >= 0.60`）、应对长尾/工具耗时的 `0 ms` 预缓存 PCM 填充语、Cartesia `max_buffer_delay_ms` 缓冲调优、WebSocket 连接池（`internal/ws/pool.go`）与通话启动预热、空闲自动挂起且有界追赶的哈希时间轮 `Pacer`，以及带 `asrRing` 音频重放的异步 ASR 重连与 ASR/LLM/TTS 统一熔断主备切换，将三方接口抖动与断连与用户体感彻底解耦。
 
 ## 技术与模型选型
 
@@ -45,12 +46,12 @@
 | **VAD（语音活动检测）** | **Silero VAD v5**，通过 Go CGO + 官方 `libonnxruntime` **有界会话池**进程内直调（`-tags silero_onnx`，`internal/vad/silero_onnx.go`） | 纯 Go 能量阈值 VAD（保留为默认兜底）；Python worker RPC 方案 | 每 `32 ms` 帧亚毫秒级执行，消除并发通话下的全局互斥锁争用与 UDS 跨进程开销；关闭 `VOXFLOW_ENABLE_SILERO_ONNX=0` 仍可零 CGO 构建 Alpine 镜像。 |
 | **声学轮次判停（EOU）** | **Smart Turn v3.2 CPU int8 ONNX**（`8.3 MB`，Whisper Tiny 编码器，`inference-worker/server.py` 内置纯 NumPy `80x800` Slaney log-Mel），走 **HTTP/1.1 长连接零 Base64 二进制 UDS**（`/v1/predict_turn_bin`），配合按 ORT 会话加锁与不可变 `PredictResult` | PyTorch/Transformers 运行时；纯启发式兜底 | 无需安装 `torch`/`transformers`；CPU 实测推理延迟 **P50=57 ms / P95=79 ms / P99=107 ms**；原生支持 23 种语言。 |
 | **端点判停策略** | **`dynamic_prob`**（`internal/arbiter`）：将 `eou_prob` 在 `[p_lo, p_hi]` 线性映射到 `[w_min, w_max]`，叠加通用 Unicode 数字听写检测（`w_max_digit_ms`）与可选业务 `TurnClassifier` 扩展口 | 固定静音（`fixed-500ms`）；词法规则（`dynamic_lexical`） | 零硬编码语种词表；打分模型与采样时钟确定性状态机解耦，异常自动降级兜底。 |
-| **文本 / 语义 EOU（`text_prob`）** | **LiveKit Turn Detector (`v0.4.1-intl`)** INT8 ONNX（`378 MB`，Qwen2.5-0.5B，14 语种，纯 `onnxruntime` + `tokenizers`），与 Smart Turn 并行推理并按 **ASR 置信度与语种支持度动态融合** | 轻量纯英文版 `v1.2.2-en`；纯声学模式（置空 `TEXT_EOU_MODEL_DIR`） | 结合 `agent_text + user_text` 判断语义完整度；低置信度或超出 14 语种范围时自动降权并回退信任 Smart Turn。 |
-| **附和词 / 打断仲裁** | **两阶段 `BargeArbiter`**（SNR 自适应 `EchoGate`、可选业务 `EscapeMatcher` 钩子）+ 可插拔 **`ONNXBackchannelClassifier`**（`BACKCHANNEL_MODEL_DIR`）或零权重语言无关 `UniversalBackchannelClassifier` | 纯 VAD 硬打断（`vad_only`） | 零硬编码语种词表；在 EN、ZH、JA、KO、DE、FR、ES、AR、HI 及混说场景下表现一致。 |
-| **媒体传输与前端客户端** | **Pion WebRTC**（Opus 20ms、默认 RTCP/NACK 拦截器、串行化 ICE Restart、12s 瞬断宽限重连、浏览器原生 AEC3）+ WebSocket 回退；前端按 ES 模块拆分（`web/{app,waveform,transport}.js`） | 纯 WebSocket PCM | 消除 TCP 队头阻塞，完整保留 Chrome AEC3，并在短暂网络抖动时自动恢复。 |
+| **文本 / 语义 EOU（`text_prob`）** | **LiveKit Turn Detector (`v0.4.1-intl`)** INT8 ONNX（`378 MB`，Qwen2.5-0.5B，14 语种，纯 `onnxruntime` + `tokenizers`），默认启用 **声学置信度短路门控**（`0.15`/`0.92`，GPU 场景设 `0.0`/`1.0` 可恢复全量并行）并按 **ASR 置信度与语种支持度动态融合** | 轻量纯英文版 `v1.2.2-en`；纯声学模式（置空 `TEXT_EOU_MODEL_DIR`）；**Phase 6 路线 A 紧凑双头编码器**（`< 100 MB`） | 仅在 Smart Turn 灰区触发文本语义推理，大幅降低 CPU 占用并保持 G1 准确度；Phase 6 规划迁移至单编码器双头模型（见 [路线 A](./docs/compact-eou-backchannel-plan.zh-CN.md)）。 |
+| **附和词 / 打断仲裁** | **两阶段 `BargeArbiter`**（SNR 自适应 `EchoGate`、可选业务 `EscapeMatcher` 钩子）+ 带 **灰区前置过滤** 的可插拔 **`ONNXBackchannelClassifier`**（`BACKCHANNEL_MODEL_DIR`）或零权重语言无关 `UniversalBackchannelClassifier` | 纯 VAD 硬打断（`vad_only`） | 零硬编码语种词表；明确打断/逃生短语跳过模型推理，在 EN、ZH、JA、KO、DE、FR、ES、AR、HI 及混说场景下表现一致。 |
+| **媒体传输与前端客户端** | **Pion WebRTC**（Opus 20ms、默认 RTCP/NACK 拦截器、串行化 ICE Restart、12s 瞬断宽限重连、浏览器原生 AEC3）+ WebSocket 回退；前端按 ES 模块拆分（`web/{app,waveform,transport,arch-graph,inspector,i18n}.js`），支持中英双语 UI、实时架构图与交互式 Trace 检视 | 纯 WebSocket PCM | 消除 TCP 队头阻塞，完整保留 Chrome AEC3，并在短暂网络抖动时自动恢复。 |
 | **会话内自适应** | **`SessionAdapter`**（`internal/arbiter/adaptive.go`）：基于纯行为/停顿统计（`pauseEMA`、`LateContinuation`、连续 `d_long`、`BargeResume`）在线微调 `WMaxMs`、`DLongMs` 与 `BCThreshold` | 全局静态 `.env` 阈值 | 完全语言无关，零额外算力开销，按通话独立适应并在挂断后重置。 |
 | **评测基准套件** | **`livekit/eot-bench-data`**（中英全量 2,088 条对话、2,516 个停顿片段，用于 G1）+ 虚拟时钟确定性双工套件（**G2**、**G2-CS**、**G2-ML**、**G3**） | 合成停顿集（`cmd/synthpause`，用于管线回归） | 虚拟时钟逐比特可复现，带数据集 manifest 哈希与零抖动 CI 门禁。 |
-| **ASR / LLM / TTS** | Gladia / Deepgram `nova-3` / OpenAI 兼容流式 LLM（支持可打断工具调用）/ Cartesia `sonic-3`（默认开启词级时间戳） | 任意实现 `internal/provider` 接口的服务商 | 全流式接入，支持多厂商 thinking 方言控制、HTTP 400 自动回退与分块 ASR 重连音频重放。 |
+| **ASR / LLM / TTS** | Gladia / Deepgram `nova-3` / OpenAI 兼容流式 LLM（支持可打断工具调用）/ Cartesia `sonic-3.6`（默认开启词级时间戳）与 Deepgram `aura`/`flux` 流式 TTS（WS 连接池） | 任意实现 `internal/provider` 接口的服务商 | 全流式接入，支持声明式按语种最低成本模型路由（`internal/provider/capabilities.go`）、ASR/LLM/TTS 统一熔断降级、通话启动预热、多厂商 thinking 方言控制与分块 ASR 重连音频重放。 |
 
 ## Phase 1 G1 门禁校准结果
 
@@ -138,10 +139,10 @@ docker compose run --rm -v "$(pwd)/eval:/app/eval:ro" --entrypoint /bin/sh voxfl
 常用环境变量：
 
 - **连续响应度控制**：`VOXFLOW_RESPONSIVENESS`（`0.0` 最耐心 ～ `1.0` 最敏捷，默认 `0.5`）—— 单一连续参数平滑插值端点判停与打断基线；通话中由语言无关的 `SessionAdapter` 和 SNR 自适应 `EchoGate` 在线动态微调。
-- **服务商（注册表驱动）**：`VOXFLOW_ASR_PROVIDER`（`auto` | `gladia` | `deepgram`）、`GLADIA_API_KEY`、`DEEPGRAM_API_KEY`、`VOXFLOW_LANGUAGE`（`multi` 或任意 BCP-47 标签）、`OPENAI_API_KEY`、`OPENAI_MODEL`、`OPENAI_BASE_URL`、`OPENAI_PROVIDER`、`OPENAI_ENABLE_THINKING`、`VOXFLOW_TTS_PROVIDER`（`auto` | `cartesia` | `openai`）、`CARTESIA_API_KEY`、`CARTESIA_VOICE_ID`、`CARTESIA_MAX_BUFFER_DELAY_MS`
-- **自动探测的 VAD / 端点 / 打断**：VAD（有模型且编译了 ONNX 运行时用 `silero`，否则自动退回 `energy`）、端点判停（检测到推理 worker socket 用 `dynamic_prob`，否则用 `dynamic_lexical`）和打断（固定 `two_stage`）均自动选择，不再对外暴露策略枚举。可选微调：`VOXFLOW_ENABLE_SILERO_ONNX`（`0` | `1`）、`VOXFLOW_SILERO_MODEL_PATH`、`VOXFLOW_VAD_MIN_SILENCE_MS`、`VOXFLOW_ENABLE_PREFETCH`（`0` | `1`）、`VOXFLOW_P_PREFETCH`（默认 `0.60`）、`VOXFLOW_FILLER_DIR`、`VOXFLOW_FILLER_DELAY_MS`（默认 `0` 禁用）、`VOXFLOW_WEBRTC_PORT`、`VOXFLOW_WEBRTC_NAT_1TO1_IP`、`VOXFLOW_WEBRTC_DISCONNECT_GRACE_MS`（默认 `12000`）、`VOXFLOW_WEBRTC_CONNECT_TIMEOUT_MS`（默认 `15000`）
-- **推理 Worker**：`VOXFLOW_INSTALL_ONNX`（`0` | `1`）、`INFER_BACKEND`（`auto` | `smart_turn_onnx` | `heuristic`）、`INFER_WORKERS`（默认 `1`，设为 `>1` 启用多进程 UDS 池化）、`INFER_SOCKET_MODE`（默认 `0660` UDS 权限）、`SMART_TURN_MODEL_PATH`、`TEXT_EOU_MODEL_DIR`、`BACKCHANNEL_MODEL_DIR`（可选多语言 ONNX 打断/附和词分类模型目录）、`INFER_ESCAPE_PHRASES`（可选业务级逗号分隔逃生短语）、`VOXFLOW_INFER_SOCKET`
-- **服务与安全**：`TZ`、`VOXFLOW_ADDR`、`VOXFLOW_PORT`、`VOXFLOW_MAX_CALLS`、`VOXFLOW_MAX_CALL_MINUTES`、`VOXFLOW_TOKEN`（统一支持 `Authorization: Bearer <token>` 与 `?token=`，保护 `/ws`、`/rtc/*` 及 `/metrics`）、`VOXFLOW_LOG_LEVEL`、`VOXFLOW_LOG_FORMAT`
+- **服务商（注册表驱动与熔断主备）**：`VOXFLOW_ASR_PROVIDER`（`auto` | `gladia` | `deepgram`）、`GLADIA_API_KEY`、`DEEPGRAM_API_KEY`、`VOXFLOW_LANGUAGE`（`multi` 或任意 BCP-47 标签）、`OPENAI_API_KEY`、`OPENAI_MODEL`、`OPENAI_BASE_URL`、`OPENAI_PROVIDER`、`OPENAI_ENABLE_THINKING`、`VOXFLOW_TTS_PROVIDER`（`auto` | `cartesia` | `deepgram`）、`CARTESIA_API_KEY`、`CARTESIA_VOICE_ID`、`CARTESIA_MAX_BUFFER_DELAY_MS`、`DEEPGRAM_TTS_API_KEY`、`DEEPGRAM_TTS_MODEL`、`DEEPGRAM_TTS_VOICE`。可选自动主备降级覆盖（设为 `none` 可关闭自动探测）：`VOXFLOW_ASR_FALLBACK_{PROVIDER,API_KEY,MODEL,URL}`、`VOXFLOW_LLM_FALLBACK_{PROVIDER,API_KEY,MODEL,BASE_URL}`、`VOXFLOW_TTS_FALLBACK_{PROVIDER,API_KEY,MODEL,VOICE_ID,URL}`
+- **自动探测的 VAD / 端点 / 打断**：VAD（有模型且编译了 ONNX 运行时用 `silero`，否则自动退回 `energy`）、端点判停（检测到推理 worker socket 用 `dynamic_prob`，否则用 `dynamic_lexical`）和打断（固定 `two_stage`）均自动选择，不再对外暴露策略枚举。可选微调：`VOXFLOW_ENABLE_SILERO_ONNX`（`0` | `1`）、`VOXFLOW_SILERO_MODEL_PATH`、`VOXFLOW_VAD_MIN_SILENCE_MS`、`VOXFLOW_ENABLE_PREFETCH`（`0` | `1`）、`VOXFLOW_P_PREFETCH`（默认 `0.60`）、`VOXFLOW_FILLER_DIR`、`VOXFLOW_FILLER_DELAY_MS`（默认 `0` 禁用）、`VOXFLOW_WEBRTC_PORT`、`VOXFLOW_WEBRTC_NAT_1TO1_IP`、`VOXFLOW_WEBRTC_TURN_SHARED_SECRET`、`VOXFLOW_WEBRTC_TURN_TTL_SEC`、`VOXFLOW_WEBRTC_DISCONNECT_GRACE_MS`（默认 `12000`）、`VOXFLOW_WEBRTC_CONNECT_TIMEOUT_MS`（默认 `15000`）
+- **推理 Worker**：`VOXFLOW_INSTALL_ONNX`（`0` | `1`）、`INFER_BACKEND`（`auto` | `smart_turn_onnx` | `heuristic`）、`INFER_WORKERS`（默认 `1`，设为 `>1` 启用多进程 UDS 池化）、`INFER_SOCKET_MODE`（默认 `0660` UDS 权限）、`SMART_TURN_MODEL_PATH`、`TEXT_EOU_MODEL_DIR`、`INFER_TEXT_EOU_ON_PARTIAL`（默认 `0`，跳过未定稿 partial 的文本 EOU 推理）、`INFER_TEXT_EOU_SKIP_LOW`（默认 `0.15`）与 `INFER_TEXT_EOU_SKIP_HIGH`（默认 `0.92`，设 `0.0`/`1.0` 可在 GPU 模式下禁用短路门控）、`BACKCHANNEL_MODEL_DIR`（可选多语言 ONNX 打断/附和词分类模型目录）、`INFER_ESCAPE_PHRASES`（可选业务级逗号分隔逃生短语）、`VOXFLOW_INFER_SOCKET`
+- **服务、优雅摘流与安全**：`TZ`、`VOXFLOW_ADDR`、`VOXFLOW_PORT`、`VOXFLOW_MAX_CALLS`、`VOXFLOW_MAX_CALL_MINUTES`、`VOXFLOW_PRESTOP_DELAY_MS`（默认 `5000`）、`VOXFLOW_SHUTDOWN_TIMEOUT_MS`（默认 `30000`）、`VOXFLOW_DRAIN_TIMEOUT_MS`（`0` 表示对齐 `MaxCallMinutes`）、`VOXFLOW_TOKEN`（统一支持 `Authorization: Bearer <token>` 与 `?token=`，保护 `/ws`、`/rtc/*` 及 `/metrics`）、`VOXFLOW_LOG_LEVEL`、`VOXFLOW_LOG_FORMAT`
 
 ### 可观测性（`log/slog` 与 Prometheus `/metrics`）
 
@@ -156,6 +157,7 @@ docker compose run --rm -v "$(pwd)/eval:/app/eval:ro" --entrypoint /bin/sh voxfl
 
 - [全双工打断与仲裁闭环设计](./docs/barge-in-design.zh-CN.md)（[English](./docs/barge-in-design.md)）
 - [架构演进路线图（P0 / P1 / P2）](./docs/roadmap.zh-CN.md)（[English](./docs/roadmap.md)）
+- [紧凑双头多语言语义模型迭代方案（路线 A / Phase 6）](./docs/compact-eou-backchannel-plan.zh-CN.md)（[English](./docs/compact-eou-backchannel-plan.md)）
 
 ```text
 README.md / README.zh-CN.md                         中英文项目文档
@@ -166,12 +168,11 @@ config.example.json                                 JSON 分层配置模板
 docker-compose.yml / Dockerfile                     双容器编排（Go 服务 + Python 推理 Worker）
 inference-worker/                                   Python HTTP/1.1 UDS Worker（多进程池 + ONNX + 单测）
 scripts/                                            voxflow.sh、fetch_models.sh、fetch_eot_bench.py
-web/                                                内嵌模块化 ES 浏览器客户端（app/waveform/transport/worklets）
+web/                                                内嵌模块化 ES 浏览器客户端（app/waveform/transport/arch-graph/inspector/i18n/worklets）
 internal/                                           clock audio vad state arbiter session pacer lang
                                                     provider telemetry telephony experiment replay
                                                     config live rtc ws chunker inference
 eval/{schema,dataset,datasets,configs,scorers,calibrate,synth}
 bench/                                              Tier-A 冒烟测试
-proto/                                              inference.proto
 .golangci.yml                                       golangci-lint v2（含 sloglint）规范
 ```

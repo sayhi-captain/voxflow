@@ -13,9 +13,9 @@ voxflow has completed its core full-duplex verification kernel (Phases 0–5):
 
 | Capability | Current Verified State |
 | :--- | :--- |
-| **Acoustic & Semantic EOU (G1)** | In-process Silero VAD v5 (CGO ONNX **bounded session pool**) + Smart Turn v3.2 int8 ONNX (23 langs) + LiveKit Turn Detector `v0.4.1-intl` (14 langs) with **ASR-confidence & language-support dynamic fusion** over **HTTP/1.1 keep-alive zero-Base64 binary UDS** (`/v1/predict_turn_bin`, `0660` default permissions, per-session ORT locks & immutable `PredictResult`) + language-agnostic `SessionAdapter`. **G1 PASS**: PIR `-67.9%` vs. `fixed-500ms`, Response Gap P50 `-64.0 ms`. |
-| **Full-Duplex Barge-in (G2 / G2-CS / G2-ML)** | Two-stage `Speaking -> InterruptPending (duck) -> Speaking (resume) / Listening (flush)` with **SNR-adaptive `EchoGate`**, zero-hardcoding `UniversalBackchannelClassifier` + pluggable **`ONNXBackchannelClassifier`** (`BACKCHANNEL_MODEL_DIR`), optional `EscapeMatcher` domain hook, **Cartesia word-level timestamp truncation** (`add_timestamps: true`), and Pion WebRTC (Opus 20 ms + RTCP/NACK interceptors + serialized ICE restart + 12 s transient disconnect grace + browser AEC3) with modular ES client (`web/{app,waveform,transport}.js`). **G2, G2-CS & G2-ML (JA/KO/ES/FR/DE/AR/TH + code-switching) PASS**. |
-| **Low-Latency & Agentic Runtime (P0 + P1)** | Punctuation-insensitive side-effect-free speculative LLM prefetch (`prefetch.go`, auto-skipped when tools are configured), `VOXFLOW_FILLER_DIR` pre-cached WAV fillers (`filler.go`), interruptible tool calling (`tools.go` with synchronous side-effect rollback auditing + deterministic **G3 tool-cancel eval gate**), continuous `VOXFLOW_RESPONSIVENESS` `[0.0, 1.0]` control, unified declarative **`internal/lang`** Unicode script & BCP-47 package, idle-parked hashed-wheel pacer with bounded catch-up, multi-process `inference-worker` + **authenticated Prometheus `/metrics`** (`Authorization: Bearer` / `?token=`), and 8 kHz G.711 / Twilio Media Streams adapter (`internal/telephony/twilio.go`). |
+| **Acoustic & Semantic EOU (G1)** | In-process Silero VAD v5 (CGO ONNX **bounded session pool**) + Smart Turn v3.2 int8 ONNX (23 langs) + LiveKit Turn Detector `v0.4.1-intl` (14 langs) with **confidence short-circuit gating** (`INFER_TEXT_EOU_SKIP_LOW=0.15` / `INFER_TEXT_EOU_SKIP_HIGH=0.92`, trailing-digit bypass safeguard, `INFER_TEXT_EOU_ON_PARTIAL=0`) and **ASR-confidence & language-support dynamic fusion** over **HTTP/1.1 keep-alive zero-Base64 binary UDS** (`/v1/predict_turn_bin`, `0660` default permissions, per-session ORT locks & immutable `PredictResult`) + language-agnostic `SessionAdapter`. **G1 PASS**: PIR `-67.9%` vs. `fixed-500ms`, Response Gap P50 `-64.0 ms`. |
+| **Full-Duplex Barge-in (G2 / G2-CS / G2-ML)** | Two-stage `Speaking -> InterruptPending (duck) -> Speaking (resume) / Listening (flush)` with **SNR-adaptive `EchoGate`**, zero-hardcoding `UniversalBackchannelClassifier` + pluggable **`ONNXBackchannelClassifier`** (`BACKCHANNEL_MODEL_DIR`, with **gray-zone pre-filtering**), optional `EscapeMatcher` domain hook, **Cartesia word-level timestamp truncation** (`add_timestamps: true`), and Pion WebRTC (Opus 20 ms + RTCP/NACK interceptors + serialized ICE restart + 12 s transient disconnect grace + browser AEC3) with modular ES client (`web/{app,waveform,transport,arch-graph,inspector,i18n}.js`). **G2, G2-CS & G2-ML (JA/KO/ES/FR/DE/AR/TH + code-switching) PASS**. |
+| **Low-Latency & Agentic Runtime (P0 + P1)** | End-to-end streaming LLM → chunker → Streaming TTS (Cartesia `sonic-3.6` & Deepgram `aura`/`flux` with WS pooling & call-start warm-up), declarative per-language model routing (`internal/provider/capabilities.go`) + unified ASR/LLM/TTS circuit-breaker failover, punctuation-insensitive side-effect-free speculative LLM prefetch (`prefetch.go`, auto-skipped when tools are configured), `VOXFLOW_FILLER_DIR` pre-cached WAV fillers (`filler.go`), interruptible tool calling (`tools.go` with synchronous side-effect rollback auditing + deterministic **G3 tool-cancel eval gate**), continuous `VOXFLOW_RESPONSIVENESS` `[0.0, 1.0]` control, unified declarative **`internal/lang`** Unicode script & BCP-47 package, idle-parked hashed-wheel pacer with bounded catch-up, multi-process `inference-worker` + **authenticated Prometheus `/metrics`** (`Authorization: Bearer` / `?token=`), and 8 kHz G.711 / Twilio Media Streams adapter (`internal/telephony/{twilio,signature}.go`). |
 
 ### Why Roadmap v3?
 
@@ -42,11 +42,11 @@ flowchart LR
         P1C["8 kHz G.711 Resampler +\nTwilio Media Streams Adapter"]
     end
 
-    subgraph P2["P2: Deferred / Trigger-Gated"]
+    subgraph P2["P2 / Phase 6: Inference Evolution & Trigger-Gated Items"]
         P2A["Server-Side NS / BVC\n(PSTN / Noisy Call Centers)"]
         P2B["GPU / Triton Dynamic Batching\n(50+ Concurrent Calls)"]
-        P2C["ONNX Multilingual Backchannel\n(3+ Langs or Real FBR > 5-10%)"]
-        P2D["E2E Task Completion Gate\n(G3 Eval)"]
+        P2C["Route A: Compact Dual-Head Semantic Model\n(Slice 6.1 Gating Done; 6.2–6.4 Planned)"]
+        P2D["E2E Task Completion Gate\n(G3 Core Implemented; LLM-Judge Expansion)"]
     end
 
     P0A --> P1A
@@ -66,12 +66,12 @@ P0 delivers the highest-ROI latency and bilingual reliability wins inside the ex
 
 - **Problem**: During `EvaluatingEOU`, the arbiter waits `W(p)` (typically `200–450 ms`) after silence onset to confirm the user finished speaking. Starting the LLM only after `TurnCommitted` leaves `s4_llm_ttft_ms` (`250–600 ms`) entirely in series with `s1_endpoint_ms`.
 - **Design** (`internal/session/prefetch.go`):
-  - **Trigger**: When `EnablePrefetch` is enabled (`VOXFLOW_ENABLE_PREFETCH=1`) and `eou_prob >= PPrefetch` (default `0.60`, already reserved in `internal/experiment/config.go`) during `EvaluatingEOU` with non-empty user transcript, launch an async speculative LLM stream bound to a dedicated `prefetchCtx`.
+  - **Trigger**: When `EnablePrefetch` is enabled (`VOXFLOW_ENABLE_PREFETCH=1`), no tools are configured (`len(Tools) == 0`), and `eou_prob >= PPrefetch` (default `0.60`) during `EvaluatingEOU` with a non-empty user transcript, launch an async speculative LLM stream bound to a dedicated `prefetchCtx`.
   - **Strict Side-Effect-Free Invariant**:
     - Buffer streamed LLM deltas in memory only.
-    - **NEVER** push text to TTS, **NEVER** mutate `s.hist`, **NEVER** emit `OnTextDelta` to the client, and **NEVER** execute tool calls during speculation.
+    - **NEVER** push text to TTS, **NEVER** mutate `s.hist`, **NEVER** emit `OnTextDelta` to the client, and automatically skip speculative prefetch whenever tools are configured.
   - **Adoption on `TurnCommitted`**:
-    - If the committed user transcript matches the prefetched transcript (exact or whitespace-normalized match), promote the speculative stream into the active `gen`, immediately flush buffered chunks through `internal/chunker` to TTS, and continue streaming remaining deltas.
+    - If the committed user transcript matches the prefetched transcript (punctuation- and whitespace-normalized match), promote the speculative stream into the active `gen`, immediately flush buffered chunks through `internal/chunker` to TTS, and continue streaming remaining deltas.
     - Log `speculative_hit=true` and `speculative_saved_ms` in `turn_committed` / `turn_summary` structured `slog` events.
   - **Clean Cancellation**:
     - On transcript divergence, `SpeechResumed` (`LateContinuation`), barge-in, or session close, cancel `prefetchCtx` and discard the memory buffer with zero observable side effects.
@@ -81,14 +81,14 @@ P0 delivers the highest-ROI latency and bilingual reliability wins inside the ex
 
 - **Problem**: Even with speculative prefetch, slow LLM reasoning, tool calls, or upstream provider jitter can push `s4 + s5` past `800 ms`, causing dead air that prompts users to say "hello?" or repeat themselves.
 - **Design** (`internal/session/filler.go`):
-  - Maintain an in-memory map of pre-synthesized `16 kHz` mono PCM16 filler clips keyed by language (e.g., `en-US`: *"Let me check that."*, *"One moment."*; `zh-CN`: *"好的，我帮您查一下。"*, *"稍等一下。"*) injected via `session.Deps.Fillers`.
+  - Cache pre-synthesized `16 kHz` mono PCM16 filler WAV clips in memory per language (loaded at startup via `VOXFLOW_FILLER_DIR`).
   - When `FillerDelayMs > 0` (`VOXFLOW_FILLER_DELAY_MS`, e.g. `800 ms`) elapses after `TurnCommitted` before the first real TTS audio frame arrives, splice a cached PCM clip directly into outbound playback (`s.pcm`) with **0 ms TTFA**.
   - **Barge-in & Cancellation Safety**: Filler playback obeys the exact same `gen_id`, `PlayoutControl` (`duck`/`resume`/`flush`), and `genCtx` cancellation rules as synthesized TTS, and is **excluded** from `s.hist` so it never pollutes LLM context.
   - Emit structured `filler_played` slog event (`language`, `clip_id`, `delay_ms`).
 
 ### 3.3 Cartesia & Chunker Low-Latency Tuning
 
-- **Cartesia Sonic-3 (`internal/provider/cartesia`)**:
+- **Cartesia Sonic-3.6 (`internal/provider/cartesia`)**:
   - Expose optional `MaxBufferDelayMs` (`CARTESIA_MAX_BUFFER_DELAY_MS`, serialized as `max_buffer_delay_ms` with `omitempty` in `genRequest`).
   - Tuning `max_buffer_delay_ms` to `150–250 ms` (vs. Cartesia's higher default buffering for prosody) reduces `s5_tts_ttfb_ms` on short first chunks without degrading streaming continuity.
 - **Streaming Chunker (`internal/chunker`)**:
@@ -118,9 +118,9 @@ P1 bridges voxflow from a low-latency conversational engine to a production-depl
   - **OpenAI Streaming Adapter (`internal/provider/openai`)**: Serializes `tools` and `role:"tool"` messages; accumulates streamed SSE `delta.tool_calls` fragments by `index` (ID, function name, JSON arguments) and emits completed `ToolCalls` on `finish_reason: "tool_calls"`.
   - **Session Tool Loop (`internal/session/tools.go`)**:
     - Runs up to `MaxToolRounds` (default `4`) per committed turn.
-    - Executes tool calls with `s.genCtx` so any `ResolvedInterrupt` or session close cancels in-flight tools immediately.
+    - Executes tool calls with `s.genCtx` so any `ResolvedInterrupt` or session close cancels in-flight tools immediately, synchronously recording rollback audit entries into conversation history for any already-dispatched side-effect calls.
     - Pairs naturally with **P0 Pre-Cached Fillers**: if a tool call exceeds `FillerDelayMs`, a cached filler masks the wait while `s.genCtx` remains active.
-    - **Safety Boundary**: Speculative prefetch (`P0`) strictly disables tool execution until `TurnCommitted` promotes the generation.
+    - **Safety Boundary**: Speculative prefetch (`P0`) automatically skips speculation whenever tools are configured.
     - Structured `slog` telemetry: `tool_call_started`, `tool_call_completed`, `tool_call_cancelled`.
 
 ```mermaid
@@ -131,7 +131,7 @@ stateDiagram-v2
     EvaluatingEOU --> Thinking : TurnCommitted\n(Adopt Prefetch on Match / Start Gen)
     Thinking --> ToolExecuting : LLMChunk.ToolCalls\n(Bind to genCtx; Filler Timer Active)
     ToolExecuting --> Thinking : Tool Results Appended\n(Next LLM Round <= MaxToolRounds)
-    ToolExecuting --> Listening : User Barge-in / Cancel\n(genCtx Cancelled -> tool_call_cancelled)
+    ToolExecuting --> Listening : User Barge-in / Cancel\n(genCtx Cancelled -> Sync Side-Effect Rollback Audit)
     Thinking --> Speaking : FirstTTSFrame
     Speaking --> InterruptPending : EchoCleanOnset
     InterruptPending --> Speaking : ResolvedResume (Backchannel / Noise)
@@ -144,10 +144,10 @@ stateDiagram-v2
 - **Problem**: A single Python `inference-worker` process is bottlenecked by CPU thread contention and the GIL under concurrent Smart Turn v3.2 + LiveKit Turn Detector `v0.4.1-intl` requests, and structured logs alone are insufficient for real-time capacity alerting and SLO dashboards.
 - **Multi-Process Worker Scaling (`inference-worker/server.py`)**:
   - Introduce `INFER_WORKERS` (default `1` for exact backwards compatibility).
-  - For `INFER_WORKERS > 1`, launch worker processes via `multiprocessing` (`SO_REUSEPORT` for TCP or parent-managed UDS socket pool) with automatic per-worker ONNX intra-op thread budgeting (`cpu_cores / INFER_WORKERS`).
+  - For `INFER_WORKERS > 1`, launch worker processes via `multiprocessing` (`SO_REUSEPORT` for TCP or parent-managed UDS socket pool) with automatic per-worker ONNX intra-op thread budgeting (`cpu_cores / INFER_WORKERS`), HTTP/1.1 keep-alive, per-session ORT locks, and `0660` default UDS permissions (`INFER_SOCKET_MODE`).
   - Expose `/metrics` in standard Prometheus text exposition format: request totals by endpoint/status, inference duration histograms/sums/counts, queue wait ms, and active in-flight gauge.
 - **Zero-Dependency Go Prometheus Registry (`internal/telemetry/prom.go`)**:
-  - Thread-safe, stdlib-only Prometheus text exposition handler (preserving zero external Go deps) wired end-to-end into `live.Server` (WS + WebRTC call gauges and `ObserveEvent` via `recorder` / `transportRecorder`, plus `ToolCallStarted` in `tools.go`), exposing:
+  - Thread-safe, stdlib-only Prometheus text exposition handler (preserving zero external Go deps) wired end-to-end into `live.Server` and `cmd/server` (protected by `VOXFLOW_TOKEN` via `Authorization: Bearer` / `?token=` when configured), exposing:
     - Gauges: `voxflow_active_calls`
     - Counters: `voxflow_turns_committed_total`, `voxflow_speculative_hits_total`, `voxflow_barge_in_total`, `voxflow_tool_calls_total`
     - Histograms: `voxflow_s1_endpoint_ms`, `voxflow_s4_llm_ttft_ms`, `voxflow_s5_tts_ttfb_ms`
@@ -158,10 +158,11 @@ stateDiagram-v2
 - **Pure-Go Codec & Resampling (`internal/audio/resample.go`)**:
   - ITU-T G.711 μ-law and A-law decode/encode tables (zero external deps, allocation-free hot path).
   - `8 kHz -> 16 kHz` upsampler and `16 kHz -> 8 kHz` anti-aliased low-pass downsampler with verified round-trip SNR unit tests.
-- **Twilio Media Streams Adapter (`internal/telephony/twilio.go`)**:
+- **Twilio Media Streams Adapter & Webhook Security (`internal/telephony/{twilio,signature}.go`)**:
   - Implements Twilio Media Streams WebSocket JSON protocol:
     - Inbound: `connected`, `start` (captures `streamSid` / `callSid`), `media` (base64 μ-law 8 kHz -> 16 kHz PCM16), `stop`.
     - Outbound: `media` (16 kHz PCM16 -> 8 kHz μ-law base64), and `clear` event on barge-in `PlayoutFlush` to immediately drain Twilio's jitter buffer.
+  - `ValidateTwilioSignature` (`signature.go`) verifies `X-Twilio-Signature` HMAC-SHA1 headers in constant time.
   - Decoupled from `internal/session` via clean callbacks so the same telephony codec/adapter pattern extends cleanly to Telnyx, Vonage, or SIP/RTP gateways.
 
 ## 5. P2: Deferred / Trigger-Gated Investments
@@ -172,7 +173,7 @@ To keep architecture lean and avoid premature operational overhead, the followin
 | :--- | :--- | :--- | :--- |
 | **Server-Side NS / BVC** (Noise Suppression / Background Voice Cancellation) | Browser WebRTC (`echoCancellation`, `noiseSuppression`, `autoGainControl` via Chrome AEC3) plus `EchoGate` online noise-floor estimation already achieve `0%` FBR in clean/headset conditions. Adding server-side NS on browser audio causes double-processing artifacts and burns 5–15 ms CPU per frame. | PSTN/Twilio deployment where >15% of calls occur in noisy/open-office environments, OR background side-talk drives real-world FBR > `10%`. | Pluggable server-side `AudioPreprocessor` seam before VAD/ASR (e.g., Krisp SDK / DeepFilterNet / RNNoise) enabled **only** for `telephony` / `aec_enabled=false` sessions. |
 | **GPU / Triton Dynamic Batching** | Multi-process CPU INT8 ONNX (`Smart Turn v3.2` ~57 ms P50 + `LiveKit Turn Detector` ~150 ms) handles up to ~30–50 concurrent calls on a standard 8–16 vCPU host within the `150–250 ms` budget without GPU provisioning costs. | Sustained concurrency **>= 50 concurrent calls** per node OR `inference-worker` queue wait `P95 > 40 ms` / degradation rate `> 1%`. | Deploy NVIDIA Triton Inference Server with dynamic batching (`max_queue_delay_microseconds: 5000`) for Smart Turn + Text EOU behind the existing `TurnPredictor` UDS/gRPC interface. |
-| **ONNX Multilingual Backchannel Classifier** | **Implemented** (`ONNXBackchannelClassifier` behind `BACKCHANNEL_MODEL_DIR` + zero-hardcoding `UniversalBackchannelClassifier` fallback; all hardcoded ZH/EN word lists removed). | Mount distilled multilingual INT8 ONNX weights (`mDeBERTa-v3-xs` / `MiniLM`) into `BACKCHANNEL_MODEL_DIR` when semantic single-word disambiguation is needed in production. | Hot-swappable via `BACKCHANNEL_MODEL_DIR` behind `POST /v1/classify_backchannel`. |
+| **Compact Dual-Head Multilingual Semantic Model (Phase 6 / Route A)** | **Slice 6.1 implemented** (`HybridEOUPredictor` confidence short-circuit gating + `ONNXBackchannelClassifier` gray-zone pre-filter); the 378 MB `Qwen2.5-0.5B` model remains the primary CPU concurrency bottleneck. | Need `< 25 ms` CPU semantic latency and `< 100 MB` RSS per worker, or need simultaneous Text EOU + high-accuracy multilingual Backchannel classification. | Follow the [Route A iteration plan](./compact-eou-backchannel-plan.md) (**Slices 6.2–6.4**): distill a single dual-head INT8 ONNX encoder (`jhu-clsp/mmBERT-small` or `mDeBERTa-v3-xs`) to replace both `turn-detector-v0.4.1-intl` and standalone Backchannel ONNX. |
 | **E2E Task Completion Eval Gate (G3)** | **Deterministic core implemented** (`eval/calibrate/g3_tool_eval_test.go`: multi-turn tool completion, argument integrity, Prometheus accounting, and mid-tool-call barge-in cancellation cleanliness). | First production LLM-as-a-judge simulated-user benchmark suite. | Extend with multi-turn simulated-user harness scoring free-form task success via LLM-as-a-judge. |
 
 ## 6. Target Latency Budget (P0 + P1 Combined)

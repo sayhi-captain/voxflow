@@ -5,7 +5,9 @@
     "max_call_minutes": 10,
     "max_silence_timeouts": 3,
     "read_header_timeout_ms": 10000,
-    "shutdown_timeout_ms": 5000,
+    "pre_stop_delay_ms": 5000,
+    "shutdown_timeout_ms": 30000,
+    "drain_timeout_ms": 0,
     "log_level": "info",
     "log_format": "text"
   },
@@ -14,7 +16,7 @@
     "default_language": "multi",
     "max_history": 24,
     "post_playback_echo_guard_ms": 700,
-    "agent_hangup_drain_ms": 650,
+    "agent_hangup_drain_ms": 1500,
     "other_hangup_drain_ms": 150,
     "filler_delay_ms": 0,
     "filler_dir": ""

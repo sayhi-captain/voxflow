@@ -2,42 +2,51 @@
 
 ARG ENABLE_SILERO_ONNX=0
 ARG ORT_VERSION=1.20.1
+# Optional SHA-256 checksums for the downloaded ONNX Runtime archive. When
+# non-empty, builder-1 verifies the downloaded tarball before extracting.
+ARG ORT_SHA256_AMD64=""
+ARG ORT_SHA256_ARM64=""
 
 # ---- Builder (default: zero-CGO Alpine) -------------------------------------
 FROM golang:1.24-alpine AS builder-0
 WORKDIR /src
 
-COPY go.mod go.sum* ./
+COPY go.mod go.sum ./
+RUN go mod download
+
 COPY cmd/ ./cmd/
 COPY eval/ ./eval/
 COPY internal/ ./internal/
-COPY proto/ ./proto/
 COPY web/ ./web/
 
 ARG GO_BUILD_TAGS=""
 RUN mkdir -p /out /ort-lib && \
-    go mod tidy && \
-    CGO_ENABLED=0 go build -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/voxflow-server ./cmd/server && \
-    CGO_ENABLED=0 go build -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/voxflow-replay ./cmd/replay && \
-    CGO_ENABLED=0 go build -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/voxflow-calibrate ./cmd/calibrate && \
-    CGO_ENABLED=0 go build -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/voxflow-synthpause ./cmd/synthpause && \
-    CGO_ENABLED=0 go build -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/voxflow-llmprobe ./cmd/llmprobe
+    CGO_ENABLED=0 go build -mod=readonly -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/voxflow-server ./cmd/server && \
+    CGO_ENABLED=0 go build -mod=readonly -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/voxflow-replay ./cmd/replay && \
+    CGO_ENABLED=0 go build -mod=readonly -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/voxflow-calibrate ./cmd/calibrate && \
+    CGO_ENABLED=0 go build -mod=readonly -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/voxflow-synthpause ./cmd/synthpause && \
+    CGO_ENABLED=0 go build -mod=readonly -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/voxflow-llmprobe ./cmd/llmprobe
 
 # ---- Builder (Silero ONNX: CGO + glibc ONNX Runtime) ------------------------
 FROM golang:1.24-bookworm AS builder-1
 ARG TARGETARCH
 ARG ORT_VERSION=1.20.1
+ARG ORT_SHA256_AMD64=""
+ARG ORT_SHA256_ARM64=""
 WORKDIR /src
 
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates tar pkg-config libopus-dev && \
     rm -rf /var/lib/apt/lists/* && \
     case "${TARGETARCH}" in \
-      amd64) ORT_ARCH="x64" ;; \
-      arm64) ORT_ARCH="aarch64" ;; \
+      amd64) ORT_ARCH="x64"; ORT_SHA256="${ORT_SHA256_AMD64}" ;; \
+      arm64) ORT_ARCH="aarch64"; ORT_SHA256="${ORT_SHA256_ARM64}" ;; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac && \
     curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-${ORT_ARCH}-${ORT_VERSION}.tgz" \
       -o /tmp/ort.tgz && \
+    if [ -n "${ORT_SHA256}" ]; then \
+      echo "${ORT_SHA256}  /tmp/ort.tgz" | sha256sum -c - ; \
+    fi && \
     tar -xzf /tmp/ort.tgz -C /tmp && \
     cp -a "/tmp/onnxruntime-linux-${ORT_ARCH}-${ORT_VERSION}/include/"* /usr/local/include/ && \
     cp -a "/tmp/onnxruntime-linux-${ORT_ARCH}-${ORT_VERSION}/lib/libonnxruntime.so"* /usr/local/lib/ && \
@@ -46,23 +55,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     ldconfig && \
     rm -rf /tmp/ort.tgz "/tmp/onnxruntime-linux-${ORT_ARCH}-${ORT_VERSION}"
 
-COPY go.mod go.sum* ./
+COPY go.mod go.sum ./
+RUN go mod download
+
 COPY cmd/ ./cmd/
 COPY eval/ ./eval/
 COPY internal/ ./internal/
-COPY proto/ ./proto/
 COPY web/ ./web/
 
 ARG GO_BUILD_TAGS="silero_onnx,webrtc_opus"
 RUN mkdir -p /out && \
-    go mod tidy && \
     CGO_ENABLED=1 CGO_CFLAGS="-I/usr/local/include" CGO_LDFLAGS="-L/usr/local/lib -lonnxruntime" \
-      go build -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/voxflow-server ./cmd/server && \
+      go build -mod=readonly -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/voxflow-server ./cmd/server && \
     CGO_ENABLED=1 CGO_CFLAGS="-I/usr/local/include" CGO_LDFLAGS="-L/usr/local/lib -lonnxruntime" \
-      go build -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/voxflow-replay ./cmd/replay && \
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/voxflow-calibrate ./cmd/calibrate && \
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/voxflow-synthpause ./cmd/synthpause && \
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/voxflow-llmprobe ./cmd/llmprobe
+      go build -mod=readonly -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/voxflow-replay ./cmd/replay && \
+    CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/voxflow-calibrate ./cmd/calibrate && \
+    CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/voxflow-synthpause ./cmd/synthpause && \
+    CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/voxflow-llmprobe ./cmd/llmprobe
 
 FROM builder-${ENABLE_SILERO_ONNX} AS builder
 

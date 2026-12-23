@@ -29,8 +29,8 @@ Phase 2 旨在为 `voxflow` 建立生产级的**全双工打断（Full-Duplex Ba
 核心 Phase 2 契约分布在以下模块：
 
 - `internal/state/state.go`：`InterruptPending` 状态及 `EchoCleanOnset` / `ResolvedResume` / `ResolvedInterrupt` 转移表。
-- `proto/inference.proto`：`ClassifyBackchannel(BackchannelRequest) returns (BackchannelResponse)`。
-- `internal/experiment/config.go`：`Barge{OnsetGateMs: 96, DVerifyMs: 450, DLongMs: 700, TIntMs: 1000}` 与 `Playout{SendAheadMs: 100, ClientBufferEstimateMs: 150, FadeOutMs: 10}`。
+- `internal/inference/client.go` 与 `inference-worker/server.py`：`POST /v1/classify_backchannel`（HTTP/1.1 UDS）。
+- `internal/experiment/config.go`（离线回放基线默认值）：`Barge{OnsetGateMs: 96, DVerifyMs: 450, DLongMs: 700, TIntMs: 1000}` 与 `Playout{SendAheadMs: 100, ClientBufferEstimateMs: 150, FadeOutMs: 10}`；实时服务默认配置（`internal/config/defaults.go`）为 `OnsetGateMs: 80`、`DVerifyMs: 250`、`DLongMs: 500`、`EchoEnergyFloorDB: -32.0`、`DuckGain: 0.02`、`DuckRampMs: 20`。
 - `internal/telemetry/event.go`：`InterruptPending`、`BackchannelFiltered`、`EchoSuspected`、`UserInterrupted`、`TTSCancelled`、`PlayoutAck`。
 - `eval/scorers/scorers.go`：`FBR`（`false_barge_in_rate`）、`InterruptionRecall`（`interruption_recall`）、`Time-to-Stop` 与 `False-Interrupt Resume Rate`。
 
@@ -61,7 +61,7 @@ stateDiagram-v2
 
 ```mermaid
 flowchart LR
-    subgraph Client["浏览器 / WebRTC 客户端 (web/{app,waveform,transport}.js)"]
+    subgraph Client["浏览器 / WebRTC 客户端 (web/{app,waveform,transport,arch-graph,inspector,i18n}.js)"]
         Mic["Mic + 浏览器 AEC3 + 16kHz FIR"]
         Player["WebRTC 远端音频 / AudioWorklet 播放器 (Duck / Resume / Fade+Flush / PlayoutAck)"]
     end
@@ -116,26 +116,26 @@ flowchart LR
 在 `internal/arbiter/barge.go` 中实现，与 EOU 策略（`arbiter.go`）职责完全分离：
 
 - **Stage 1：快速进入 `InterruptPending`（目标 `< 100 ms`）**
-  - 触发条件：处于 `Speaking` 且当前轮 `interruptible == true`，`EchoGate` 放行，Silero VAD 连续语音时长达到 `OnsetGateMs`（默认 `96 ms`，即 3 帧 32 ms 块）。
+  - 触发条件：处于 `Speaking` 且当前轮 `interruptible == true`，`EchoGate` 放行，Silero VAD 连续语音时长达到 `OnsetGateMs`（实时服务默认 `80 ms`；离线回放基线默认 `96 ms`，即 3 帧 32 ms 块）。
   - 执行动作：迁移至 `InterruptPending`，发射 `telemetry.InterruptPending`，保持 `genCtx` 存活，向客户端下发 `duck` 衰减增益指令，记录声学真值时间戳 `bargeStartTs`。
 - **Stage 2：多路并行终判（目标 `100–450 ms`）**
   1. **可选业务逃生钩子（`<= 150 ms`）**：通过 `BargeConfig.EscapeMatcher` 或 `INFER_ESCAPE_PHRASES` 按业务注入强打断规则（内核本身**不硬编码任何语种词表**），命中即立即触发 `ResolvedInterrupt`。
   2. **持续说话兜底（`DLongMs`）**：用户持续语音时长达到 `DLongMs`（由连续 `VOXFLOW_RESPONSIVENESS` 与语言无关 `SessionAdapter` 动态调节），触发 `ResolvedInterrupt`。
-  3. **`ClassifyBackchannel` 异步分类（`<= 80 ms` 预算）**：通过 HTTP/1.1 UDS 调用 `POST /v1/classify_backchannel`。默认运行零权重、完全语言无关的声学时长 + Unicode 结构分类器（`UniversalBackchannelClassifier`）；配置 `BACKCHANNEL_MODEL_DIR` 后自动热切换为多语言 ONNX 分类模型（`ONNXBackchannelClassifier`）。
+  3. **`ClassifyBackchannel` 异步分类（`<= 80 ms` 预算）**：通过 HTTP/1.1 UDS 调用 `POST /v1/classify_backchannel`。默认运行零权重、完全语言无关的声学时长 + Unicode 结构分类器（`UniversalBackchannelClassifier`）；配置 `BACKCHANNEL_MODEL_DIR` 后自动热切换为多语言 ONNX 分类模型（`ONNXBackchannelClassifier`），并在推理前执行**灰区前置过滤**（直接短路逃生短语、`?`/`!` 疑问/感叹与明显多单元实质性打断，仅将灰区短句送入 ONNX）。后续将按 [路线 A（Phase 6）](./compact-eou-backchannel-plan.zh-CN.md) 与文本 EOU 合并至单一紧凑双头多语言编码器。
   4. **误打断超时恢复（False Interruption Recovery）**：若 `InterruptPending` 期间用户语音已结束（如咳嗽/关门声），等待 `false_interrupt_resume_ms` 仍无有效 ASR 转写且无新 VAD 触发，自动 `ResolvedResume` 恢复播报。
 
 ### 4.3 全链路取消、淡出与客户端 Flush
 
 确认 `ResolvedInterrupt` 后执行原子取消（`session.interruptLocked`）：
 
-1. **服务端止源**：调用 `s.id.CancelGen(gen)` 与 `s.genCancel()`，立即中止在途 LLM 流、在途工具调用（并将已派发副作用工具的取消审计记录同步写入对话历史）以及 Cartesia Streaming TTS，关闭 `s.ttsIn` 并清空 `s.pcm`。
+1. **服务端止源**：调用 `s.id.CancelGen(gen)` 与 `s.genCancel()`，立即中止在途 LLM 流、在途工具调用（并将已派发副作用工具的取消审计记录同步写入对话历史）以及流式 TTS（Cartesia / Deepgram），关闭 `s.ttsIn` 并清空 `s.pcm`。
 2. **遥测记录**：发射 `telemetry.UserInterrupted`（携带 `barge_detect_ms`、`arbitration_ms`、`reason`）与 `telemetry.TTSCancelled`（`reason: "user_barge_in"`）。
 3. **新轮交接**：调用 `s.id.NextTurn()`，将 `barge.finals`/`barge.interim` 移交为新轮 `s.finals`/`s.interim`，保留 `s.userSpeaking` 与 `s.pendingEnd`，无缝衔接 Phase 1 EOU 状态机。
 4. **播控协议（`internal/live/transport.go`、`web/transport.js` 与 `web/player-worklet.js`）**：
 
 ```json
-// Server -> Client: 软暂停 / 音量衰减
-{"type": "playout_control", "action": "duck", "gen_id": 4, "gain": 0.15, "ramp_ms": 20}
+// Server -> Client: 软暂停 / 音量衰减（默认 DuckGain = 0.02）
+{"type": "playout_control", "action": "duck", "gen_id": 4, "gain": 0.02, "ramp_ms": 20}
 
 // Server -> Client: 误打断恢复播报
 {"type": "playout_control", "action": "resume", "gen_id": 4, "ramp_ms": 20}
@@ -157,7 +157,7 @@ flowchart LR
 
 - `internal/live/transport.go` 定义统一的 `CallTransport` 接口，由 WebSocket（`ws_transport.go`）与 **Pion WebRTC**（`internal/rtc/`）共同实现。
 - `internal/rtc/` 采用 Opus 20 ms 帧与 UDP/SRTP 传输，注册 Pion 默认 RTCP/NACK 拦截器（`webrtc.RegisterDefaultInterceptors`），按 peer 串行化 `/rtc/restart` ICE Restart，并引入 **12 秒瞬断宽限窗口**（`Disconnected`/`Failed` 启动宽限计时器，`Connected` 自动取消，`Closed` 立即销毁）。
-- 浏览器侧传输逻辑独立封装于 `web/transport.js`，与 `web/waveform.js`、`web/app.js` 解耦。
+- 浏览器侧传输逻辑独立封装于 `web/transport.js`，与 `web/waveform.js`、`web/app.js`、`web/arch-graph.js`、`web/inspector.js` 及 `web/i18n.js` 解耦。
 
 ### 4.6 评测体系、双工仿真回放与 G2 门禁
 
