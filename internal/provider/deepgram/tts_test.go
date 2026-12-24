@@ -631,3 +631,88 @@ func TestTTSWarmLanguagesPrewarmsDistinctPools(t *testing.T) {
 		t.Fatalf("expected exactly 2 deduplicated model pools, got %v", warmedModels)
 	}
 }
+
+func TestTTSFluxV2IgnoresFlushedBeforeAudioAndCompletesOnSpeechMetadata(t *testing.T) {
+	// Reproduces the live /v2/speak (Flux TTS) turn sequence where the server
+	// emits Flushed upon receiving Flush BEFORE audio frames finish streaming,
+	// followed by binary PCM frames and finally SpeechMetadata.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&ws.Upgrader{}).Accept(w, r)
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+
+		_ = c.WriteText(`{"type":"Connected","request_id":"req-1"}`)
+		for {
+			op, data, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			if op != ws.OpText {
+				continue
+			}
+			var m struct {
+				Type string `json:"type"`
+			}
+			_ = json.Unmarshal(data, &m)
+			switch m.Type {
+			case "Flush":
+				_ = c.WriteText(`{"type":"SpeechStarted","speech_id":"dg_sp_0123456789ab"}`)
+				_ = c.WriteText(`{"type":"Flushed","speech_id":"dg_sp_0123456789ab"}`)
+				buf := make([]byte, 4)
+				binary.LittleEndian.PutUint16(buf[0:], 321)
+				binary.LittleEndian.PutUint16(buf[2:], 654)
+				_ = c.WriteBinary(buf)
+				_ = c.WriteText(`{"type":"SpeechMetadata","speech_id":"dg_sp_0123456789ab"}`)
+			case "Close":
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	tts, err := NewTTS(TTSConfig{
+		APIKey: "dg-secret",
+		URL:    "ws" + strings.TrimPrefix(srv.URL, "http"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tts.Close() }()
+
+	got := make(chan provider.TTSAudio, 8)
+	in, err := tts.Open(context.Background(), provider.TTSRequest{Language: "zh"}, func(a provider.TTSAudio) {
+		got <- a
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := in.Push("哈喽，", false); err != nil {
+		t.Fatalf("Push 1: %v", err)
+	}
+	if err := in.Push("有什么可以帮你的？", true); err != nil {
+		t.Fatalf("Push 2: %v", err)
+	}
+
+	var samples []int16
+	var sawFinal bool
+	deadline := time.After(2 * time.Second)
+	for !sawFinal {
+		select {
+		case a := <-got:
+			if a.Err != nil {
+				t.Fatalf("unexpected err: %v", a.Err)
+			}
+			samples = append(samples, a.PCM...)
+			if a.Final {
+				sawFinal = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for Flux v2 SpeechMetadata")
+		}
+	}
+	if len(samples) != 2 || samples[0] != 321 || samples[1] != 654 {
+		t.Fatalf("samples = %v, want [321 654] (Flushed must not terminate Flux v2 stream before audio)", samples)
+	}
+}

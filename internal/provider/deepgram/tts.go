@@ -505,6 +505,7 @@ func (g *ttsGen) closeSocket() {
 
 type speakServerMsg struct {
 	Type        string `json:"type"`
+	Code        string `json:"code"`
 	Description string `json:"description"`
 	Message     string `json:"message"`
 	ErrMsg      string `json:"err_msg"`
@@ -587,6 +588,11 @@ func (g *ttsGen) handleTextFrame(data []byte) (done bool) {
 	}
 	switch m.Type {
 	case "Flushed":
+		// On Flux (/v2/speak), Flushed only acknowledges Flush before audio
+		// finishes streaming; SpeechMetadata is the sole end-of-turn signal.
+		if g.isFlux {
+			return false
+		}
 		if !g.onFlushedAck() {
 			return false
 		}
@@ -604,6 +610,15 @@ func (g *ttsGen) handleTextFrame(data []byte) (done bool) {
 			g.sink(provider.TTSAudio{Final: true})
 		}
 		return true
+	case "Warning":
+		if g.t.cfg.Log != nil {
+			g.t.cfg.Log.LogAttrs(g.ctx, slog.LevelWarn, "deepgram_tts_warning",
+				slog.String("model", g.model),
+				slog.String("code", m.Code),
+				slog.String("detail", speakErrorDetail(m, data)),
+			)
+		}
+		return false
 	case "Error":
 		g.closeSocket()
 		if g.ctx.Err() == nil {
