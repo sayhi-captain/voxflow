@@ -121,13 +121,17 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 		rawEscape = strings.TrimSpace(getenv("INFER_ESCAPE_PHRASES"))
 	}
 	if rawEscape != "" {
-		var list []string
-		for _, item := range strings.Split(rawEscape, ",") {
-			if s := strings.TrimSpace(item); s != "" {
-				list = append(list, s)
+		if strings.EqualFold(rawEscape, "none") || strings.EqualFold(rawEscape, "off") {
+			cfg.BargeIn.EscapePhrases = nil
+		} else {
+			var list []string
+			for _, item := range strings.Split(rawEscape, ",") {
+				if s := strings.TrimSpace(item); s != "" {
+					list = append(list, s)
+				}
 			}
+			cfg.BargeIn.EscapePhrases = list
 		}
-		cfg.BargeIn.EscapePhrases = list
 	}
 
 	for _, fn := range []func() error{

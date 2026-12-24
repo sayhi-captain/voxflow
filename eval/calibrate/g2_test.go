@@ -198,9 +198,9 @@ func TestDuplexG2BareShortCommands(t *testing.T) {
 		{name: "bc_zh_haode", kind: dataset.SpanBackchannel, overlapMs: 280, asrText: "好的", asrDelay: 160},
 	}
 
-	// Load through the real server config path (VOXFLOW_RESPONSIVENESS=0.5 ->
-	// OnsetGateMs=96, DVerifyMs=270, DLongMs=560) with INFER_ESCAPE_PHRASES wired
-	// into BargeConfig().EscapeMatcher.
+	// Load through the real shipped server defaults (VOXFLOW_RESPONSIVENESS=0.5 ->
+	// OnsetGateMs=96, DVerifyMs=270, DLongMs=560) with NO test-injected
+	// INFER_ESCAPE_PHRASES override, verifying shipped EN+ZH defaults end-to-end.
 	env := map[string]string{
 		"DEEPGRAM_API_KEY":       "dg-test",
 		"OPENAI_API_KEY":         "oa-test",
@@ -208,7 +208,6 @@ func TestDuplexG2BareShortCommands(t *testing.T) {
 		"CARTESIA_API_KEY":       "ct-test",
 		"CARTESIA_VOICE_ID":      "v-test",
 		"VOXFLOW_RESPONSIVENESS": "0.5",
-		"INFER_ESCAPE_PHRASES":   "stop,wait,hold on,不对,停下,等等,换一个",
 	}
 	srvCfg, err := config.Load("", func(k string) string { return env[k] })
 	if err != nil {

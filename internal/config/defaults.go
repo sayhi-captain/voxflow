@@ -83,6 +83,7 @@ func Default() Config {
 			DuckGain:               0.02,
 			DuckRampMs:             20,
 			FadeOutMs:              exp.Playout.FadeOutMs,
+			EscapePhrases:          []string{"stop", "wait", "hold on", "不对", "停下", "等等", "换一个"},
 		},
 		Chunker: ChunkerConfig{
 			MinSentence:        chunker.DefaultMinSentence,

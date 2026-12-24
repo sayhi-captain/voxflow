@@ -236,6 +236,14 @@ func TestContinuousResponsivenessAndExplicitOverride(t *testing.T) {
 		t.Fatalf("responsiveness=0.5 Endpoint = %+v, want recalibrated 300/1350/0.92/0.60", cfgBal.Endpoint)
 	}
 
+	// Shipped defaults include EN+ZH bare short commands out of the box.
+	defMatcher := defCfg.BargeConfig().EscapeMatcher
+	if defMatcher == nil || !defMatcher("stop.") || !defMatcher("Wait") || !defMatcher("hold on") ||
+		!defMatcher("不对") || !defMatcher("停下") || !defMatcher("等等") || !defMatcher("换一个") ||
+		defMatcher("no problem") || defMatcher("I know") {
+		t.Fatalf("unexpected default EscapeMatcher behavior for phrases=%v", defCfg.BargeIn.EscapePhrases)
+	}
+
 	// Escape phrases wire directly from env into BargeConfig().EscapeMatcher.
 	escEnv := baseEnv()
 	escEnv["INFER_ESCAPE_PHRASES"] = "stop, wait, hold on"
@@ -255,6 +263,14 @@ func TestContinuousResponsivenessAndExplicitOverride(t *testing.T) {
 	matcher2 := escCfg2.BargeConfig().EscapeMatcher
 	if matcher2 == nil || !matcher2("cancel") || matcher2("stop") {
 		t.Fatalf("VOXFLOW_BARGE_ESCAPE_PHRASES should override INFER_ESCAPE_PHRASES, got %v", escCfg2.BargeIn.EscapePhrases)
+	}
+	escEnv["VOXFLOW_BARGE_ESCAPE_PHRASES"] = "none"
+	escCfgOff, err := Load("", mapGetter(escEnv))
+	if err != nil {
+		t.Fatalf("Load(VOXFLOW_BARGE_ESCAPE_PHRASES=none) failed: %v", err)
+	}
+	if escCfgOff.BargeConfig().EscapeMatcher != nil || len(escCfgOff.BargeIn.EscapePhrases) != 0 {
+		t.Fatalf("VOXFLOW_BARGE_ESCAPE_PHRASES=none should disable EscapeMatcher, got %v", escCfgOff.BargeIn.EscapePhrases)
 	}
 
 	// Out-of-range responsiveness must fail fast.
