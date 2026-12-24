@@ -116,6 +116,19 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 		}
 		cfg.WebRTC.ICEServers = list
 	}
+	rawEscape := strings.TrimSpace(getenv("VOXFLOW_BARGE_ESCAPE_PHRASES"))
+	if rawEscape == "" {
+		rawEscape = strings.TrimSpace(getenv("INFER_ESCAPE_PHRASES"))
+	}
+	if rawEscape != "" {
+		var list []string
+		for _, item := range strings.Split(rawEscape, ",") {
+			if s := strings.TrimSpace(item); s != "" {
+				list = append(list, s)
+			}
+		}
+		cfg.BargeIn.EscapePhrases = list
+	}
 
 	for _, fn := range []func() error{
 		func() error { return num("VOXFLOW_WEBRTC_PORT", &cfg.WebRTC.Port) },

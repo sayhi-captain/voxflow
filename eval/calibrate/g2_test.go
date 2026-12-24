@@ -8,6 +8,7 @@ import (
 	"github.com/sayhi-captain/voxflow/eval/scorers"
 	"github.com/sayhi-captain/voxflow/internal/arbiter"
 	"github.com/sayhi-captain/voxflow/internal/audio"
+	"github.com/sayhi-captain/voxflow/internal/config"
 	"github.com/sayhi-captain/voxflow/internal/experiment"
 	"github.com/sayhi-captain/voxflow/internal/replay"
 )
@@ -132,20 +133,10 @@ func deref(p *float64) float64 {
 	return *p
 }
 
-func runDuplexSuiteWithEscape(t *testing.T, strategy string, cases []duplexCase, escape func(string) bool) scorers.Summary {
+func runDuplexSuiteWithBargeCfg(t *testing.T, bargeCfg arbiter.BargeConfig, cases []duplexCase) scorers.Summary {
 	t.Helper()
 	cfg := experiment.Default()
 	cfg.Providers.MockReplyDurationMs = 3000
-
-	bargeCfg := arbiter.DefaultBargeConfig()
-	bargeCfg.Strategy = strategy
-	bargeCfg.OnsetGateMs = 96
-	bargeCfg.DVerifyMs = 450
-	bargeCfg.DLongMs = 700
-	bargeCfg.FalseInterruptResumeMs = 500
-	bargeCfg.BoundaryStartMs = 300
-	bargeCfg.AECWarmupMs = 0
-	bargeCfg.EscapeMatcher = escape
 
 	var fileScores []scorers.FileScore
 	for _, tc := range cases {
@@ -171,7 +162,7 @@ func runDuplexSuiteWithEscape(t *testing.T, strategy string, cases []duplexCase,
 			TailMs:    1500,
 		})
 		if err != nil {
-			t.Fatalf("%s (%s): %v", tc.name, strategy, err)
+			t.Fatalf("%s (%s): %v", tc.name, bargeCfg.Strategy, err)
 		}
 
 		ann := &dataset.Annotation{
@@ -194,24 +185,45 @@ func TestDuplexG2BareShortCommands(t *testing.T) {
 	cases := []duplexCase{
 		{name: "cmd_stop", kind: dataset.SpanInterrupt, overlapMs: 320, asrText: "stop", asrDelay: 120},
 		{name: "cmd_wait", kind: dataset.SpanInterrupt, overlapMs: 340, asrText: "wait", asrDelay: 120},
-		{name: "cmd_no", kind: dataset.SpanInterrupt, overlapMs: 300, asrText: "no", asrDelay: 120},
+		{name: "cmd_hold_on", kind: dataset.SpanInterrupt, overlapMs: 340, asrText: "hold on", asrDelay: 120},
 		{name: "cmd_stop_dot", kind: dataset.SpanInterrupt, overlapMs: 340, asrText: "stop.", asrDelay: 120},
 		{name: "cmd_zh_budui", kind: dataset.SpanInterrupt, overlapMs: 360, asrText: "不对", asrDelay: 130},
 		{name: "cmd_zh_tingxia", kind: dataset.SpanInterrupt, overlapMs: 360, asrText: "停下", asrDelay: 130},
 		{name: "cmd_zh_dengdeng", kind: dataset.SpanInterrupt, overlapMs: 380, asrText: "等等", asrDelay: 130},
 		{name: "cmd_zh_huanyige", kind: dataset.SpanInterrupt, overlapMs: 420, asrText: "换一个", asrDelay: 140},
 		{name: "bc_en_know", kind: dataset.SpanBackchannel, overlapMs: 280, asrText: "I know", asrDelay: 140},
+		{name: "bc_en_no_problem", kind: dataset.SpanBackchannel, overlapMs: 280, asrText: "no problem", asrDelay: 140},
 		{name: "bc_en_uhhuh", kind: dataset.SpanBackchannel, overlapMs: 260, asrText: "uh-huh", asrDelay: 150},
 		{name: "bc_zh_en", kind: dataset.SpanBackchannel, overlapMs: 260, asrText: "嗯", asrDelay: 150},
 		{name: "bc_zh_haode", kind: dataset.SpanBackchannel, overlapMs: 280, asrText: "好的", asrDelay: 160},
 	}
 
-	escape := arbiter.NewEscapePhraseMatcher([]string{"stop", "wait", "no", "不对", "停下", "等等", "换一个"})
-	vadOnly := runDuplexSuiteWithEscape(t, arbiter.BargeVADOnly, cases, nil)
-	twoStage := runDuplexSuiteWithEscape(t, arbiter.BargeTwoStage, cases, escape)
+	// Load through the real server config path (VOXFLOW_RESPONSIVENESS=0.5 ->
+	// OnsetGateMs=96, DVerifyMs=270, DLongMs=560) with INFER_ESCAPE_PHRASES wired
+	// into BargeConfig().EscapeMatcher.
+	env := map[string]string{
+		"DEEPGRAM_API_KEY":       "dg-test",
+		"OPENAI_API_KEY":         "oa-test",
+		"OPENAI_MODEL":           "gpt-4o-mini",
+		"CARTESIA_API_KEY":       "ct-test",
+		"CARTESIA_VOICE_ID":      "v-test",
+		"VOXFLOW_RESPONSIVENESS": "0.5",
+		"INFER_ESCAPE_PHRASES":   "stop,wait,hold on,不对,停下,等等,换一个",
+	}
+	srvCfg, err := config.Load("", func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	twoStageCfg := srvCfg.BargeConfig()
+	vadOnlyCfg := twoStageCfg
+	vadOnlyCfg.Strategy = arbiter.BargeVADOnly
+	vadOnlyCfg.EscapeMatcher = nil
+
+	vadOnly := runDuplexSuiteWithBargeCfg(t, vadOnlyCfg, cases)
+	twoStage := runDuplexSuiteWithBargeCfg(t, twoStageCfg, cases)
 	rep := CompareG2(vadOnly, twoStage, DefaultG2Thresholds())
 
-	t.Logf("Bare short commands (two-stage + boundary escape): recall=%.2f fbr=%.2f p50=%.1fms p95=%.1fms pass=%v failures=%v",
+	t.Logf("Bare short commands (server config r=0.5 + wired escape): recall=%.2f fbr=%.2f p50=%.1fms p95=%.1fms pass=%v failures=%v",
 		deref(twoStage.InterruptionRecall), deref(twoStage.FBR),
 		deref(twoStage.TimeToStopP50), deref(twoStage.TimeToStopP95), rep.Pass, rep.Failures)
 
@@ -222,6 +234,6 @@ func TestDuplexG2BareShortCommands(t *testing.T) {
 		t.Fatalf("expected 100%% recall on bare short commands, got %.2f", deref(twoStage.InterruptionRecall))
 	}
 	if deref(twoStage.FBR) > 0.0 {
-		t.Fatalf("expected 0%% false barge-in (including 'I know' word-boundary safety), got %.2f", deref(twoStage.FBR))
+		t.Fatalf("expected 0%% false barge-in (including 'I know' and 'no problem' safety), got %.2f", deref(twoStage.FBR))
 	}
 }

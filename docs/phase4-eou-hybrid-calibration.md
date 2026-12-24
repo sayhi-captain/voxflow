@@ -4,7 +4,7 @@
   <strong>English</strong> | <a href="./phase4-eou-hybrid-calibration.zh-CN.md">简体中文</a>
 </p>
 
-> **Non-Commercial Notice**: This repository is a **strictly non-commercial personal learning and research project** built to study end-to-end full-duplex voice agent pipelines and frontier turn-taking / barge-in techniques. Third-party model weights remain subject to their respective upstream licenses.  
+> **Local Personal Learning & License Notice**: This repository is **strictly for local personal learning and research** — **no commercial use and no public release/redistribution of weights or derived models**. `livekit/turn-detector` is governed by the LiveKit Model License (which restricts standalone use outside LiveKit Agents and prohibits using its outputs to develop non-LiveKit models, with no personal/research exception); any local experiments here are strictly private and never redistributed. For external/redistributable deployments, disable Text EOU via `TEXT_EOU_MODEL_DIR=off`.  
 > **Conclusion**: Recalibrating LiveKit Turn Detector's language threshold midpoint (`INFER_TEXT_EOU_THRESH_SCALE=3.0`), removing the high-confidence acoustic short-circuit (`INFER_TEXT_EOU_SKIP_HIGH=1.0`), reducing text fusion weight (`INFER_TEXT_EOU_WEIGHT=0.45`), and pairing with `w_max_ms=1350` shifts the **PIR vs. Response Gap P95 Pareto frontier inward**, simultaneously outperforming both Audio-Only (`Smart Turn v3.2`) and Default Hybrid on **Overall PIR, EN PIR, ZH PIR, and Response Gap P95** on the locked held-out test split (`1,462` turns).
 
 ## 1. Motivation & Experimental Protocol
@@ -69,16 +69,17 @@ Running the single dev winner **`cand-I`** once on the locked held-out test set 
 | Held-Out Test Arm | Overall PIR (Rel. Red.) | Gap P50 / P95 | EN PIR / P95 | ZH PIR / P95 (FI) | G1 Gate |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | `baseline-fixed500` | `0.398` (—) | `425 / 521 ms` | `0.445 / 489 ms` | `0.289 / 796 ms` (156) | Baseline |
-| `audio-only-fixed` | `0.122` (`-69.5%`) | `337 / 1609 ms` | `0.109 / 1577 ms` | `0.152 / 1622 ms` (82) | **PASS** |
-| `hybrid-audio-text` (old default) | `0.138` (`-65.5%`) | `329 / 1449 ms` | `0.120 / 1449 ms` | `0.180 / 1471 ms` (97) | **PASS** |
-| **`hybrid-recal-candI` (new default)** | **`0.117` (`-70.6%`)** | **`389 / 1481 ms`** | **`0.107 / 1481 ms`** | **`0.141 / 1468 ms` (76)** | **PASS** |
+| `audio-only-fixed` (`w_max=1500`) | `0.122` (`-69.5%`) | `337 / 1609 ms` | `0.109 / 1577 ms` | `0.152 / 1622 ms` (82) | **PASS** |
+| `hybrid-audio-text` (old default, `w_max=1500`) | `0.138` (`-65.5%`) | `329 / 1449 ms` | `0.120 / 1449 ms` | `0.180 / 1471 ms` (97) | **PASS** |
+| **`hybrid-recal-candI` (new default, `w_max=1350`)** | **`0.117` (`-70.6%`)** | **`389 / 1481 ms`** | **`0.107 / 1481 ms`** | **`0.141 / 1468 ms` (76)** | **PASS** |
 
-- **Vs. Audio-Only**: Beats Audio-Only on every primary metric simultaneously — Overall PIR (`0.122 -> 0.117`), EN PIR (`0.109 -> 0.107`), ZH PIR (`0.152 -> 0.141`, `-7.3%`), Overall P95 (`1609 -> 1481 ms`, `-128 ms`), EN P95 (`-96 ms`), and ZH P95 (`1622 -> 1468 ms`, `-154 ms`), with P50 (`389 ms`) remaining `-36 ms` faster than the `fixed-500ms` baseline.
+- **Confounder & Baseline Notes**: `w_min_ms=300`, `p_hi=0.92`, and `p_lo=0.60` were carried over from `eval/configs/dynamic_prob_conservative.json` (only `w_max_ms` was reduced from `1500` to `1350`). In the held-out table above, `audio-only-fixed` ran at `w_max=1500` while `hybrid-recal-candI` ran at `w_max=1350`, so the held-out P95 gain (`-128 ms`) includes the `w_max` reduction; the unconfounded equal-`w_max=1350` comparison is shown on dev (`cand-H` vs `cand-I`: PIR `0.161 -> 0.144`, ZH PIR `0.181 -> 0.157`, P95 `1427` vs `1443 ms`). Note also that on held-out, PIR improves from `0.122` to `0.117` (~9 fewer false interrupts out of `1,810` pauses) while Gap P50 is `+52 ms` slower (`389` vs `337 ms`); a like-for-like `audio-only` (`w_max=1350`) held-out run should be checked before deciding whether Phase 6 requires a text EOU head.
+- **Committed Score Artifacts**: Summary scores and verdicts are committed under `eval/results/g1-heldout/` (`baseline-fixed500.scores.json`, `audio-only-wmax1500.scores.json`, `hybrid-default-wmax1500.scores.json`, `hybrid-recal-wmax1350.scores.json`, `verdict-hybrid-recal-wmax1350.json`), and the split script is committed at `scripts/split_eot_bench.py`.
 - **Vs. Old Hybrid Default**: Cuts Overall PIR by **-15.2%** (`0.138 -> 0.117`) and ZH PIR by **-21.6%** (`0.180 -> 0.141`, `97 -> 76`), while keeping ZH P95 `3 ms` lower (`1468` vs `1471 ms`).
 
 ## 5. Adopted Default Hybrid Preset & Reproduction
 
-The recalibrated preset is now wired as the default Hybrid configuration across `inference-worker/server.py`, `docker-compose.yml`, `.env.example`, and `eval/configs/dynamic_prob_hybrid_recalibrated.json`:
+The recalibrated preset (`w_min=300 ms`, `w_max=1350 ms`, `p_hi=0.92`, `p_lo=0.60`) is now wired end-to-end across both the Go server defaults (`internal/config/defaults.go` and `internal/config/responsiveness.go` at `VOXFLOW_RESPONSIVENESS=0.5`) and the Python worker fusion defaults (`inference-worker/server.py`, `docker-compose.yml`, `.env.example`, and `eval/configs/dynamic_prob_hybrid_recalibrated.json`):
 
 ```sh
 # inference-worker environment defaults

@@ -1,0 +1,27 @@
+{
+  "experiment_id": "dynamic_prob_conservative",
+  "dataset": "eot-bench-test-70",
+  "quality": "ok",
+  "summary": {
+    "files": 1462,
+    "pause_spans": 1810,
+    "pir": 0.12154696132596685,
+    "pir_commit": 0.130939226519337,
+    "eot_spans": 1462,
+    "no_response": 32,
+    "response_gap_p50_ms": 337,
+    "response_gap_p95_ms": 1609,
+    "excess_wait_p50_ms": 12,
+    "excess_wait_p95_ms": 1284,
+    "quiet_spans": 0,
+    "false_barge_in_rate": null,
+    "interrupt_spans": 0,
+    "interruption_recall": null
+  },
+  "gate_notes": {
+    "G1": "relative PIR reduction \u003e= 50% vs locked fixed-500 baseline, median response gap \u003c= baseline + 100 ms",
+    "G1_baseline": "non-baseline arm (dynamic_prob, fixed_silence_ms=500); G1 baseline is locked to fixed 500 ms",
+    "asr_mode": "replay",
+    "require_text": "true"
+  }
+}

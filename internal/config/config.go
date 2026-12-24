@@ -67,18 +67,19 @@ type WebRTCConfig struct {
 
 // BargeInConfig holds full-duplex barge-in and echo-gate settings.
 type BargeInConfig struct {
-	OnsetGateMs            int     `json:"onset_gate_ms"`
-	DVerifyMs              int     `json:"d_verify_ms"`
-	DLongMs                int     `json:"d_long_ms"`
-	FalseInterruptResumeMs int     `json:"false_interrupt_resume_ms"`
-	BoundaryStartMs        int     `json:"boundary_start_ms"`
-	BoundaryEndMs          int     `json:"boundary_end_ms"`
-	AECWarmupMs            int     `json:"aec_warmup_ms"`
-	EchoEnergyFloorDB      float64 `json:"echo_energy_floor_db"`
-	BCThreshold            float64 `json:"bc_threshold"`
-	DuckGain               float64 `json:"duck_gain"`
-	DuckRampMs             int     `json:"duck_ramp_ms"`
-	FadeOutMs              int     `json:"fade_out_ms"`
+	OnsetGateMs            int      `json:"onset_gate_ms"`
+	DVerifyMs              int      `json:"d_verify_ms"`
+	DLongMs                int      `json:"d_long_ms"`
+	FalseInterruptResumeMs int      `json:"false_interrupt_resume_ms"`
+	BoundaryStartMs        int      `json:"boundary_start_ms"`
+	BoundaryEndMs          int      `json:"boundary_end_ms"`
+	AECWarmupMs            int      `json:"aec_warmup_ms"`
+	EchoEnergyFloorDB      float64  `json:"echo_energy_floor_db"`
+	BCThreshold            float64  `json:"bc_threshold"`
+	DuckGain               float64  `json:"duck_gain"`
+	DuckRampMs             int      `json:"duck_ramp_ms"`
+	FadeOutMs              int      `json:"fade_out_ms"`
+	EscapePhrases          []string `json:"escape_phrases,omitempty"`
 }
 
 // ServerConfig holds HTTP server, call-limit, shutdown, and logging settings.

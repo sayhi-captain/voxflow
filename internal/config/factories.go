@@ -33,6 +33,7 @@ func (c Config) BargeConfig() arbiter.BargeConfig {
 		BCThreshold:            c.BargeIn.BCThreshold,
 		DuckGain:               c.BargeIn.DuckGain,
 		DuckRampMs:             c.BargeIn.DuckRampMs,
+		EscapeMatcher:          arbiter.NewEscapePhraseMatcher(c.BargeIn.EscapePhrases),
 	}
 }
 

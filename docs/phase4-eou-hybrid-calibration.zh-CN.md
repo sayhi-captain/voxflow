@@ -4,7 +4,7 @@
   <a href="./phase4-eou-hybrid-calibration.md">English</a> | <strong>简体中文</strong>
 </p>
 
-> **非商业使用声明**：本项目为**严格非商业性质的个人学习与技术研究项目**，仅用于理解全双工实时语音交互链路与前沿判停/打断机制，不用于商业化部署。所引用的第三方模型权重仍受各自上游许可协议约束。  
+> **本地个人学习与许可声明**：本项目**严格仅限本地个人学习与技术研究使用，不发布、不商用、不对外分发任何模型权重或蒸馏派生模型**。`livekit/turn-detector` 受 LiveKit Model License 约束（禁止在 LiveKit Agents 之外单独使用，并禁止使用其输出开发非 LiveKit 模型，且无个人/学术例外）；本文涉及该模型的本地实验严格限于个人本地环境、永不对外发布。如需对外使用或分发，请设 `TEXT_EOU_MODEL_DIR=off` 切至纯声学模式。  
 > **核心结论**：将 LiveKit Turn Detector 的语言阈值中点缩放 3 倍（`INFER_TEXT_EOU_THRESH_SCALE=3.0`）、放开高声学置信度短路（`INFER_TEXT_EOU_SKIP_HIGH=1.0`）、下调文本融合权重（`INFER_TEXT_EOU_WEIGHT=0.45`）并配合 `w_max_ms=1350`，能够**真正将 PIR vs. Response Gap P95 的帕累托前沿向内推移**；在完全隔离的 `1,462` 条测试集上，在 **总体 PIR、英文 PIR、中文 PIR 以及整体/中英文 Gap P95** 全部维度上同时优于纯声学基线（`Smart Turn v3.2`）和旧版默认 Hybrid。
 
 ## 1. 调优背景与防泄露实验协议
@@ -69,16 +69,17 @@
 | 隔离测试集实验组 | 总体 PIR（相对降幅） | Gap P50 / P95 | EN PIR / P95 | ZH PIR / P95（误抢数） | G1 门禁 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | `baseline-fixed500` | `0.398`（—） | `425 / 521 ms` | `0.445 / 489 ms` | `0.289 / 796 ms`（156） | 基线 |
-| `audio-only-fixed` | `0.122`（`-69.5%`） | `337 / 1609 ms` | `0.109 / 1577 ms` | `0.152 / 1622 ms`（82） | **PASS** |
-| `hybrid-audio-text`（旧默认） | `0.138`（`-65.5%`） | `329 / 1449 ms` | `0.120 / 1449 ms` | `0.180 / 1471 ms`（97） | **PASS** |
-| **`hybrid-recal-candI`（新默认）** | **`0.117`（`-70.6%`）** | **`389 / 1481 ms`** | **`0.107 / 1481 ms`** | **`0.141 / 1468 ms`（76）** | **PASS** |
+| `audio-only-fixed`（`w_max=1500`） | `0.122`（`-69.5%`） | `337 / 1609 ms` | `0.109 / 1577 ms` | `0.152 / 1622 ms`（82） | **PASS** |
+| `hybrid-audio-text`（旧默认，`w_max=1500`） | `0.138`（`-65.5%`） | `329 / 1449 ms` | `0.120 / 1449 ms` | `0.180 / 1471 ms`（97） | **PASS** |
+| **`hybrid-recal-candI`（新默认，`w_max=1350`）** | **`0.117`（`-70.6%`）** | **`389 / 1481 ms`** | **`0.107 / 1481 ms`** | **`0.141 / 1468 ms`（76）** | **PASS** |
 
-- **对比纯声学基线（`audio-only-fixed`）**：在总体 PIR（`0.122 -> 0.117`）、英文 PIR（`0.109 -> 0.107`）、中文 PIR（`0.152 -> 0.141`，`-7.3%`）、总体 P95（`-128 ms`）、英文 P95（`-96 ms`）与中文 P95（`-154 ms`）上**全维度占优**，仅 P50 小幅上升 `52 ms`（`389 ms`，仍快于基线 `-36 ms`）。
+- **混杂因素与基线说明**：`w_min_ms=300`、`p_hi=0.92`、`p_lo=0.60` 沿用自 `eval/configs/dynamic_prob_conservative.json`（仅将 `w_max_ms` 由 `1500` 调优至 `1350`）。上表隔离测试集中 `audio-only-fixed` 跑在 `w_max=1500` 而 `hybrid-recal-candI` 跑在 `w_max=1350`，因此隔离集 P95 的 `-128 ms` 降幅混入了 `w_max` 缩小的贡献；无混杂的同 `w_max=1350` 对照见第 3 节开发集（`cand-H` vs `cand-I`：PIR `0.161 -> 0.144`，中文 PIR `0.181 -> 0.157`，P95 `1427` vs `1443 ms`）。同时隔离集上 PIR 从 `0.122` 降至 `0.117`（`1,810` 次停顿中约少 9 次误抢话），P50 慢 `52 ms`（`389` vs `337 ms`）；建议在启动 Phase 6 前补跑同 `w_max=1350` 的隔离集纯声学对照以决定是否需要保留文本 EOU 头。
+- **已入库的可复现产物**：摘要分数与门禁判定已提交至 `eval/results/g1-heldout/`，分层切分脚本已提交至 `scripts/split_eot_bench.py`。
 - **对比旧版默认 Hybrid（`hybrid-audio-text`）**：总体 PIR 相对下降 **-15.2%**、中文 PIR 相对下降 **-21.6%**（误抢数 `97 -> 76`），中文 P95 还进一步低了 `3 ms`（`1468` vs `1471 ms`）。
 
 ## 5. 默认 Hybrid 预设与复现命令
 
-该组重校准参数已写入 `inference-worker/server.py`、`docker-compose.yml`、`.env.example` 与 `eval/configs/dynamic_prob_hybrid_recalibrated.json` 作为默认 Hybrid 预设：
+该组重校准参数（`w_min=300 ms`、`w_max=1350 ms`、`p_hi=0.92`、`p_lo=0.60`）现已全链路对齐并写入 Go 服务端默认配置（`internal/config/defaults.go` 与 `internal/config/responsiveness.go` 在 `VOXFLOW_RESPONSIVENESS=0.5` 下的映射）以及 Python worker 默认融合配置（`inference-worker/server.py`、`docker-compose.yml`、`.env.example` 与 `eval/configs/dynamic_prob_hybrid_recalibrated.json`）：
 
 ```sh
 # inference-worker 默认环境变量

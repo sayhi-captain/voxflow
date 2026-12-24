@@ -2,7 +2,7 @@ GO      ?= go
 OUT     ?= out
 DATASET ?= $(OUT)/pause-set
 
-.PHONY: all fmt fmt-check vet test race web-test bench-allocs smoke synth baseline clean
+.PHONY: all fmt fmt-check vet test race web-test bench-allocs smoke worker-load synth baseline clean
 
 all: fmt-check vet race
 
@@ -33,6 +33,10 @@ bench-allocs:
 # Tier-A smoke: N sessions with mock providers on the real clock (design 9, Phase 0).
 smoke:
 	$(GO) test -run TierASmoke -count=1 -v ./bench
+
+# Live inference-worker concurrent load test (requires VOXFLOW_WORKER_LOAD_ADDR).
+worker-load:
+	$(GO) test -run TestWorkerLoad -count=1 -v ./bench
 
 # Seeded synthetic pause set (stand-in until human recordings exist).
 synth:

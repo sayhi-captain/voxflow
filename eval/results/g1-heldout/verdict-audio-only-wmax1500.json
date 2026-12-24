@@ -1,0 +1,9 @@
+{
+  "passed": true,
+  "baseline_pir": 0.3983425414364641,
+  "candidate_pir": 0.12154696132596685,
+  "relative_pir_reduction": 0.6948682385575589,
+  "baseline_gap_p50_ms": 425,
+  "candidate_gap_p50_ms": 337,
+  "response_gap_delta_ms": -88
+}

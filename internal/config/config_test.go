@@ -218,13 +218,43 @@ func TestContinuousResponsivenessAndExplicitOverride(t *testing.T) {
 		t.Fatalf("explicit override lost: WMaxMs=%d, want 1400", cfg.Endpoint.WMaxMs)
 	}
 
-	// Default EffectiveResponsiveness is balanced (0.5).
+	// Default EffectiveResponsiveness is balanced (0.5) and matches the
+	// G1-recalibrated endpoint preset (eval/configs/dynamic_prob_hybrid_recalibrated.json).
 	defCfg, err := Load("", mapGetter(baseEnv()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if defCfg.EffectiveResponsiveness() != 0.5 {
 		t.Fatalf("EffectiveResponsiveness = %v, want 0.5", defCfg.EffectiveResponsiveness())
+	}
+	if defCfg.Endpoint.WMinMs != 300 || defCfg.Endpoint.WMaxMs != 1350 ||
+		defCfg.Endpoint.PHi != 0.92 || defCfg.Endpoint.PLo != 0.60 {
+		t.Fatalf("default Endpoint = %+v, want recalibrated 300/1350/0.92/0.60", defCfg.Endpoint)
+	}
+	if cfgBal.Endpoint.WMinMs != 300 || cfgBal.Endpoint.WMaxMs != 1350 ||
+		cfgBal.Endpoint.PHi != 0.92 || cfgBal.Endpoint.PLo != 0.60 {
+		t.Fatalf("responsiveness=0.5 Endpoint = %+v, want recalibrated 300/1350/0.92/0.60", cfgBal.Endpoint)
+	}
+
+	// Escape phrases wire directly from env into BargeConfig().EscapeMatcher.
+	escEnv := baseEnv()
+	escEnv["INFER_ESCAPE_PHRASES"] = "stop, wait, hold on"
+	escCfg, err := Load("", mapGetter(escEnv))
+	if err != nil {
+		t.Fatalf("Load(INFER_ESCAPE_PHRASES) failed: %v", err)
+	}
+	matcher := escCfg.BargeConfig().EscapeMatcher
+	if matcher == nil || !matcher("stop.") || !matcher("Wait") || matcher("no problem") || matcher("I know") {
+		t.Fatalf("unexpected EscapeMatcher behavior for phrases=%v", escCfg.BargeIn.EscapePhrases)
+	}
+	escEnv["VOXFLOW_BARGE_ESCAPE_PHRASES"] = "cancel"
+	escCfg2, err := Load("", mapGetter(escEnv))
+	if err != nil {
+		t.Fatalf("Load(VOXFLOW_BARGE_ESCAPE_PHRASES) failed: %v", err)
+	}
+	matcher2 := escCfg2.BargeConfig().EscapeMatcher
+	if matcher2 == nil || !matcher2("cancel") || matcher2("stop") {
+		t.Fatalf("VOXFLOW_BARGE_ESCAPE_PHRASES should override INFER_ESCAPE_PHRASES, got %v", escCfg2.BargeIn.EscapePhrases)
 	}
 
 	// Out-of-range responsiveness must fail fast.
