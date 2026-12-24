@@ -361,6 +361,23 @@ def _resolve_threads(env_var: str, parallel_models: int = 1, workers: int = 1) -
     return max(1, min(4, cores // denom))
 
 
+def _make_ort_session_options(
+    ort: Any,
+    env_var: str,
+    parallel_models: int = 1,
+    workers: int = 1,
+) -> Any:
+    """Create bounded-memory ONNX Runtime SessionOptions for CPU inference."""
+    sess_opts = ort.SessionOptions()
+    sess_opts.intra_op_num_threads = _resolve_threads(env_var, parallel_models=parallel_models, workers=workers)
+    sess_opts.inter_op_num_threads = 1
+    # Disable CPU memory arena by default to avoid unbounded arena hoarding across
+    # variable-length inputs; benchmarked with equal or lower latency on CPU.
+    arena_raw = os.environ.get("INFER_ORT_CPU_MEM_ARENA", "0").strip().lower()
+    sess_opts.enable_cpu_mem_arena = arena_raw in ("1", "true", "yes", "on")
+    return sess_opts
+
+
 class SmartTurnONNXPredictor(BasePredictor):
     """ONNX Runtime Smart Turn predictor loaded when SMART_TURN_MODEL_PATH is set.
 
@@ -378,9 +395,9 @@ class SmartTurnONNXPredictor(BasePredictor):
 
         self._np = np
         self._lock = threading.Lock()
-        sess_opts = ort.SessionOptions()
-        sess_opts.intra_op_num_threads = _resolve_threads("SMART_TURN_THREADS", parallel_models=parallel_models, workers=workers)
-        sess_opts.inter_op_num_threads = 1
+        sess_opts = _make_ort_session_options(
+            ort, "SMART_TURN_THREADS", parallel_models=parallel_models, workers=workers
+        )
         self._sess = ort.InferenceSession(model_path, sess_options=sess_opts, providers=["CPUExecutionProvider"])
         inp0 = self._sess.get_inputs()[0]
         self._input_name = inp0.name
@@ -457,11 +474,32 @@ class SmartTurnONNXPredictor(BasePredictor):
 
 
 def _normalize_eou_text(text: str) -> str:
-    """Normalize ASR text for LiveKit Turn Detector (strip trailing punctuation
-    so premature ASR periods mid-sentence do not look like finished turns)."""
+    """Normalize ASR text for text EOU models (strip synthetic interruption
+    annotations and trailing punctuation so premature ASR periods mid-sentence
+    do not look like finished turns)."""
     s = (text or "").strip().lower()
+    s = re.sub(r"\[interrupted\]", " ", s)
     s = re.sub(r"[.,!?;:。，！？；：、…~～\"'()（）]+", " ", s)
     return re.sub(r"\s+", " ", s).strip()
+
+
+def _normalize_unified_eou_text(text: str) -> str:
+    """NFKC + punctuation-stripped normalization for the compact unified encoder."""
+    return _normalize_eou_text(unicodedata.normalize("NFKC", text or ""))
+
+
+def _logits_to_prob(np_mod: Any, raw_logits: Any) -> float:
+    """Convert scalar or 2-class ONNX logits into a probability in [0, 1]."""
+    logits = np_mod.squeeze(raw_logits)
+    if logits.ndim == 0:
+        return _sigmoid(float(logits))
+    vals = logits.astype(np_mod.float64)
+    if vals.size < 2:
+        return _sigmoid(float(vals.reshape(-1)[0]))
+    m = float(np_mod.max(vals))
+    exps = np_mod.exp(vals - m)
+    probs = exps / max(float(np_mod.sum(exps)), 1e-12)
+    return float(probs[1])
 
 
 def _calibrate_eou_prob(raw_p: float, threshold: float, slope: float = 1.2) -> float:
@@ -471,6 +509,14 @@ def _calibrate_eou_prob(raw_p: float, threshold: float, slope: float = 1.2) -> f
     return _sigmoid(slope * math.log(p / th))
 
 
+def _calibrate_binary_prob(raw_p: float, threshold: float) -> float:
+    """Recenter a binary classifier probability so raw_p == threshold maps to 0.5
+    while preserving the full (0, 1) dynamic range via log-odds shift."""
+    th = max(1e-5, min(1.0 - 1e-5, float(threshold)))
+    p = max(1e-7, min(1.0 - 1e-7, float(raw_p)))
+    return _sigmoid(math.log(p / (1.0 - p)) - math.log(th / (1.0 - th)))
+
+
 @dataclass(frozen=True)
 class EOUFusionOptions:
     """Optional ASR quality and policy parameters for hybrid EOU fusion."""
@@ -478,11 +524,17 @@ class EOUFusionOptions:
     asr_confidence: Optional[float] = None
     text_supported: bool = True
     text_unfinalized: bool = False
+    trailing_ellipsis: bool = False
     base_text_weight: float = 0.45
     veto_threshold: float = 0.25
 
 
 _DEFAULT_EOU_FUSION_OPTIONS = EOUFusionOptions()
+
+
+def _has_trailing_ellipsis(text: str) -> bool:
+    s = (text or "").strip()
+    return s.endswith(("...", "…"))
 
 
 def _effective_asr_confidence(asr_confidence: Optional[float], text_unfinalized: bool) -> float:
@@ -492,11 +544,20 @@ def _effective_asr_confidence(asr_confidence: Optional[float], text_unfinalized:
     return min(conf, 0.55) if text_unfinalized else conf
 
 
-def _compute_text_weight(conf: float, text_prob: float, base_text_weight: float, text_unfinalized: bool) -> float:
+def _compute_text_weight(
+    conf: float,
+    text_prob: float,
+    base_text_weight: float,
+    text_unfinalized: bool,
+    trailing_ellipsis: bool = False,
+) -> float:
     base_w = max(0.0, min(1.0, float(base_text_weight)))
     w_text = min(0.20, base_w) * (conf / 0.35) if conf < 0.35 else base_w * conf
-    if not text_unfinalized and text_prob >= 0.90 and conf >= 0.40:
-        return max(w_text, base_w)
+    if not text_unfinalized and not trailing_ellipsis and text_prob >= 0.90:
+        if conf >= 0.60:
+            return max(w_text, base_w, 0.70)
+        if conf >= 0.40:
+            return max(w_text, base_w)
     return w_text
 
 
@@ -512,7 +573,9 @@ def fuse_eou_probs(
     if not has_text or not opts.text_supported:
         return max(0.01, min(0.99, audio_prob))
     conf = _effective_asr_confidence(opts.asr_confidence, opts.text_unfinalized)
-    w_text = _compute_text_weight(conf, text_prob, opts.base_text_weight, opts.text_unfinalized)
+    w_text = _compute_text_weight(
+        conf, text_prob, opts.base_text_weight, opts.text_unfinalized, opts.trailing_ellipsis
+    )
     fused = w_text * text_prob + (1.0 - w_text) * audio_prob
     veto_hi = max(0.0, min(0.95, float(opts.veto_threshold)))
     veto_lo = max(0.0, min(veto_hi, 0.15))
@@ -642,9 +705,9 @@ class TextEOUONNXPredictor(BasePredictor):
             self._threshold_scale = 3.0
         self.languages = sorted(self._lang_thresholds.keys())
 
-        sess_opts = ort.SessionOptions()
-        sess_opts.intra_op_num_threads = _resolve_threads("TEXT_EOU_THREADS", parallel_models=parallel_models, workers=workers)
-        sess_opts.inter_op_num_threads = 1
+        sess_opts = _make_ort_session_options(
+            ort, "TEXT_EOU_THREADS", parallel_models=parallel_models, workers=workers
+        )
         self._sess = ort.InferenceSession(model_path, sess_options=sess_opts, providers=["CPUExecutionProvider"])
         self._input_names = [inp.name for inp in self._sess.get_inputs()]
         self.version = f"{os.path.basename(model_dir)}/{os.path.basename(model_path)}"
@@ -754,11 +817,14 @@ class HybridEOUPredictor(BasePredictor):
     ) -> None:
         self._audio = audio_pred
         self._text = text_pred
+        is_unified = isinstance(text_pred, UnifiedSemanticONNXAdapter)
+        default_skip_low = 0.0 if is_unified else 0.15
+        default_veto_thresh = 0.15 if is_unified else 0.25
         self._text_on_partial = _text_eou_on_partial() if text_on_partial is None else bool(text_on_partial)
-        self._skip_low = _parse_prob_env("INFER_TEXT_EOU_SKIP_LOW", 0.15) if skip_low is None else max(0.0, min(1.0, float(skip_low)))
+        self._skip_low = _parse_prob_env("INFER_TEXT_EOU_SKIP_LOW", default_skip_low) if skip_low is None else max(0.0, min(1.0, float(skip_low)))
         self._skip_high = _parse_prob_env("INFER_TEXT_EOU_SKIP_HIGH", 1.0) if skip_high is None else max(0.0, min(1.0, float(skip_high)))
         self._text_weight = _parse_prob_env("INFER_TEXT_EOU_WEIGHT", 0.45)
-        self._veto_thresh = _parse_prob_env("INFER_TEXT_EOU_VETO_THRESH", 0.25)
+        self._veto_thresh = _parse_prob_env("INFER_TEXT_EOU_VETO_THRESH", default_veto_thresh)
         self._pool = ThreadPoolExecutor(max_workers=4)
         self.version = f"{audio_pred.version}+{text_pred.version}"
         self.sha256 = audio_pred.sha256
@@ -841,6 +907,7 @@ class HybridEOUPredictor(BasePredictor):
                     asr_confidence=asr_confidence,
                     text_supported=text_supported,
                     text_unfinalized=text_unfinalized,
+                    trailing_ellipsis=_has_trailing_ellipsis(user_text),
                     base_text_weight=self._text_weight,
                     veto_threshold=self._veto_thresh,
                 ),
@@ -873,6 +940,7 @@ class HybridEOUPredictor(BasePredictor):
                 asr_confidence=asr_confidence,
                 text_supported=text_supported,
                 text_unfinalized=text_unfinalized,
+                trailing_ellipsis=_has_trailing_ellipsis(user_text),
                 base_text_weight=self._text_weight,
                 veto_threshold=self._veto_thresh,
             ),
@@ -931,6 +999,7 @@ class HybridEOUPredictor(BasePredictor):
                 asr_confidence=asr_confidence,
                 text_supported=text_supported,
                 text_unfinalized=text_unfinalized,
+                trailing_ellipsis=_has_trailing_ellipsis(user_text),
                 base_text_weight=self._text_weight,
                 veto_threshold=self._veto_thresh,
             ),
@@ -1091,9 +1160,9 @@ class ONNXBackchannelClassifier(BaseBackchannelClassifier):
             raise RuntimeError(f"tokenizer.json not found in BACKCHANNEL_MODEL_DIR: {model_dir!r}")
         tok = Tokenizer.from_file(tok_path)
         self._tokenizer = tok.compile() if hasattr(tok, "compile") else tok
-        sess_opts = ort.SessionOptions()
-        sess_opts.intra_op_num_threads = _resolve_threads("BACKCHANNEL_THREADS", parallel_models=parallel_models, workers=workers)
-        sess_opts.inter_op_num_threads = 1
+        sess_opts = _make_ort_session_options(
+            ort, "BACKCHANNEL_THREADS", parallel_models=parallel_models, workers=workers
+        )
         self._sess = ort.InferenceSession(model_path, sess_options=sess_opts, providers=["CPUExecutionProvider"])
         self._input_names = [inp.name for inp in self._sess.get_inputs()]
         self.version = f"{os.path.basename(model_dir)}/{os.path.basename(model_path)}"
@@ -1147,15 +1216,205 @@ class ONNXBackchannelClassifier(BaseBackchannelClassifier):
         return False, 1.0 - bc_prob, "interruption"
 
 
+def _find_onnx_model_file(model_dir: str, env_name: str) -> str:
+    for cand in ("model_q8.onnx", "model_quantized.onnx", "model.onnx"):
+        p = os.path.join(model_dir, cand)
+        if os.path.isfile(p):
+            return p
+    raise RuntimeError(f"No ONNX model found in {env_name}: {model_dir!r}")
+
+
+def _resolve_dual_output_indices(output_names: List[str]) -> Tuple[int, int]:
+    eou_idx = 0
+    bc_idx = 1 if len(output_names) >= 2 else 0
+    for idx, name in enumerate(output_names):
+        low = name.lower()
+        if "eou" in low:
+            eou_idx = idx
+        elif "bc" in low or "backchannel" in low:
+            bc_idx = idx
+    return eou_idx, bc_idx
+
+
+class UnifiedSemanticONNXAdapter(BasePredictor, BaseBackchannelClassifier):
+    """Phase 6 compact dual-head multilingual encoder serving both EOU and Backchannel.
+
+    Loads a single INT8/FP32 ONNX session from UNIFIED_SEMANTIC_MODEL_DIR with two
+    output heads (`eou_logits` and `bc_logits`, or positional outputs [0] and [1]).
+    """
+
+    name = "voxflow-unified-semantic-onnx"
+    license_note = "see model card"
+    languages: List[str] = ["multi"]
+
+    def __init__(self, model_dir: str, parallel_models: int = 1, workers: int = 1) -> None:
+        import numpy as np  # type: ignore
+        import onnxruntime as ort  # type: ignore
+        from tokenizers import Tokenizer  # type: ignore
+
+        self._np = np
+        self._lock = threading.Lock()
+        model_path = _find_onnx_model_file(model_dir, "UNIFIED_SEMANTIC_MODEL_DIR")
+        tok_path = os.path.join(model_dir, "tokenizer.json")
+        if not os.path.isfile(tok_path):
+            raise RuntimeError(f"tokenizer.json not found in UNIFIED_SEMANTIC_MODEL_DIR: {model_dir!r}")
+        tok = Tokenizer.from_file(tok_path)
+        self._tokenizer = tok.compile() if hasattr(tok, "compile") else tok
+
+        sess_opts = _make_ort_session_options(
+            ort, "UNIFIED_SEMANTIC_THREADS", parallel_models=parallel_models, workers=workers
+        )
+        self._sess = ort.InferenceSession(model_path, sess_options=sess_opts, providers=["CPUExecutionProvider"])
+        self._input_names = [inp.name for inp in self._sess.get_inputs()]
+        output_names = [out.name for out in self._sess.get_outputs()]
+        self._eou_out_idx, self._bc_out_idx = _resolve_dual_output_indices(output_names)
+
+        lang_path = os.path.join(model_dir, "languages.json")
+        if os.path.isfile(lang_path):
+            self._lang_thresholds, self._default_threshold = _load_lang_thresholds(model_dir, fallback=0.5)
+            self._use_calibration = True
+            self.languages = sorted(self._lang_thresholds.keys())
+        else:
+            self._lang_thresholds = {}
+            self._default_threshold = 0.5
+            self._use_calibration = False
+            self.languages = ["multi"]
+
+        self._fallback = UniversalBackchannelClassifier()
+        self.version = f"{os.path.basename(model_dir)}/{os.path.basename(model_path)}"
+        self.sha256 = ""
+        try:
+            self.predict_text("Hello, how can I help?", "I want to talk about", "en-US")
+        except Exception as exc:
+            sys.stderr.write(f"[infer-worker] unified_semantic warmup failed: {exc}\n")
+
+    def supports_language(self, language: str) -> bool:
+        if not self._lang_thresholds:
+            return True
+        raw = (language or "").strip().lower()
+        if not raw or raw == "multi" or "," in raw:
+            return True
+        return raw.split("-")[0] in self._lang_thresholds
+
+    def _encode_feeds(self, text: str, max_tokens: int) -> Optional[Dict[str, Any]]:
+        np = self._np
+        enc = self._tokenizer.encode(text)
+        ids = enc.ids[:max_tokens]
+        if not ids:
+            return None
+        input_ids = np.array([ids], dtype=np.int64)
+        feeds: Dict[str, Any] = {"input_ids": input_ids}
+        if "attention_mask" in self._input_names:
+            feeds["attention_mask"] = np.ones_like(input_ids, dtype=np.int64)
+        if "token_type_ids" in self._input_names:
+            feeds["token_type_ids"] = np.zeros_like(input_ids, dtype=np.int64)
+        if "position_ids" in self._input_names:
+            feeds["position_ids"] = np.arange(len(ids), dtype=np.int64).reshape(1, -1)
+        return feeds
+
+    def _run_dual(self, text: str, max_tokens: int) -> Optional[Tuple[Any, Any]]:
+        feeds = self._encode_feeds(text, max_tokens)
+        if feeds is None:
+            return None
+        with _timed_lock(self._lock):
+            outputs = self._sess.run(None, feeds)
+        return outputs[self._eou_out_idx], outputs[self._bc_out_idx]
+
+    def predict_text(self, agent_text: str, user_text: str, language: str) -> float:
+        u = _normalize_unified_eou_text(user_text)
+        if not u:
+            return 0.5
+        a = _normalize_unified_eou_text(agent_text)[-200:]
+        pair = f"{a} [SEP] {u}" if a else u
+        dual = self._run_dual(pair, max_tokens=128)
+        if dual is None:
+            return 0.5
+        prob = _logits_to_prob(self._np, dual[0])
+        if not self._use_calibration:
+            return prob
+        base = (language or "").split("-")[0].strip().lower()
+        th = self._lang_thresholds.get(base, self._default_threshold) if base and base != "multi" else self._default_threshold
+        return _calibrate_binary_prob(prob, th)
+
+    def predict(
+        self,
+        pcm16: bytes,
+        agent_text: str,
+        user_text: str,
+        language: str,
+        asr_confidence: Optional[float] = None,
+        text_unfinalized: bool = False,
+    ) -> Tuple[float, float, float]:
+        tp = self.predict_text(agent_text, user_text, language)
+        return tp, 0.0, tp
+
+    def classify(
+        self,
+        text: str,
+        speech_ms: int,
+        acoustic_features: List[float],
+        language: str,
+        agent_text: str = "",
+    ) -> Tuple[bool, float, str]:
+        raw = (text or "").strip()
+        if not raw:
+            return self._fallback.classify(text, speech_ms, acoustic_features, language, agent_text)
+        fb_is_bc, fb_conf, fb_label = self._fallback.classify(text, speech_ms, acoustic_features, language, agent_text)
+        if fb_label == "escape_keyword" or raw.endswith(("?", "？", "؟", "!", "！")):
+            return fb_is_bc, fb_conf, fb_label
+        units, _, _ = _measure_utterance_units(raw)
+        if units >= 5 or speech_ms >= 1400:
+            return False, 0.92, "interruption"
+        pair = f"{agent_text[-120:]} [SEP] {raw}" if agent_text else raw
+        dual = self._run_dual(pair, max_tokens=64)
+        if dual is None:
+            return fb_is_bc, fb_conf, fb_label
+        bc_prob = _logits_to_prob(self._np, dual[1])
+        if bc_prob >= 0.5:
+            return True, bc_prob, "backchannel"
+        return False, 1.0 - bc_prob, "interruption"
+
+
 HeuristicBackchannelClassifier = UniversalBackchannelClassifier
+
+
+def _is_disabled_env(val: str) -> bool:
+    return val.strip().lower() in ("off", "none", "false", "disabled", "0")
+
+
+def _discover_unified_model_dir(backend: str) -> str:
+    explicit = os.environ.get("UNIFIED_SEMANTIC_MODEL_DIR", "").strip()
+    if _is_disabled_env(explicit):
+        return ""
+    if explicit:
+        return explicit if os.path.isdir(explicit) else ""
+    if backend in ("auto", "smart_turn_onnx"):
+        return _discover_model_dir(
+            "",
+            candidates=("/models/unified-semantic", "models/unified-semantic"),
+        )
+    return ""
+
+
+def _build_audio_predictor(backend: str, parallel_models: int, workers: int) -> BasePredictor:
+    model_path = os.environ.get("SMART_TURN_MODEL_PATH", "").strip()
+    if backend == "smart_turn_onnx" or (backend == "auto" and model_path and os.path.isfile(model_path)):
+        if not model_path or not os.path.isfile(model_path):
+            raise RuntimeError(f"SMART_TURN_MODEL_PATH not found: {model_path!r}")
+        return SmartTurnONNXPredictor(model_path, parallel_models=parallel_models, workers=workers)
+    return HeuristicPredictor()
 
 
 def build_predictor(workers: int = 1) -> BasePredictor:
     backend = os.environ.get("INFER_BACKEND", "heuristic").strip().lower()
-    model_path = os.environ.get("SMART_TURN_MODEL_PATH", "").strip()
+    unified_dir = _discover_unified_model_dir(backend)
+    if unified_dir:
+        audio_pred = _build_audio_predictor(backend, parallel_models=2, workers=workers)
+        unified = UnifiedSemanticONNXAdapter(unified_dir, parallel_models=2, workers=workers)
+        return HybridEOUPredictor(audio_pred, unified)  # type: ignore[arg-type]
+
     explicit_text_dir = os.environ.get("TEXT_EOU_MODEL_DIR", "").strip()
-    disable_text_eou = explicit_text_dir.lower() in ("off", "none", "false", "disabled", "0")
-    if disable_text_eou:
+    if _is_disabled_env(explicit_text_dir):
         text_dir = ""
     elif explicit_text_dir:
         text_dir = explicit_text_dir if os.path.isdir(explicit_text_dir) else ""
@@ -1164,7 +1423,7 @@ def build_predictor(workers: int = 1) -> BasePredictor:
             "",
             candidates=("/models/turn-detector-v0.4.1-intl", "models/turn-detector-v0.4.1-intl"),
             search_roots=("/models", "models"),
-            exclude_prefixes=("backchannel",),
+            exclude_prefixes=("backchannel", "unified"),
         )
         if not text_dir:
             sys.stderr.write(
@@ -1175,15 +1434,7 @@ def build_predictor(workers: int = 1) -> BasePredictor:
         text_dir = ""
     has_text_model = bool(text_dir and os.path.isdir(text_dir))
     parallel_models = 2 if has_text_model else 1
-
-    audio_pred: BasePredictor
-    if backend == "smart_turn_onnx" or (backend == "auto" and model_path and os.path.isfile(model_path)):
-        if not model_path or not os.path.isfile(model_path):
-            raise RuntimeError(f"SMART_TURN_MODEL_PATH not found: {model_path!r}")
-        audio_pred = SmartTurnONNXPredictor(model_path, parallel_models=parallel_models, workers=workers)
-    else:
-        audio_pred = HeuristicPredictor()
-
+    audio_pred = _build_audio_predictor(backend, parallel_models=parallel_models, workers=workers)
     if has_text_model:
         text_pred = TextEOUONNXPredictor(text_dir, parallel_models=parallel_models, workers=workers)
         return HybridEOUPredictor(audio_pred, text_pred)
@@ -1198,6 +1449,22 @@ def build_backchannel_classifier(workers: int = 1) -> BaseBackchannelClassifier:
     if bc_dir and os.path.isdir(bc_dir):
         return ONNXBackchannelClassifier(bc_dir, workers=workers)
     return UniversalBackchannelClassifier()
+
+
+def build_worker_models(workers: int = 1) -> Tuple[BasePredictor, BaseBackchannelClassifier]:
+    """Build predictor and backchannel classifier, sharing one UnifiedSemanticONNXAdapter
+    session when UNIFIED_SEMANTIC_MODEL_DIR is active."""
+    backend = os.environ.get("INFER_BACKEND", "heuristic").strip().lower()
+    unified_dir = _discover_unified_model_dir(backend)
+    if unified_dir:
+        audio_pred = _build_audio_predictor(backend, parallel_models=2, workers=workers)
+        unified = UnifiedSemanticONNXAdapter(unified_dir, parallel_models=2, workers=workers)
+        predictor: BasePredictor = HybridEOUPredictor(audio_pred, unified)  # type: ignore[arg-type]
+        explicit_bc = os.environ.get("BACKCHANNEL_MODEL_DIR", "").strip()
+        if explicit_bc and not _is_disabled_env(explicit_bc) and os.path.isdir(explicit_bc):
+            return predictor, ONNXBackchannelClassifier(explicit_bc, workers=workers)
+        return predictor, unified
+    return build_predictor(workers=workers), build_backchannel_classifier(workers=workers)
 
 
 PROM_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
@@ -1646,8 +1913,7 @@ def _serve_single_process(
     worker_id: int = 0,
     total_workers: int = 1,
 ) -> int:
-    predictor = build_predictor(workers=total_workers)
-    bc_classifier = build_backchannel_classifier(workers=total_workers)
+    predictor, bc_classifier = build_worker_models(workers=total_workers)
     state = WorkerState(predictor, bc_classifier)
     handler_cls = make_handler(state)
     tag = f"[infer-worker:{worker_id}]" if total_workers > 1 else "[infer-worker]"

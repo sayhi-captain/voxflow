@@ -151,6 +151,7 @@ class TestHeuristicPredictor(unittest.TestCase):
         from server import EOUFusionOptions, _calibrate_eou_prob, _normalize_eou_text, fuse_eou_probs
 
         self.assertEqual(_normalize_eou_text("Yeah. I feel."), "yeah i feel")
+        self.assertEqual(_normalize_eou_text("要不要再从头数一遍... [interrupted]"), "要不要再从头数一遍")
         self.assertAlmostEqual(_calibrate_eou_prob(0.011, 0.011), 0.5, places=4)
         self.assertLess(_calibrate_eou_prob(0.001, 0.011), 0.15)
         self.assertGreater(_calibrate_eou_prob(0.15, 0.011), 0.90)
@@ -631,6 +632,166 @@ class TestHeuristicPredictor(unittest.TestCase):
         self.assertEqual(text.calls, 2)
         self.assertAlmostEqual(res_full.text_prob, 0.50, places=4)
 
+    def test_unified_semantic_onnx_adapter_dual_head(self) -> None:
+        import threading
+        from server import (
+            BasePredictor,
+            HybridEOUPredictor,
+            UnifiedSemanticONNXAdapter,
+            UniversalBackchannelClassifier,
+            _resolve_dual_output_indices,
+        )
+
+        self.assertEqual(_resolve_dual_output_indices(["eou_logits", "bc_logits"]), (0, 1))
+        self.assertEqual(_resolve_dual_output_indices(["bc_logits", "eou_logits"]), (1, 0))
+        self.assertEqual(_resolve_dual_output_indices(["out0", "out1"]), (0, 1))
+
+        class _FakeTok:
+            class _Enc:
+                def __init__(self, ids):
+                    self.ids = ids
+
+            def __init__(self):
+                self.seen = []
+
+            def encode(self, text):
+                self.seen.append(text)
+                return self._Enc([1, 2, 3, 4])
+
+        class _FakeDualSess:
+            def __init__(self, eou_logit, bc_logit):
+                self.eou_logit = eou_logit
+                self.bc_logit = bc_logit
+                self.calls = 0
+
+            def run(self, _out, _feeds):
+                self.calls += 1
+                return [[self.eou_logit], [self.bc_logit]]
+
+        class _FakeScalar:
+            ndim = 0
+
+            def __init__(self, val):
+                self._val = float(val)
+
+            def __float__(self):
+                return self._val
+
+        class _FakeNP:
+            int64 = int
+
+            @staticmethod
+            def array(data, dtype=None):
+                return data
+
+            @staticmethod
+            def ones_like(data, dtype=None):
+                return [[1 for _ in row] for row in data]
+
+            @staticmethod
+            def zeros_like(data, dtype=None):
+                return [[0 for _ in row] for row in data]
+
+            @staticmethod
+            def squeeze(data):
+                while isinstance(data, list) and len(data) == 1:
+                    data = data[0]
+                return _FakeScalar(data)
+
+        adapter = UnifiedSemanticONNXAdapter.__new__(UnifiedSemanticONNXAdapter)
+        adapter._np = _FakeNP()
+        adapter._lock = threading.Lock()
+        adapter._tokenizer = _FakeTok()
+        adapter._input_names = ["input_ids", "attention_mask"]
+        adapter._eou_out_idx = 0
+        adapter._bc_out_idx = 1
+        adapter._lang_thresholds = {}
+        adapter._default_threshold = 0.5
+        adapter._use_calibration = False
+        adapter._fallback = UniversalBackchannelClassifier(escape_phrases=["stop", "停下"])
+        adapter.version = "unified-semantic/model_q8.onnx"
+        adapter.languages = ["multi"]
+
+        # 1. EOU head normalizes NFKC full-width digits & strips punctuation, feeds HybridEOUPredictor.
+        adapter._sess = _FakeDualSess(eou_logit=-3.0, bc_logit=2.5)
+        eou_p = adapter.predict_text("请报一下手机号。", "我的手机号是１３８。", "zh-CN")
+        self.assertLess(eou_p, 0.10)
+        self.assertIn("138", adapter._tokenizer.seen[-1])
+        self.assertNotIn("。", adapter._tokenizer.seen[-1])
+
+        class _FixedAudio(BasePredictor):
+            version = "fake-audio"
+            sha256 = ""
+
+            def predict(self, pcm16, agent_text, user_text, language, asr_confidence=None):
+                return 0.85, 0.85, 0.0
+
+        hybrid = HybridEOUPredictor(_FixedAudio(), adapter)  # type: ignore[arg-type]
+        res = hybrid.predict_detailed(b"\x00\x00" * 320, "请报一下手机号。", "我的手机号是138", "zh-CN", asr_confidence=0.95)
+        self.assertLessEqual(res.eou_prob, 0.25)
+
+        # 2. Backchannel head on the SAME adapter distinguishes short ZH interruption vs continuer.
+        adapter._sess = _FakeDualSess(eou_logit=0.0, bc_logit=-3.0)
+        is_bc, conf, label = adapter.classify("不对", 320, [], "zh-CN", agent_text="好的，我帮您订明天的票。")
+        self.assertFalse(is_bc)
+        self.assertGreater(conf, 0.90)
+        self.assertEqual(label, "interruption")
+
+        adapter._sess = _FakeDualSess(eou_logit=0.0, bc_logit=3.0)
+        is_bc, conf, label = adapter.classify("好的", 320, [], "zh-CN", agent_text="接下来为您核对订单。")
+        self.assertTrue(is_bc)
+        self.assertGreater(conf, 0.90)
+        self.assertEqual(label, "backchannel")
+
+        # 3. Escape phrase and long utterances still short-circuit without calling ONNX.
+        adapter._sess = _FakeDualSess(eou_logit=0.0, bc_logit=3.0)
+        is_bc, _, label = adapter.classify("停下", 280, [], "zh-CN")
+        self.assertEqual(adapter._sess.calls, 0)
+        self.assertFalse(is_bc)
+        self.assertEqual(label, "escape_keyword")
+
+        # 4. Binary log-odds calibration centers threshold at 0.5 without capping high probabilities.
+        from server import _calibrate_binary_prob
+
+        self.assertAlmostEqual(_calibrate_binary_prob(0.73, 0.50), 0.73, places=5)
+        self.assertAlmostEqual(_calibrate_binary_prob(0.55, 0.55), 0.50, places=5)
+        self.assertGreater(_calibrate_binary_prob(0.95, 0.55), 0.90)
+        self.assertLess(_calibrate_binary_prob(0.05, 0.55), 0.05)
+
+        adapter._lang_thresholds = {"zh": 0.55, "en": 0.43}
+        adapter._default_threshold = 0.50
+        adapter._use_calibration = True
+        adapter._sess = _FakeDualSess(eou_logit=3.0, bc_logit=0.0)  # raw_p ≈ 0.9526
+        self.assertGreater(adapter.predict_text("", "今天天气不错。", "zh-CN"), 0.90)
+        self.assertGreater(adapter.predict_text("", "How are you today?", "en-US"), 0.95)
+
+        # 5. HybridEOUPredictor auto-disables skip_low (0.0) and sets veto_thresh=0.15
+        #    for compact UnifiedSemanticONNXAdapter so low acoustic prosody (e.g. stuttered
+        #    complete sentence) still invokes semantic EOU and lifts finalized complete text.
+        self.assertEqual(hybrid._skip_low, 0.0)
+        self.assertEqual(hybrid._veto_thresh, 0.15)
+        res_low_audio = hybrid.predict_with_cached_audio_detailed(
+            0.13,
+            "What do you think?",
+            "Yeah. But but but I think it's dangerous.",
+            "en-US",
+            asr_confidence=0.95,
+            text_unfinalized=False,
+        )
+        self.assertGreater(res_low_audio.text_prob, 0.90)
+        self.assertGreater(res_low_audio.eou_prob, 0.70)
+
+        # 6. Trailing ellipsis ("..." / "…") suppresses the 0.70 strong-completion boost.
+        res_ellipsis = hybrid.predict_with_cached_audio_detailed(
+            0.02,
+            "How can I help?",
+            "Okay. Do you want me... My phone numb...",
+            "en-US",
+            asr_confidence=0.95,
+            text_unfinalized=False,
+        )
+        self.assertLess(res_ellipsis.eou_prob, 0.50)
+
 
 class TestMetricsAndMultiWorker(unittest.TestCase):
     def test_parse_worker_count_and_thread_scaling(self) -> None:
@@ -856,6 +1017,34 @@ class TestMetricsAndMultiWorker(unittest.TestCase):
                     proc.wait(timeout=2)
                 if proc.stderr is not None:
                     proc.stderr.close()
+
+    def test_make_ort_session_options_cpu_mem_arena_toggle(self) -> None:
+        import os
+        from types import SimpleNamespace
+        from server import _make_ort_session_options
+
+        class FakeSessionOptions:
+            intra_op_num_threads = 0
+            inter_op_num_threads = 0
+            enable_cpu_mem_arena = True
+
+        fake_ort = SimpleNamespace(SessionOptions=FakeSessionOptions)
+        prev = os.environ.get("INFER_ORT_CPU_MEM_ARENA")
+        try:
+            os.environ.pop("INFER_ORT_CPU_MEM_ARENA", None)
+            opts = _make_ort_session_options(fake_ort, "TEST_THREADS", parallel_models=1, workers=1)
+            self.assertFalse(opts.enable_cpu_mem_arena)
+            self.assertEqual(opts.inter_op_num_threads, 1)
+            self.assertGreaterEqual(opts.intra_op_num_threads, 1)
+
+            os.environ["INFER_ORT_CPU_MEM_ARENA"] = "1"
+            opts_on = _make_ort_session_options(fake_ort, "TEST_THREADS", parallel_models=1, workers=1)
+            self.assertTrue(opts_on.enable_cpu_mem_arena)
+        finally:
+            if prev is None:
+                os.environ.pop("INFER_ORT_CPU_MEM_ARENA", None)
+            else:
+                os.environ["INFER_ORT_CPU_MEM_ARENA"] = prev
 
 
 if __name__ == "__main__":
