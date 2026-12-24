@@ -8,19 +8,21 @@ services:
     image: voxflow-infer-worker:latest
     container_name: voxflow-infer-worker
     restart: unless-stopped
+    mem_limit: "${VOXFLOW_WORKER_MEM_LIMIT:-768m}"
+    cpus: "${VOXFLOW_WORKER_CPUS:-4}"
+    logging:
+      options:
+        max-size: "20m"
+        max-file: "3"
     environment:
       TZ: "${TZ:-UTC}"
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      INFER_ORT_CPU_MEM_ARENA: "${INFER_ORT_CPU_MEM_ARENA:-0}"
       INFER_SOCKET: /run/voice/infer.sock
       INFER_BACKEND: "${INFER_BACKEND:-auto}"
       INFER_WORKERS: "${INFER_WORKERS:-1}"
       SMART_TURN_MODEL_PATH: "${SMART_TURN_MODEL_PATH:-/models/smart-turn-v3.2-cpu.onnx}"
-      TEXT_EOU_MODEL_DIR: "${TEXT_EOU_MODEL_DIR:-}"
-      INFER_TEXT_EOU_SKIP_LOW: "${INFER_TEXT_EOU_SKIP_LOW:-0.15}"
-      INFER_TEXT_EOU_SKIP_HIGH: "${INFER_TEXT_EOU_SKIP_HIGH:-1.0}"
-      INFER_TEXT_EOU_WEIGHT: "${INFER_TEXT_EOU_WEIGHT:-0.45}"
-      INFER_TEXT_EOU_VETO_THRESH: "${INFER_TEXT_EOU_VETO_THRESH:-0.25}"
-      INFER_TEXT_EOU_THRESH_SCALE: "${INFER_TEXT_EOU_THRESH_SCALE:-3.0}"
-      BACKCHANNEL_MODEL_DIR: "${BACKCHANNEL_MODEL_DIR:-}"
+      UNIFIED_SEMANTIC_MODEL_DIR: "${UNIFIED_SEMANTIC_MODEL_DIR:-}"
       INFER_ESCAPE_PHRASES: "${INFER_ESCAPE_PHRASES:-stop,wait,hold on,不对,停下,等等,换一个}"
       INFER_LOG_REQUESTS: "${INFER_LOG_REQUESTS:-0}"
     volumes:
@@ -36,6 +38,12 @@ services:
     image: voxflow-server:latest
     container_name: voxflow-server
     restart: unless-stopped
+    mem_limit: "${VOXFLOW_SERVER_MEM_LIMIT:-512m}"
+    cpus: "${VOXFLOW_SERVER_CPUS:-2}"
+    logging:
+      options:
+        max-size: "20m"
+        max-file: "3"
     depends_on:
       inference-worker:
         condition: service_healthy
@@ -45,6 +53,7 @@ services:
       - "${VOXFLOW_WEBRTC_PORT:-8081}:${VOXFLOW_WEBRTC_PORT:-8081}/tcp"
     environment:
       TZ: "${TZ:-UTC}"
+      GOMEMLIMIT: "${VOXFLOW_GOMEMLIMIT:-400MiB}"
       VOXFLOW_ADDR: 0.0.0.0:8080
       VOXFLOW_CONFIG: "${VOXFLOW_CONFIG:-}"
       VOXFLOW_WEBRTC_PORT: "${VOXFLOW_WEBRTC_PORT:-8081}"

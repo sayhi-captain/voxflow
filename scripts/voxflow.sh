@@ -76,10 +76,20 @@ wait_http_health() {
 }
 
 extract_reclaimed() {
-  awk '/Total reclaimed space:/ { line = $0 } END { print (line != "" ? line : "Total reclaimed space: 0B") }'
+  awk '
+    /Total reclaimed space:/ { line = $0 }
+    /^Total:[[:space:]]+/    { sub(/^Total:[[:space:]]+/, "Total reclaimed space: "); line = $0 }
+    END { print (line != "" ? line : "Total reclaimed space: 0B") }
+  '
 }
 
 prune_project_containers() {
+  local stopped
+  stopped="$(docker ps -aq --filter "label=com.docker.compose.project=${COMPOSE_PROJECT}" --filter "status=exited" --filter "status=dead" 2>/dev/null || true)"
+  if [[ -z "$stopped" ]]; then
+    log "Stopped project containers: none to clean"
+    return 0
+  fi
   local out
   if out="$(docker container prune -f --filter "label=com.docker.compose.project=${COMPOSE_PROJECT}" 2>&1)"; then
     log "Stopped project containers: $(printf '%s\n' "$out" | extract_reclaimed)"
@@ -89,6 +99,12 @@ prune_project_containers() {
 }
 
 prune_dangling_images() {
+  local dangling
+  dangling="$(docker images -qf "dangling=true" 2>/dev/null || true)"
+  if [[ -z "$dangling" ]]; then
+    log "Dangling images: none to clean"
+    return 0
+  fi
   local out
   if out="$(docker image prune -f 2>&1)"; then
     log "Dangling images: $(printf '%s\n' "$out" | extract_reclaimed)"
@@ -97,23 +113,58 @@ prune_dangling_images() {
   fi
 }
 
+get_reclaimable_build_cache() {
+  docker system df --format '{{.Type}}\t{{.Reclaimable}}' 2>/dev/null | \
+    awk -F'\t' '$1 == "Build Cache" { print $2; exit }'
+}
+
+has_reclaimable_build_cache() {
+  local reclaimable
+  reclaimable="$(get_reclaimable_build_cache)"
+  [[ -n "$reclaimable" && "$reclaimable" != "0B" && "$reclaimable" != "0B (0%)" ]]
+}
+
 prune_build_cache() {
   local mode="${1:-expired}"
-  local ttl="${VOXFLOW_BUILD_CACHE_TTL:-168h}"
+  local ttl="${VOXFLOW_BUILD_CACHE_TTL:-72h}"
+  local max_space="${VOXFLOW_BUILD_CACHE_MAX_SPACE:-2GB}"
   local out
-  if [[ "$mode" == "all" ]]; then
-    if out="$(docker builder prune -af 2>&1)"; then
-      log "Build cache (all unused): $(printf '%s\n' "$out" | extract_reclaimed)"
-    else
-      warn "Failed to prune build cache: ${out}"
-    fi
-  else
-    if out="$(docker builder prune -f --filter "until=${ttl}" 2>&1)"; then
-      log "Expired build cache (>${ttl}): $(printf '%s\n' "$out" | extract_reclaimed)"
-    else
-      warn "Skipped expired build cache prune: ${out}"
-    fi
+
+  if ! has_reclaimable_build_cache; then
+    log "Build cache: none reclaimable"
+    return 0
   fi
+
+  case "$mode" in
+    all)
+      if out="$(docker builder prune -af 2>&1)"; then
+        log "Build cache (all unused): $(printf '%s\n' "$out" | extract_reclaimed)"
+      else
+        warn "Failed to prune build cache: ${out}"
+      fi
+      ;;
+    cap)
+      if out="$(docker builder prune -f --max-used-space "${max_space}" 2>&1)"; then
+        log "Build cache (cap <= ${max_space}): $(printf '%s\n' "$out" | extract_reclaimed)"
+      else
+        warn "Skipped capped build cache prune: ${out}"
+      fi
+      ;;
+    *)
+      if out="$(docker builder prune -f --filter "until=${ttl}" 2>&1)"; then
+        log "Expired build cache (>${ttl}): $(printf '%s\n' "$out" | extract_reclaimed)"
+      else
+        warn "Skipped expired build cache prune: ${out}"
+      fi
+      if has_reclaimable_build_cache; then
+        if out="$(docker builder prune -f --max-used-space "${max_space}" 2>&1)"; then
+          log "Build cache (cap <= ${max_space}): $(printf '%s\n' "$out" | extract_reclaimed)"
+        else
+          warn "Skipped capped build cache prune: ${out}"
+        fi
+      fi
+      ;;
+  esac
 }
 
 prune_project_networks() {
@@ -129,17 +180,17 @@ prune_project_networks() {
 
 # Clean up safe, unused Docker artifacts at lifecycle boundaries.
 # Modes:
-#   light   - stopped project containers + dangling (<none>) images
-#   expired - light + expired build cache older than VOXFLOW_BUILD_CACHE_TTL (default 168h)
+#   light   - stopped project containers + dangling (<none>) images + build cache cap
+#   expired - light + expired build cache older than VOXFLOW_BUILD_CACHE_TTL (default 72h)
 #   all     - light + all unused build cache + unused project networks
 prune_docker_artifacts() {
   local reason="${1:-manual}"
   local mode="${2:-expired}"
-  log "Cleaning up unused Docker artifacts (${reason}) ..."
+  log "Checking unused Docker artifacts (${reason}) ..."
   prune_project_containers
   prune_dangling_images
   case "$mode" in
-    light)   ;;
+    light)   prune_build_cache "cap" ;;
     expired) prune_build_cache "expired" ;;
     all)
       prune_build_cache "all"
@@ -386,8 +437,9 @@ Evaluation & local development:
   local-status                  Show local process status
 
 Environment variables:
-  VOXFLOW_AUTO_PRUNE=1          Set to 0 to disable automatic cleanup on build/rebuild/restart/stop
-  VOXFLOW_BUILD_CACHE_TTL=168h  Expiration window for automatic build cache pruning (default: 168h)
+  VOXFLOW_AUTO_PRUNE=1             Set to 0 to disable automatic cleanup on build/rebuild/restart/stop
+  VOXFLOW_BUILD_CACHE_TTL=72h      Expiration window for automatic build cache pruning (default: 72h)
+  VOXFLOW_BUILD_CACHE_MAX_SPACE=2GB Max retained build cache size during automatic pruning (default: 2GB)
 EOF
 }
 

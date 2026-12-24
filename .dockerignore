@@ -1,8 +1,17 @@
 .git
 .idea
+.openidea
 .DS_Store
+.venv*
+models/
+data/
+docs/
+bench/
 out/
 *.local.json
+*.log
+*.wav
+*.pcm
 .env
 __pycache__/
 *.pyc

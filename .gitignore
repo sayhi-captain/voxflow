@@ -48,10 +48,15 @@ node_modules/
 ._*
 Thumbs.db
 
-# Downloaded ONNX weights & external benchmark datasets
+# Downloaded ONNX weights & external benchmark/training datasets
 /models/
+/data/
 /eval/datasets/eot-bench/
+/eval/datasets/sid-bench/
+/eval/datasets/ten-turn/
+/eval/datasets/semantic-turn-taking/
 
-# Python bytecode
+# Python bytecode & local virtualenvs
 __pycache__/
 *.py[cod]
+.venv*/
