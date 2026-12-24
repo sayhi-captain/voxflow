@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 884" width="920" height="884" role="img" aria-label="voxflow Overall Architecture (Light)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 888" width="920" height="888" role="img" aria-label="voxflow Overall Architecture (Light)">
   <defs>
     <marker id="arr-main-en-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5" fill="none" stroke="#24292f" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
@@ -32,7 +32,7 @@
   <text class="mono zone-label" x="82" y="240">GO REALTIME KERNEL (voxflow-server)</text>
 
   <!-- Band 3 -->
-  <rect x="64" y="724" width="792" height="144" rx="16" fill="#f6f8fa" fill-opacity="0.7" stroke="#8c959f" stroke-width="1.25" stroke-dasharray="5 5"/>
+  <rect x="64" y="724" width="792" height="148" rx="16" fill="#f6f8fa" fill-opacity="0.7" stroke="#8c959f" stroke-width="1.25" stroke-dasharray="5 5"/>
   <text class="mono zone-label" x="82" y="748">05 · PYTHON MULTI-PROCESS WORKER (HTTP/1.1 ZERO-BASE64 BINARY UDS)</text>
 
   <!-- Connectors -->
@@ -61,11 +61,15 @@
 
   <line x1="446" y1="612" x2="468" y2="612" stroke="#24292f" stroke-width="1.5" stroke-linecap="round" marker-end="url(#arr-main-en-light)"/>
 
+  <!-- 5A -> 5B Short-Circuit Gate -->
+  <line x1="446" y1="810" x2="468" y2="810" stroke="#57606a" stroke-width="1.5" stroke-dasharray="3 3" stroke-linecap="round" marker-end="url(#arr-uds-en-light)"/>
+  <text class="sans edge-lbl" x="458" y="800" text-anchor="middle">Gate</text>
+
   <!-- Left Gutter Bus -->
-  <path d="M 76 464 L 40 464 Q 28 464 28 476 L 28 784 Q 28 796 40 796 L 58 796" fill="none" stroke="#57606a" stroke-width="1.5" stroke-dasharray="4 4" stroke-linecap="round" marker-start="url(#arr-uds-en-light)" marker-end="url(#arr-uds-en-light)"/>
-  <rect x="4" y="612" width="48" height="38" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
-  <text class="sans pill-txt" x="28" y="625" text-anchor="middle" dominant-baseline="central">Binary</text>
-  <text class="mono pill-txt" x="28" y="640" text-anchor="middle" dominant-baseline="central">UDS</text>
+  <path d="M 76 464 L 40 464 Q 28 464 28 476 L 28 798 Q 28 810 40 810 L 58 810" fill="none" stroke="#57606a" stroke-width="1.5" stroke-dasharray="4 4" stroke-linecap="round" marker-start="url(#arr-uds-en-light)" marker-end="url(#arr-uds-en-light)"/>
+  <rect x="4" y="618" width="48" height="38" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+  <text class="sans pill-txt" x="28" y="631" text-anchor="middle" dominant-baseline="central">Binary</text>
+  <text class="mono pill-txt" x="28" y="646" text-anchor="middle" dominant-baseline="central">UDS</text>
 
   <!-- Right Gutter Bus -->
   <path d="M 844 612 L 880 612 Q 892 612 892 600 L 892 117 Q 892 105 880 105 L 844 105" fill="none" stroke="#0969da" stroke-width="1.6" stroke-linecap="round" marker-start="url(#arr-accent-en-light)" marker-end="url(#arr-accent-en-light)"/>
@@ -90,66 +94,59 @@
 
   <!-- Card 2A -->
   <rect x="82" y="254" width="364" height="110" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
-  <text class="mono eyebrow" x="98" y="276">02A · FRONTEND</text>
-  <text class="sans title" x="98" y="299">EchoGate &amp; In-Process VAD</text>
-  <text class="sans sub" x="98" y="323">• 32ms Re-framer + 16s Ring · SNR-Adaptive EchoGate</text>
-  <text class="sans sub" x="98" y="344">• Silero VAD v5 (CGO ONNX Pool) / Energy Fallback</text>
+  <text class="mono eyebrow" x="98" y="275">02A · FRONTEND</text>
+  <text class="sans title" x="98" y="298">EchoGate &amp; In-Process VAD</text>
+  <text class="sans sub" x="98" y="321">• 32ms Re-framer + 16s Ring · EchoGate (-32dB SNR)</text>
+  <text class="sans sub" x="98" y="341">• Silero VAD v5 (CGO ONNX Pool) / Energy Fallback</text>
 
   <!-- Card 2B -->
   <rect x="474" y="254" width="364" height="110" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
-  <text class="mono eyebrow" x="490" y="276">02B · RESILIENT ASR</text>
-  <text class="sans title" x="490" y="299">Streaming ASR &amp; Failover</text>
-  <text class="sans sub" x="490" y="323">• Gladia / Deepgram nova-3 · Language + Confidence</text>
-  <text class="sans sub" x="490" y="344">• asrRing Reconnect Replay · Auto Provider Failover</text>
+  <text class="mono eyebrow" x="490" y="275">02B · RESILIENT ASR</text>
+  <text class="sans title" x="490" y="298">Streaming ASR &amp; Failover</text>
+  <text class="sans sub" x="490" y="321">• Deepgram nova-3 / Gladia · Lang Route + Conf</text>
+  <text class="sans sub" x="490" y="341">• asrRing Reconnect Replay · Circuit Failover</text>
 
   <!-- Card 3A (Focal) -->
   <rect x="82" y="402" width="364" height="124" rx="12" fill="#edf5ff" stroke="#0969da" stroke-width="1.6"/>
   <text class="mono eyebrow-accent" x="98" y="423">03A · TURN-TAKING (EOU)</text>
   <text class="sans title" x="98" y="446">Dynamic EOU Arbiter</text>
-  <text class="sans sub" x="98" y="469">• dynamic_prob W(p) · 450ms Audio-Text Sync Barrier</text>
-  <text class="sans sub" x="98" y="490">• Trailing Digit Ext · SessionAdapter Online Tuning</text>
-  <text class="sans sub" x="98" y="511">• Continuous VOXFLOW_RESPONSIVENESS [0.0 – 1.0]</text>
+  <text class="sans sub" x="98" y="469">• dynamic_prob [0.60–0.92] · 450ms Sync Barrier</text>
+  <text class="sans sub" x="98" y="490">• Cached Audio Re-Eval · Stale Mask · Digit Ext</text>
+  <text class="sans sub" x="98" y="511">• SessionAdapter · VOXFLOW_RESPONSIVENESS [0–1]</text>
 
   <!-- Card 3B (Focal) -->
   <rect x="474" y="402" width="364" height="124" rx="12" fill="#edf5ff" stroke="#0969da" stroke-width="1.6"/>
   <text class="mono eyebrow-accent" x="490" y="423">03B · FULL-DUPLEX BARGE-IN</text>
   <text class="sans title" x="490" y="446">Two-Stage Arbiter &amp; Session</text>
-  <text class="sans sub" x="490" y="469">• Stage 1: OnsetGate → duck Soft Pause (keep genCtx)</text>
-  <text class="sans sub" x="490" y="490">• Stage 2: Escape / BC (≤80ms) / DLong → resume | flush</text>
-  <text class="sans sub" x="490" y="511">• Word-Timestamp History Truncation · slog + Metrics</text>
+  <text class="sans sub" x="490" y="469">• Stage 1: OnsetGate (96ms) → duck 0.02 (keep gen)</text>
+  <text class="sans sub" x="490" y="490">• Stage 2: EN+ZH Escape / BC (≤80ms) / DLong</text>
+  <text class="sans sub" x="490" y="511">• Overlap ASR Promote · Word-TS Truncate · Metrics</text>
 
   <!-- Card 4A -->
   <rect x="82" y="560" width="364" height="104" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
   <text class="mono eyebrow" x="98" y="581">04A · GENERATION</text>
   <text class="sans title" x="98" y="604">Prefetch, LLM &amp; Fillers</text>
-  <text class="sans sub" x="98" y="627">• Side-Effect-Free Prefetch (eou ≥ 0.60) · Promotion</text>
-  <text class="sans sub" x="98" y="647">• Streaming LLM · Interruptible Tools · 0ms Fillers</text>
+  <text class="sans sub" x="98" y="627">• Side-Effect-Free Prefetch (≥0.60) · Promotion</text>
+  <text class="sans sub" x="98" y="647">• Streaming LLM + Failover · Tools · 0ms Fillers</text>
 
   <!-- Card 4B -->
   <rect x="474" y="560" width="364" height="104" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
   <text class="mono eyebrow" x="490" y="581">04B · TTS &amp; PLAYOUT</text>
   <text class="sans title" x="490" y="604">Chunker, TTS &amp; Hashed-Wheel Pacer</text>
-  <text class="sans sub" x="490" y="627">• Universal Unicode Chunker · Cartesia Sonic-3 Words</text>
-  <text class="sans sub" x="490" y="647">• Idle-Parked Pacer (20ms) · Ref Energy → EchoGate</text>
+  <text class="sans sub" x="490" y="627">• Unicode Chunker · Cartesia / Deepgram Failover</text>
+  <text class="sans sub" x="490" y="647">• WS Pool + Warm-up · 20ms Pacer · Ref → EchoGate</text>
 
   <!-- Card 5A -->
-  <rect x="82" y="762" width="240" height="90" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
-  <text class="mono eyebrow" x="96" y="782">ACOUSTIC EOU</text>
-  <text class="sans title" x="96" y="803">Smart Turn v3.2</text>
-  <text class="sans sub" x="96" y="824">• int8 ONNX (8.3MB · 23 langs)</text>
-  <text class="sans sub" x="96" y="842">• Acoustic Prosody audio_prob</text>
+  <rect x="82" y="762" width="364" height="96" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
+  <text class="mono eyebrow" x="98" y="783">05A · ACOUSTIC EOU</text>
+  <text class="sans title" x="98" y="806">Smart Turn v3.2</text>
+  <text class="sans sub" x="98" y="829">• INT8 ONNX (8.3MB · 23 langs) · Whisper log-Mel</text>
+  <text class="sans sub" x="98" y="849">• Short-Circuit Gate (≤0.15 skip) · audio_prob</text>
 
-  <!-- Card 5B -->
-  <rect x="340" y="762" width="240" height="90" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
-  <text class="mono eyebrow" x="354" y="782">SEMANTIC EOU</text>
-  <text class="sans title" x="354" y="803">LiveKit Turn Detector</text>
-  <text class="sans sub" x="354" y="824">• v0.4.1-intl INT8 (14 langs)</text>
-  <text class="sans sub" x="354" y="842">• Confidence-Aware Fusion</text>
-
-  <!-- Card 5C -->
-  <rect x="598" y="762" width="240" height="90" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.25"/>
-  <text class="mono eyebrow" x="612" y="782">BARGE-IN CLASSIFIER</text>
-  <text class="sans title" x="612" y="803">Backchannel Model</text>
-  <text class="sans sub" x="612" y="824">• ≤80ms · Universal Acoustic</text>
-  <text class="sans sub" x="612" y="842">• Pluggable Multilingual ONNX</text>
+  <!-- Card 5B (Unified Dual-Head) -->
+  <rect x="474" y="762" width="364" height="96" rx="12" fill="#edf5ff" stroke="#0969da" stroke-width="1.6"/>
+  <text class="mono eyebrow-accent" x="490" y="783">05B · UNIFIED DUAL-HEAD SEMANTIC</text>
+  <text class="sans title" x="490" y="806">Granite-97M Dual-Head INT8</text>
+  <text class="sans sub" x="490" y="829">• 93.45MB Shared Session · CPU P95 ~3.4ms</text>
+  <text class="sans sub" x="490" y="849">• EOU Head (w=0.45 · Veto) + BC Head (Gray-Zone)</text>
 </svg>

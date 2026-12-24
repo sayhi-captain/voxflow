@@ -56,7 +56,7 @@ const state = {
   live: false,
   stage: "idle", // idle | listening | speaking | evaluating | barge_pending | thinking | agent
   speechEndedAt: 0,
-  targetWindowMs: 500,
+  targetWindowMs: 750,
   caps: null,
   asrFinals: [],
   asrInterim: "",
@@ -850,7 +850,7 @@ function handleTurnEvaluatedEvent(e, p) {
   if (typeof p.eou_prob !== "number") return;
   state.lastTurnMeta.eouProb = p.eou_prob;
   const pct = Math.max(0, Math.min(100, p.eou_prob * 100));
-  const pHi = typeof state.caps?.p_hi === "number" ? state.caps.p_hi : 0.85;
+  const pHi = typeof state.caps?.p_hi === "number" ? state.caps.p_hi : 0.92;
   const win = Math.round(state.targetWindowMs);
   const pctInt = pct.toFixed(0);
   const summary = p.eou_prob >= pHi

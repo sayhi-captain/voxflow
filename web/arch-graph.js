@@ -25,9 +25,9 @@ const NODE_DEFS = [
   { id: "n03b", code: "03B", x: 540, y: 274, w: 356, h: 78, tier: 2, focal: true },
   { id: "n04a", code: "04A", x: 64,  y: 382, w: 356, h: 72, tier: 2 },
   { id: "n04b", code: "04B", x: 540, y: 382, w: 356, h: 72, tier: 2 },
-  { id: "n05a", code: "05A", x: 64,  y: 518, w: 264, h: 62, tier: 3 },
-  { id: "n05b", code: "05B", x: 348, y: 518, w: 264, h: 62, tier: 3 },
-  { id: "n05c", code: "05C", x: 632, y: 518, w: 264, h: 62, tier: 3 },
+  { id: "n05a", code: "05A", x: 64,  y: 530, w: 256, h: 62, tier: 3 },
+  { id: "n05b", code: "05B", x: 352, y: 530, w: 262, h: 62, tier: 3 },
+  { id: "n05c", code: "05C", x: 626, y: 530, w: 260, h: 62, tier: 3 },
 ];
 
 // Orthogonal rounded paths matching docs/assets/architecture-*.svg topology.
@@ -43,58 +43,60 @@ const EDGE_DEFS = [
   { id: "e_barge_ctrl", d: "M 718 352 L 718 382",                                         lx: 718, ly: 367 },
   { id: "e_gen_tts",    d: "M 420 418 L 540 418",                                         lx: 480, ly: 418 },
   { id: "e_tts_out",    d: "M 896 418 L 924 418 Q 934 418 934 408 L 934 79 Q 934 69 924 69 L 896 69", lx: 934, ly: 244 },
-  { id: "e_uds_eou",    d: "M 64 313 L 34 313 Q 24 313 24 323 L 24 539 Q 24 549 34 549 L 64 549",     lx: 24,  ly: 468, dashed: true },
-  { id: "e_uds_sem",    d: "M 328 549 L 348 549",                                         lx: 338, ly: 549, dashed: true },
-  { id: "e_uds_bc",     d: "M 812 352 L 812 362 Q 812 370 820 370 L 906 370 Q 914 370 914 378 L 914 539 Q 914 549 906 549 L 896 549", lx: 914, ly: 472, dashed: true },
+  { id: "e_uds_eou",    d: "M 64 313 L 34 313 Q 24 313 24 323 L 24 551 Q 24 561 34 561 L 64 561",     lx: 24,  ly: 468, dashed: true },
+  { id: "e_uds_sem",    d: "M 320 561 L 352 561",                                         lx: 336, ly: 561, dashed: true },
+  { id: "e_uds_bc",     d: "M 812 352 L 812 362 Q 812 370 820 370 L 906 370 Q 914 370 914 378 L 914 551 Q 914 561 906 561 L 886 561", lx: 914, ly: 472, dashed: true },
 ];
 
 const LABELS = {
   en: {
     tier1: "01 · CLIENT & TELEPHONY EDGE",
     tier2: "02–04 · GO REAL-TIME ORCHESTRATOR (voxflow-server)",
-    tier3: "05 · PYTHON INFERENCE WORKER (BINARY UDS)",
+    tier3: "05 · PYTHON MULTI-PROCESS WORKER (ZERO-BASE64 BINARY UDS)",
+    dualGroup: "SHARED ONNX SESSION · GRANITE-97M DUAL-HEAD INT8 (93MB · ~3ms)",
     nodes: {
-      n01a: ["Audio Ingress", "WebRTC Opus · WS PCM"],
-      n01b: ["Playout Egress", "WebRTC Track · AEC3"],
-      n02a: ["Acoustic Frontend", "EchoGate · Silero VAD"],
-      n02b: ["Resilient ASR", "Streaming · Failover"],
-      n03a: ["Turn Endpointing (EOU)", "dynamic_prob · Sync"],
-      n03b: ["Barge-in & Session", "2-Stage Duck · Flush"],
-      n04a: ["Low-Latency Gen", "Prefetch · LLM · Tools"],
-      n04b: ["TTS & Pacer", "Chunker · 20ms Wheel"],
-      n05a: ["Acoustic EOU", "Smart Turn v3.2"],
-      n05b: ["Semantic EOU", "LiveKit Turn"],
-      n05c: ["Barge Classifier", "Backchannel ≤80ms"],
+      n01a: ["Audio Ingress", "WebRTC Opus · WS PCM · Twilio"],
+      n01b: ["Playout Egress", "WebRTC Track · AEC3 · Ack"],
+      n02a: ["Acoustic Frontend", "EchoGate -32dB · Silero v5"],
+      n02b: ["Resilient ASR", "Deepgram/Gladia · Failover"],
+      n03a: ["Turn Endpointing (EOU)", "dynamic_prob · Sync Barrier"],
+      n03b: ["Barge-in & Session", "2-Stage Duck · Escape · Flush"],
+      n04a: ["Low-Latency Gen", "Prefetch · LLM Failover · Tools"],
+      n04b: ["TTS & Pacer", "WS Pool · Failover · 20ms"],
+      n05a: ["Acoustic EOU", "Smart Turn v3.2 · 8.3MB"],
+      n05b: ["Semantic EOU Head", "Granite-97M · Gate + Veto"],
+      n05c: ["Barge-in BC Head", "Granite-97M · Gray-Zone"],
     },
     edges: {
       e_aec: "AEC3", e_up: "Audio", e_vad_asr: "PCM", e_vad_eou: "VAD",
       e_asr_eou: "ASR", e_asr_barge: "ASR", e_eou_barge: "Sync", e_eou_gen: "Commit",
       e_barge_ctrl: "Ctrl", e_gen_tts: "Stream", e_tts_out: "PCM", e_uds_eou: "UDS",
-      e_uds_sem: "Fuse", e_uds_bc: "UDS",
+      e_uds_sem: "Gate", e_uds_bc: "UDS",
     },
   },
   zh: {
     tier1: "01 · 客户端与电话网入口",
     tier2: "02–04 · GO 实时编排内核 (voxflow-server)",
-    tier3: "05 · PYTHON 推理 WORKER（零 Base64 二进制 UDS）",
+    tier3: "05 · PYTHON 多进程推理 WORKER（零 Base64 二进制 UDS）",
+    dualGroup: "单会话共享 ONNX · GRANITE-97M 双头语义 INT8 (93MB · ~3ms)",
     nodes: {
-      n01a: ["音频上行入口", "WebRTC Opus · WS PCM"],
-      n01b: ["音频播控出口", "远端音轨 · 原生 AEC3"],
-      n02a: ["声学前端", "EchoGate · Silero VAD"],
-      n02b: ["弹性 ASR", "流式识别 · 主备切换"],
-      n03a: ["轮次判停 (EOU)", "动态概率 · 音文屏障"],
-      n03b: ["全双工打断与会话", "两阶段 Duck · Flush"],
-      n04a: ["低延迟生成管线", "推测预取 · LLM · 工具"],
-      n04b: ["语音合成与播控", "首子句分句 · 20ms Pacer"],
-      n05a: ["声学 EOU", "Smart Turn v3.2"],
-      n05b: ["语义 EOU", "LiveKit Turn"],
-      n05c: ["附和词分类器", "Backchannel ≤80ms"],
+      n01a: ["音频上行入口", "WebRTC Opus · WS PCM · Twilio"],
+      n01b: ["音频播控出口", "远端音轨 · 原生 AEC3 · Ack"],
+      n02a: ["声学前端", "EchoGate -32dB · Silero v5"],
+      n02b: ["弹性 ASR", "流式识别 · 熔断主备切换"],
+      n03a: ["轮次判停 (EOU)", "动态概率 · 音文同步屏障"],
+      n03b: ["全双工打断与会话", "两阶段 Duck · 逃生词 · Flush"],
+      n04a: ["低延迟生成管线", "预取 · LLM 熔断 · 工具"],
+      n04b: ["语音合成与播控", "WS 连接池 · 熔断 · 20ms"],
+      n05a: ["声学 EOU", "Smart Turn v3.2 · 8.3MB"],
+      n05b: ["语义 EOU 头", "Granite-97M · 门控与否决"],
+      n05c: ["附和词 BC 头", "Granite-97M · 灰区预过滤"],
     },
     edges: {
       e_aec: "AEC3", e_up: "上行", e_vad_asr: "音频", e_vad_eou: "VAD",
       e_asr_eou: "文本", e_asr_barge: "叠声", e_eou_barge: "仲裁", e_eou_gen: "提交",
       e_barge_ctrl: "播控", e_gen_tts: "分句", e_tts_out: "下行", e_uds_eou: "UDS",
-      e_uds_sem: "融合", e_uds_bc: "UDS",
+      e_uds_sem: "门控", e_uds_bc: "UDS",
     },
   },
 };
@@ -180,7 +182,7 @@ function applyBaselineStage(out, stage, activeCaps, evalState, tMs) {
     const eouTxt = evalState.eouProb !== null
       ? `EOU ${Math.round(evalState.eouProb * 100)}% · ${Math.round(elapsed)}/${Math.round(win)}ms`
       : `Wait ${Math.round(elapsed)}/${Math.round(win)}ms`;
-    boostNode(out, "n03a", 1.0, "amber", eouTxt, true);
+    boostNode(out, "n03a", 1.0, "amber", out.nodes.n03a.metric || eouTxt, true);
     out.nodes.n03a.meterPct = pct;
     out.nodes.n03a.meterTone = pct >= 90 ? "emerald" : "amber";
     boostNode(out, "n02a", 0.4, "amber", "Silence");
@@ -283,28 +285,34 @@ function applyTurnEvent(out, ev, dt, evalState) {
       if (typeof p.window_ms === "number" && p.window_ms > 0) evalState.windowMs = p.window_ms;
       if (typeof p.eou_prob === "number") {
         evalState.eouProb = p.eou_prob;
+        const hasTextScore = typeof p.text_prob === "number" && (p.text_prob > 0 || (p.text_infer_ms || 0) > 0);
         snap.eou = {
           eou_prob: p.eou_prob,
           audio_prob: typeof p.audio_prob === "number" ? p.audio_prob : p.eou_prob,
           text_prob: typeof p.text_prob === "number" ? p.text_prob : null,
           audio_infer_ms: p.audio_infer_ms || p.infer_ms || ev.latencyMs || 0,
           text_infer_ms: p.text_infer_ms || 0,
+          queue_ms: p.queue_ms || 0,
           uds_rtt_ms: p.uds_rtt_ms || p.infer_ms || ev.latencyMs || 0,
+          model_version: p.model_version || "",
+          short_circuited: !hasTextScore,
           window_ms: evalState.windowMs,
           turn_kind: p.turn_kind || "neutral",
           digit_mode: Boolean(p.digit_mode),
         };
         const pct = Math.round(p.eou_prob * 100);
         const aPct = Math.round(snap.eou.audio_prob * 100);
-        const tPct = snap.eou.text_prob !== null ? Math.round(snap.eou.text_prob * 100) : null;
+        const tPct = hasTextScore ? Math.round(snap.eou.text_prob * 100) : null;
         const aMs = fmtMs(snap.eou.audio_infer_ms);
         const tMsStr = fmtMs(snap.eou.text_infer_ms);
         const rtt = fmtMs(snap.eou.uds_rtt_ms);
         boostEdge(out, "e_uds_eou", Math.max(edgePulse, 0.35), "cyan", rtt || `${pct}%`);
         boostNode(out, "n05a", Math.max(pulse, 0.28), "cyan", `p=${aPct}%${aMs ? " · " + aMs : ""}`);
-        if (tPct !== null && (tPct > 0 || tMsStr)) {
+        if (hasTextScore) {
           boostNode(out, "n05b", Math.max(pulse, 0.28), "cyan", `p=${tPct}%${tMsStr ? " · " + tMsStr : ""}`);
           boostEdge(out, "e_uds_sem", Math.max(edgePulse, 0.3), "cyan", tMsStr || `${tPct}%`);
+        } else {
+          out.nodes.n05b.metric = "Gated";
         }
         out.nodes.n03a.meterPct = pct;
         out.nodes.n03a.meterTone = pct >= 80 ? "emerald" : "amber";
@@ -444,6 +452,18 @@ function applyTurnEvent(out, ev, dt, evalState) {
       }
       break;
 
+    case "InferenceDegraded": {
+      const comp = p.component || "";
+      if (comp === "backchannel_classifier") {
+        boostEdge(out, "e_uds_bc", Math.max(edgePulse, 0.45), "amber", "Fallback");
+        if (pulse > 0) boostNode(out, "n03b", pulse, "amber", "BC Fallback");
+      } else {
+        boostEdge(out, "e_uds_eou", Math.max(edgePulse, 0.45), "amber", "Fallback");
+        if (pulse > 0) boostNode(out, "n03a", pulse, "amber", "EOU Fallback");
+      }
+      break;
+    }
+
     case "TTSCompleted":
       if (p.end_call && pulse > 0) {
         boostNode(out, "n03b", pulse, "rose", "[[END_CALL]] Hangup");
@@ -456,12 +476,12 @@ export function deriveGraphStateAt(tMs, events, caps, currentLiveStage, isLive) 
   const out = createEmptyDerived();
   if (!events.length) {
     out.stage = isLive ? (currentLiveStage || "listening") : "idle";
-    applyBaselineStage(out, out.stage, caps, { windowMs: caps?.fixed_ms || 500, speechEndMs: 0, eouProb: null, toolName: "", lastAsrText: "" }, tMs);
+    applyBaselineStage(out, out.stage, caps, { windowMs: caps?.fixed_ms || 750, speechEndMs: 0, eouProb: null, toolName: "", lastAsrText: "" }, tMs);
     return out;
   }
 
   const evalState = {
-    windowMs: caps?.fixed_ms || 500,
+    windowMs: caps?.fixed_ms || 750,
     speechEndMs: 0,
     eouProb: null,
     toolName: "",
@@ -507,7 +527,7 @@ export class ArchGraph {
   _buildSvg() {
     this.container.textContent = "";
     const svg = el("svg", {
-      viewBox: "0 0 960 604",
+      viewBox: "0 0 960 620",
       class: "arch-svg",
       role: "img",
       "aria-label": "VoxFlow real-time backend architecture",
@@ -524,17 +544,20 @@ export class ArchGraph {
     el("feMergeNode", { in: "blur" }, merge);
     el("feMergeNode", { in: "SourceGraphic" }, merge);
 
-    el("rect", { x: 0, y: 0, width: 960, height: 604, fill: "url(#archDotGrid)" }, svg);
+    el("rect", { x: 0, y: 0, width: 960, height: 620, fill: "url(#archDotGrid)" }, svg);
 
     const tiers = [
       { key: "tier1", x: 46, y: 12,  w: 868, h: 102 },
       { key: "tier2", x: 46, y: 142, w: 868, h: 326 },
-      { key: "tier3", x: 46, y: 492, w: 868, h: 100 },
+      { key: "tier3", x: 46, y: 492, w: 868, h: 116 },
     ];
     for (const tr of tiers) {
       el("rect", { x: tr.x, y: tr.y, width: tr.w, height: tr.h, rx: 14, class: "arch-tier" }, svg);
       this.tierLabels[tr.key] = el("text", { x: tr.x + 14, y: tr.y + 18, class: "arch-tier-label" }, svg);
     }
+
+    el("rect", { x: 342, y: 514, width: 554, height: 86, rx: 12, class: "arch-dual-group" }, svg);
+    this.dualGroupLabel = el("text", { x: 354, y: 525, class: "arch-dual-label" }, svg);
 
     const edgeLayer = el("g", { class: "arch-edges" }, svg);
     for (const e of EDGE_DEFS) {
@@ -592,6 +615,7 @@ export class ArchGraph {
     this.tierLabels.tier1.textContent = dict.tier1;
     this.tierLabels.tier2.textContent = dict.tier2;
     this.tierLabels.tier3.textContent = dict.tier3;
+    if (this.dualGroupLabel) this.dualGroupLabel.textContent = dict.dualGroup;
 
     for (const n of NODE_DEFS) {
       const [title, sub] = dict.nodes[n.id];

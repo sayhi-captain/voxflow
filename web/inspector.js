@@ -51,8 +51,8 @@ function buildAcousticItems(snap, stage, tMs, zh, chips, modules) {
       name: zh ? "声学前端 (EchoGate)" : "EchoGate Frontend",
       metric: zh ? "非回声放行" : "Echo-Clean",
       desc: zh
-        ? "麦克风能量高于回声地板阈值 (-38 dB)，确认非扬声器回声泄露，放行进入 Stage 1 打断仲裁。"
-        : "Mic energy exceeded -38 dB echo floor; confirmed non-echo speech and forwarded to Stage 1 barge-in.",
+        ? "SNR 自适应 EchoGate 确认麦克风能量高于回声地板阈值 (-32 dB)，非扬声器回声泄露，放行进入 Stage 1 打断仲裁。"
+        : "SNR-adaptive EchoGate confirmed mic energy exceeded -32 dB echo floor; forwarded non-echo speech to Stage 1 barge-in.",
     });
     return;
   }
@@ -85,28 +85,37 @@ function buildAsrItems(snap, zh, chips, modules) {
   });
 }
 
+function resolveSemanticModelLabel(modelVersion, zh) {
+  const ver = String(modelVersion || "").toLowerCase();
+  if (ver.includes("turn-detector")) {
+    return { short: "LiveKit", full: zh ? "语义 EOU (LiveKit Turn)" : "Semantic EOU (LiveKit Turn)" };
+  }
+  return { short: "Granite-97M", full: zh ? "语义 EOU 头 (Granite-97M 双头)" : "Semantic EOU Head (Granite-97M)" };
+}
+
 function buildEouItems(snap, caps, zh, chips, modules) {
   const e = snap.eou;
   if (!e || typeof e.eou_prob !== "number") return;
 
-  const pHi = typeof caps?.p_hi === "number" ? caps.p_hi : 0.85;
-  const pLo = typeof caps?.p_lo === "number" ? caps.p_lo : 0.35;
+  const pHi = typeof caps?.p_hi === "number" ? caps.p_hi : 0.92;
+  const pLo = typeof caps?.p_lo === "number" ? caps.p_lo : 0.60;
   const fPct = Math.round(e.eou_prob * 100);
   const aPct = typeof e.audio_prob === "number" ? Math.round(e.audio_prob * 100) : fPct;
   const hasText = typeof e.text_prob === "number" && (e.text_prob > 0 || e.text_infer_ms > 0);
   const tPct = hasText ? Math.round(e.text_prob * 100) : null;
-  const win = Math.round(e.window_ms || caps?.fixed_ms || 500);
+  const win = Math.round(e.window_ms || caps?.fixed_ms || 750);
   const tone = e.eou_prob >= pHi ? "emerald" : (e.eou_prob <= pLo ? "amber" : "cyan");
+  const semModel = resolveSemanticModelLabel(e.model_version, zh);
 
   const chipTxt = hasText
     ? (zh ? `声 ${aPct}% · 语 ${tPct}% → 终 ${fPct}% → Wait ${win}ms` : `A ${aPct}% · T ${tPct}% → ${fPct}% → W ${win}ms`)
-    : (zh ? `声 ${aPct}% → 终 ${fPct}% → Wait ${win}ms` : `A ${aPct}% → ${fPct}% → W ${win}ms`);
+    : (zh ? `声 ${aPct}% (短路) → 终 ${fPct}% → Wait ${win}ms` : `A ${aPct}% (Gated) → ${fPct}% → W ${win}ms`);
   chips.unshift({ nodeId: "n03a", code: "03A", tone, text: chipTxt });
 
   const aMs = fmtMs(e.audio_infer_ms);
   const tMsStr = fmtMs(e.text_infer_ms);
   if (aMs) chips.push({ nodeId: "n05a", code: "05A", tone: "cyan", text: `SmartTurn ${aMs}` });
-  if (hasText && tMsStr) chips.push({ nodeId: "n05b", code: "05B", tone: "cyan", text: `LiveKit ${tMsStr}` });
+  if (hasText && tMsStr) chips.push({ nodeId: "n05b", code: "05B", tone: "cyan", text: `${semModel.short} ${tMsStr}` });
 
   const verdict = e.eou_prob >= pHi
     ? (zh ? `高于 p_hi(${Math.round(pHi * 100)}%)，收紧至最短窗口` : `Above p_hi (${Math.round(pHi * 100)}%) → shortest window`)
@@ -119,25 +128,25 @@ function buildEouItems(snap, caps, zh, chips, modules) {
     name: zh ? "轮次判停 (EOU 融合决策)" : "Turn Endpointing (EOU)",
     metric: `EOU ${fPct}% · W=${win}ms`,
     desc: zh
-      ? `声学 ${aPct}%${hasText ? ` + 语义 ${tPct}%` : "（仅声学）"} → 最终说完概率 ${fPct}% → 映射等待 ${win}ms。${verdict}。`
-      : `Acoustic ${aPct}%${hasText ? ` + Semantic ${tPct}%` : " (audio-only)"} → Final ${fPct}% → Mapped Wait ${win}ms. ${verdict}.`,
+      ? `声学 ${aPct}%${hasText ? ` + 语义 ${tPct}% (w=0.45 + 否决保护)` : "（短路门控/未定稿跳过语义）"} → 最终说完概率 ${fPct}% → 映射等待 ${win}ms。${verdict}。`
+      : `Acoustic ${aPct}%${hasText ? ` + Semantic ${tPct}% (w=0.45 + veto)` : " (short-circuit gated / partial skip)"} → Final ${fPct}% → Wait ${win}ms. ${verdict}.`,
   });
   modules.push({
     nodeId: "n05a", code: "05A",
     name: zh ? "声学 EOU (Smart Turn v3.2)" : "Acoustic EOU (Smart Turn)",
     metric: aMs ? `${aPct}% · ${aMs}` : `${aPct}%`,
     desc: zh
-      ? `通过二进制 UDS 分析末尾 8s 语调韵律${e.uds_rtt_ms ? `，UDS 往返 ${Math.round(e.uds_rtt_ms)}ms` : ""}。`
-      : `ONNX prosody inference on trailing 8s PCM via binary UDS${e.uds_rtt_ms ? ` (${Math.round(e.uds_rtt_ms)}ms RTT)` : ""}.`,
+      ? `通过二进制 UDS 分析末尾 8s 语调韵律，低置信 (≤15%) 直接短路跳过语义模型${e.uds_rtt_ms ? `，UDS 往返 ${Math.round(e.uds_rtt_ms)}ms` : ""}。`
+      : `ONNX Whisper log-Mel prosody on trailing 8s PCM via binary UDS with ≤15% short-circuit gate${e.uds_rtt_ms ? ` (${Math.round(e.uds_rtt_ms)}ms RTT)` : ""}.`,
   });
   if (hasText) {
     modules.push({
       nodeId: "n05b", code: "05B",
-      name: zh ? "语义 EOU (LiveKit Turn)" : "Semantic EOU (LiveKit)",
+      name: semModel.full,
       metric: tMsStr ? `${tPct}% · ${tMsStr}` : `${tPct}%`,
       desc: zh
-        ? "评估当前转写文本的句法与语义完整度，辅助识别句中停顿与句末结束。"
-        : "Evaluates syntactic and semantic completeness of the live transcript.",
+        ? "与 05C 共享单会话 INT8 编码器，评估句法与语义完整度并在高声学概率时保留未说完否决权。"
+        : "Shares one INT8 encoder session with 05C; scores semantic completeness and keeps incomplete-turn veto active.",
     });
   }
 }
@@ -169,11 +178,11 @@ function buildBargeItems(snap, stage, lastEvent, zh, chips, modules) {
     chips.unshift({ nodeId: "n05c", code: "05C", tone: "emerald", text: zh ? `附和词${conf} → 恢复播报` : `BC${conf} → Resume` });
     modules.push({
       nodeId: "n05c", code: "05C",
-      name: zh ? "附和词分类器 (Backchannel)" : "Backchannel Classifier",
+      name: zh ? "附和词 BC 头 (Granite-97M 双头)" : "Barge-in BC Head (Granite-97M)",
       metric: [conf.trim(), bcMs].filter(Boolean).join(" · ") || "Pass",
       desc: zh
-        ? `识别到「${b.text || "简短附和"}」为附和词而非打断，通知 03B 无缝恢复 AI 音量。`
-        : `Classified "${b.text || "brief cue"}" as backchannel; resumed AI playback smoothly.`,
+        ? `灰区预过滤后经共享双头 BC 头识别「${b.text || "简短附和"}」为附和词，通知 03B 无缝恢复 AI 播报。`
+        : `After gray-zone pre-filtering, shared dual-head BC classified "${b.text || "brief cue"}" as backchannel; resumed AI playback.`,
     });
   } else if (b.state === "interrupted") {
     const stopMs = fmtMs(b.barge_detect_ms);
@@ -208,11 +217,11 @@ function buildGenTtsItems(snap, turnLat, zh, chips, modules) {
       metric: turnLat.s4 !== null ? `TTFT ${turnLat.s4}ms` : (snap.tool?.name ? `Tool: ${snap.tool.name}` : "Prefetch"),
       desc: zh
         ? (snap.prefetch?.status === "hit"
-          ? `零副作用推测预取命中（省下约 ${Math.round(snap.prefetch.saved_ms || 0)}ms），首子句流式送入 TTS。`
-          : "流式调用大模型生成回复，若在 AI 开口前用户续说将自动取消并合并。")
+          ? `零副作用推测预取命中（省下约 ${Math.round(snap.prefetch.saved_ms || 0)}ms），支持熔断主备切换与可打断工具回滚。`
+          : "流式调用大模型（支持熔断兜底与开场预热），若 AI 开口前用户续说将自动取消并合并。")
         : (snap.prefetch?.status === "hit"
-          ? `Speculative prefetch hit (~${Math.round(snap.prefetch.saved_ms || 0)}ms saved); streaming first clause to TTS.`
-          : "Streaming LLM generation with automatic cancellation and merge on late continuation."),
+          ? `Speculative prefetch hit (~${Math.round(snap.prefetch.saved_ms || 0)}ms saved) with circuit-breaker failover and interruptible tools.`
+          : "Streaming LLM with warm-up, circuit-breaker failover, and automatic merge on late continuation."),
     });
   }
   if (turnLat.s5 !== null || turnLat.e2e !== null) {
@@ -221,8 +230,8 @@ function buildGenTtsItems(snap, turnLat, zh, chips, modules) {
       name: zh ? "语音合成与 20ms Pacer" : "TTS & 20ms Pacer",
       metric: turnLat.s5 !== null ? `TTFB ${turnLat.s5}ms` : `E2E ${turnLat.e2e}ms`,
       desc: zh
-        ? "按 20ms 时间轮匀速推流至远端音轨，随时响应打断仲裁的 Duck / Flush 指令。"
-        : "20ms pacing wheel streams audio smoothly to egress track with instant Duck/Flush support.",
+        ? "WS 连接池预热 + Cartesia/Deepgram 熔断兜底，按 20ms 时间轮匀速推流并实时响应 Duck / Flush。"
+        : "Warmed WS pool with Cartesia/Deepgram failover; 20ms pacing wheel streams audio with instant Duck/Flush.",
     });
   }
 }
@@ -355,24 +364,25 @@ function buildBargeHeroSpec(b, zh) {
     boxes: [
       { tone: "cyan", label: "EchoGate", value: zh ? "通过" : "Pass" },
       { op: "→", tone: "amber", label: zh ? "Stage 1 压低" : "Stage 1 Duck", value: "0.02" },
-      { op: "→", tone, label: zh ? "05C 分类器" : "05C Classifier", value: clfText },
+      { op: "→", tone, label: zh ? "05C BC 头" : "05C BC Head", value: clfText },
       { op: "→", tone, label: zh ? "最终动作" : "Action", value: actionText },
     ],
   };
 }
 
 function buildEouHeroSpec(e, snap, tMs, caps, zh) {
-  const pHi = typeof caps?.p_hi === "number" ? caps.p_hi : 0.85;
-  const pLo = typeof caps?.p_lo === "number" ? caps.p_lo : 0.35;
+  const pHi = typeof caps?.p_hi === "number" ? caps.p_hi : 0.92;
+  const pLo = typeof caps?.p_lo === "number" ? caps.p_lo : 0.60;
   const pHiPct = Math.round(pHi * 100);
   const pLoPct = Math.round(pLo * 100);
   const fPct = Math.round(e.eou_prob * 100);
   const aPct = typeof e.audio_prob === "number" ? Math.round(e.audio_prob * 100) : fPct;
   const hasText = typeof e.text_prob === "number" && (e.text_prob > 0 || e.text_infer_ms > 0);
   const tPct = hasText ? Math.round(e.text_prob * 100) : null;
-  const win = Math.round(e.window_ms || caps?.fixed_ms || 500);
+  const win = Math.round(e.window_ms || caps?.fixed_ms || 750);
   const elapsed = snap.vad.speechEndMs > 0 ? Math.min(win, Math.max(0, Math.round(tMs - snap.vad.speechEndMs))) : win;
   const tone = e.eou_prob >= pHi ? "emerald" : (e.eou_prob <= pLo ? "amber" : "cyan");
+  const semModel = resolveSemanticModelLabel(e.model_version, zh);
   const modeLabel = e.digit_mode
     ? (zh ? "报号模式延长" : "Digit Mode")
     : e.turn_kind === "hesitation"
@@ -387,7 +397,7 @@ function buildEouHeroSpec(e, snap, tMs, caps, zh) {
     pill: `${modeLabel}${e.uds_rtt_ms ? ` · UDS ${Math.round(e.uds_rtt_ms)}ms` : ""}`,
     boxes: [
       { tone: "cyan", label: zh ? "声学 EOU (05A)" : "Acoustic (05A)", value: `${aPct}%`, sub: e.audio_infer_ms ? `${Math.round(e.audio_infer_ms)}ms` : "" },
-      { op: "+", tone: "cyan", label: zh ? "语义 EOU (05B)" : "Semantic (05B)", value: hasText ? `${tPct}%` : (zh ? "未触发" : "Skip"), sub: e.text_infer_ms ? `${Math.round(e.text_infer_ms)}ms` : "" },
+      { op: "+", tone: "cyan", label: `${semModel.short} (05B)`, value: hasText ? `${tPct}%` : (zh ? "短路跳过" : "Gated"), sub: e.text_infer_ms ? `${Math.round(e.text_infer_ms)}ms` : "" },
       { op: "→", tone, label: zh ? "最终说完概率" : "Fused EOU", value: `${fPct}%` },
       { op: "⇒", tone, label: zh ? "映射等待窗口" : "Mapped Wait", value: `${win}ms`, sub: `(${elapsed}/${win})` },
     ],

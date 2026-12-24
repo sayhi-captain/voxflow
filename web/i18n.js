@@ -82,7 +82,7 @@ export const MESSAGES = {
     stageEvaluatingBadge: "CHECKING TURN END · EOU",
     stageEvaluatingTitle: "You paused — checking if you're done…",
     stageEvaluatingSub:
-      "Combining voice prosody (Smart Turn) and semantic completeness to pick a dynamic wait window before replying.",
+      "Combining acoustic prosody (Smart Turn) and dual-head semantic completeness (Granite-97M) to pick a dynamic wait window.",
 
     stageBargeBadge: "CHECKING BARGE-IN",
     stageBargeTitle: "Heard you speak — real interruption or just “uh-huh”?",
@@ -113,7 +113,7 @@ export const MESSAGES = {
     techDrawerTitle: "Technical Metrics & Detectors (EOU / VAD / Latency)",
     techSubHint: "Point-in-time metrics · Syncs when clicking transcript, waveform, or storyline",
     meterSilenceLabel: "Endpoint Silence Wait",
-    meterEouLabel: "EOU Probability (Smart Turn)",
+    meterEouLabel: "EOU Probability (Hybrid Acoustic + Semantic)",
     detVadName: "VAD Voice Activity",
     detHesitationName: "Hesitation Cues",
     detTerminalName: "Farewell Cues",
@@ -409,7 +409,7 @@ export const MESSAGES = {
     stageEvaluatingBadge: "判停中 · EVALUATING EOU",
     stageEvaluatingTitle: "检测到你停顿了，正在判断有没有说完…",
     stageEvaluatingSub:
-      "结合语调停顿（Smart Turn）与语义完整度计算等待窗口，确认说完再接话。",
+      "结合声学停顿（Smart Turn）与双头语义完整度（Granite-97M）动态计算等待窗口，确认说完再接话。",
 
     stageBargeBadge: "判打断中 · BARGE PENDING",
     stageBargeTitle: "听到你开口了，正在判断是真打断还是“嗯/好的”",
@@ -440,7 +440,7 @@ export const MESSAGES = {
     techDrawerTitle: "专业指标与底层检测明细（EOU / VAD / 延迟）",
     techSubHint: "当前时刻实时指标 · 点击对话、声波或故事线自动联动切换",
     meterSilenceLabel: "停顿等待倒计时 · Endpoint Silence Wait",
-    meterEouLabel: "说完概率 · EOU Probability (Smart Turn)",
+    meterEouLabel: "说完概率 · EOU Probability (声学 + 语义融合)",
     detVadName: "VAD 语音活动",
     detHesitationName: "停顿词 · Hesitation",
     detTerminalName: "告别词 · Farewell",

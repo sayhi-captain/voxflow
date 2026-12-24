@@ -68,6 +68,70 @@ test("deriveGraphStateAt tracks live latency pills and supports time-travel scru
   assert.equal(backToAsr.edges.e_tts_out.pill, "");
 });
 
+test("deriveGraphStateAt and inspector reflect Phase 6 dual-head Granite-97M, short-circuit gating, and degradation", () => {
+  const caps = { vad: "silero", fixed_ms: 750, p_lo: 0.60, p_hi: 0.92 };
+  const events = [
+    { tMs: 1000, type: "VADSpeechEnd", stage: "evaluating", latencyMs: 32, payload: { speech_ms: 600, vad_tail_ms: 32 } },
+    {
+      tMs: 1060,
+      type: "TurnEvaluated",
+      stage: "evaluating",
+      latencyMs: 55,
+      payload: {
+        eou_prob: 0.12,
+        audio_prob: 0.12,
+        text_prob: 0,
+        audio_infer_ms: 52,
+        text_infer_ms: 0,
+        uds_rtt_ms: 55,
+        window_ms: 1350,
+        model_version: "smart-turn-v3.2-cpu.onnx+unified-semantic/model_q8.onnx",
+      },
+    },
+    {
+      tMs: 1400,
+      type: "TurnEvaluated",
+      stage: "evaluating",
+      latencyMs: 60,
+      payload: {
+        eou_prob: 0.88,
+        audio_prob: 0.84,
+        text_prob: 0.93,
+        audio_infer_ms: 54,
+        text_infer_ms: 3,
+        uds_rtt_ms: 60,
+        window_ms: 390,
+        model_version: "smart-turn-v3.2-cpu.onnx+unified-semantic/model_q8.onnx",
+      },
+    },
+    {
+      tMs: 2000,
+      type: "InferenceDegraded",
+      stage: "evaluating",
+      payload: { component: "turn_predictor", error: "timeout" },
+    },
+  ];
+
+  // Short-circuited EOU: 05B marked Gated instead of firing semantic head.
+  const gated = deriveGraphStateAt(1080, events, caps, "idle", false);
+  assert.equal(gated.nodes.n05b.metric, "Gated");
+  assert.equal(gated.snapshot.eou.short_circuited, true);
+  const inspGated = buildInspectorModel(gated, 1080, caps, "zh");
+  assert.ok(inspGated.chips.some((c) => c.code === "03A" && c.text.includes("短路")));
+
+  // Dual-head Granite-97M fired: inspector shows Granite-97M chip and 05B module.
+  const fused = deriveGraphStateAt(1420, events, caps, "idle", false);
+  assert.equal(fused.snapshot.eou.short_circuited, false);
+  const inspFused = buildInspectorModel(fused, 1420, caps, "en");
+  assert.ok(inspFused.chips.some((c) => c.code === "05B" && c.text.includes("Granite-97M 3ms")));
+  assert.ok(inspFused.modules.some((m) => m.code === "05B" && m.name.includes("Granite-97M")));
+
+  // InferenceDegraded pulses amber fallback on 03A and UDS edge.
+  const degraded = deriveGraphStateAt(2050, events, caps, "idle", false);
+  assert.equal(degraded.edges.e_uds_eou.pill, "Fallback");
+  assert.equal(degraded.nodes.n03a.metric, "EOU Fallback");
+});
+
 test("resolveAutoTheme switches light during daytime (07:00-18:59) and dark at night", () => {
   assert.equal(resolveAutoTheme(new Date(2026, 0, 1, 6, 59)), "dark");
   assert.equal(resolveAutoTheme(new Date(2026, 0, 1, 7, 0)), "light");

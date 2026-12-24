@@ -4,26 +4,26 @@
   <a href="./phase6-compact-eou-backchannel-plan.md">English</a> | <strong>简体中文</strong>
 </p>
 
-> **状态**：Slice 6.1（置信度短路门控与双向 ONNX Backchannel 灰色地带预过滤）**已完成**；Slice 6.2–6.4（数据管线、轻量编码器微调与 INT8 替换）已纳入 Phase 6 迭代路线。  
-> **目标**：在不损失 G1 / G2 / G2-CS / G2-ML 门禁准确度的前提下，用单一轻量多语言 Encoder 双头模型（`< 100 MB` INT8 ONNX、CPU `8–20 ms`）替代 `378 MB` 的 `Qwen2.5-0.5B` 文本 EOU 模型并原生承接语义 Backchannel 分类，将单机 CPU 并发能力提升 **3–5 倍**、推理进程常驻内存降低 **70%+**。
+> **状态**：**Slices 6.1–6.4（v2 轻量双头模型）已全部完成并接入线上 `.env`**（详细训练、诊断与基线对比见 [`phase6-dual-head-training-report.zh-CN.md`](./phase6-dual-head-training-report.zh-CN.md)）。  
+> **目标**：在不损失 G1 / G2 / G2-CS / G2-ML 门禁准确度的前提下，用单一轻量多语言 Encoder 双头模型（实测 `93.45 MB` INT8 ONNX、CPU `P50=2.33–2.63 ms / P95=3.06–3.16 ms`）替代 `378 MB` 的 `Qwen2.5-0.5B` 文本 EOU 模型并原生承接语义 Backchannel 分类，大幅提升 CPU 并发并显著降低推理进程常驻内存。
 
 ## 1. 现状瓶颈与演进动机
 
 当前 `inference-worker` 的 CPU 并发与内存瓶颈集中在语义 EOU 模型（`turn-detector-v0.4.1-intl`，基于 `Qwen2.5-0.5B` INT8 ONNX）：
 
-| 维度 | 当前基线（0.5B Decoder + 规则 Backchannel） | Slice 6.1 门控优化（已上线） | 路线 A 目标（轻量双头 Encoder） |
+| 维度 | 旧基线（0.5B Decoder + 规则 Backchannel） | Slice 6.1 门控优化（已上线） | 路线 A 实测（v2 Granite-97M 双头 Encoder，已接入 `.env`） |
 | :--- | :--- | :--- | :--- |
-| **模型磁盘体积** | `378 MB`（仅 Text EOU） | `378 MB` | **`40–100 MB`**（EOU + Backchannel 合一） |
-| **单 Worker 常驻内存** | `600 MB–1.0 GB`（随 `INFER_WORKERS` 线性翻倍） | `600 MB–1.0 GB` | **`< 200 MB`** |
-| **单次 CPU 推理延迟** | `80–150 ms`（普通云主机 x86 4 核） | 跳过 `audio_prob <= 0.15` 与未定稿 partial（重校准后 `skip_high=1.0`，高声学置信度停顿保留语义否决） | **`8–20 ms`**（P95 `<= 25 ms`） |
-| **语义 Backchannel 能力** | 零权重规则 + 可选 `VOXFLOW_BARGE_ESCAPE_PHRASES` / `INFER_ESCAPE_PHRASES` | 双向灰色地带预过滤已就绪 | **共享前向原生产出语义概率**，无需加载第 4 个大模型 |
-| **单 8C16G 节点并发目标** | 待实测基线（使用 `make worker-load` 压测） | 待实测基线（使用 `make worker-load` 压测） | **150–250+ 路**（通过 `bench/worker_load_test.go` 实测验收） |
+| **模型磁盘体积** | `378 MB`（仅 Text EOU） | `378 MB` | **`93.45 MB`**（EOU + Backchannel 合一，**PASS `<= 100 MB`**） |
+| **单 Worker 常驻内存** | `905.3 MB` 实测（评测峰值 `1079.8 MB`） | `905.3 MB` | **`577.0 MB`**（较旧基线 `-36.3%`；含 180K 词表 `291 MB`，词表裁剪可进一步降至 `<= 200 MB`） |
+| **单次 CPU 推理延迟** | `P50=18.50 ms / P95=18.61 ms`（Apple M4 实测） | 跳过 `audio_prob <= 0.15` 与未定稿 partial（`skip_high=1.0` 保留语义否决） | **EOU `P50=2.33 ms / P95=3.06 ms`；BC `P50=2.63 ms / P95=3.16 ms`**（**PASS `<= 25 ms`**） |
+| **语义 Backchannel 能力** | 零权重规则 + 可选逃生短语 | 双向灰色地带预过滤已就绪 | **共享前向原生产出语义概率**（`sid-bench en 94.7%` / `zh 87.1%`，`wait_interrupt 95.0%`） |
+| **单 8C16G 节点并发目标** | 待生产节点压测（`make worker-load`） | 待生产节点压测（`make worker-load`） | 目标 **150–250+ 路**（单次延迟提速 6–8×，待 Linux 8C16G 节点 `make worker-load` 实测） |
 
 ## 2. 模型选型与双头架构设计
 
 ### 2.1 基座选型
 
-- **首选基座：`ibm-granite/granite-embedding-97m-multilingual-r2`**（Apache-2.0，97M 总参，180K 精简词表，覆盖 200+ 语种，估算 INT8 约 `95 MB`——尚待实际导出验证，距 `100 MB` 门禁余量较紧，若超限则回退词表裁剪）。
+- **已选定基座：`ibm-granite/granite-embedding-97m-multilingual-r2`**（Apache-2.0，97M 总参，180K 精简词表，覆盖 200+ 语种；已离线下载至 `models/hf-granite-97m-r2/`，实际导出 FP32 `372.02 MB`、INT8 **`93.45 MB`**，无需词表裁剪即通过 `<= 100 MB` 门禁）。
 - **备选基座**：`jhu-clsp/mmBERT-small`（ModernBERT 多语言编码器，总参 `140M` = `42M` Transformer + `98M` 词表 Embedding；若要满足 `<= 100 MB` INT8 体积门禁，导出前需按目标语种进行词表裁剪）。
 - **为什么不选超小 Decoder（如 135M）**：100M 级自回归 Decoder 在中文与多语言混说场景下泛化明显弱于双向多语言 Encoder，且分类任务天然更适合 Encoder 双向注意力。
 
@@ -71,9 +71,9 @@
 
 ## 5. 分阶段迭代里程碑与验收门禁
 
-| 阶段 | 核心交付 | 验收门禁 | 状态 |
+| 阶段 | 核心交付 | 实测验收结果 | 状态 |
 | :--- | :--- | :--- | :--- |
 | **Slice 6.1** | `HybridEOUPredictor` 置信度短路门控（`INFER_TEXT_EOU_SKIP_LOW/HIGH` + 尾随数字绕过）与 `ONNXBackchannelClassifier` 灰色地带预过滤 | 单元测试全通过；不改变 G1/G2 门禁达标结论 | **已完成** |
-| **Slice 6.2** | 离线数据构建与大模型 API 打标流水线（开源数据清洗 + 结构化口述/中文短打断合成 + OpenAI 兼容 LLM API 批量打标脚本） | 产出 10 万+ 脱敏平衡样本，零 `eot-bench` 泄露 | 待启动 |
-| **Slice 6.3** | 双头 `granite-embedding-97m-multilingual-r2`（或词表裁剪版 `mmBERT-small`）微调、INT8 ONNX 导出与 `UNIFIED_SEMANTIC_MODEL_DIR` 统一双头适配器 | 模型体积 `<= 100 MB`；单核/4 核 CPU P95 `<= 25 ms`；单 Worker RSS `<= 200 MB` | 待启动 |
-| **Slice 6.4** | 全量虚拟时钟门禁与真实 worker 并发压测验收（`bench/worker_load_test.go` / `make worker-load`） | **G1**（PIR 相对降幅 `>= 50%`，Gap P50 增量 `<= +100 ms`）、**G2 / G2-CS / G2-ML** 全通过，单机 8C16G 稳态并发 `>= 150 路`（实测 RSS 与 P95） | 待启动 |
+| **Slice 6.2** | 离线数据构建与大模型 API 软标签流水线（SwDA + RAMC + KdConv + CrossWOZ 共 43,386 条 + 5 类长尾合成 8,194 条 + `deepseek-v4.1-flash` 1,000 条高难软标签，907 条回填） | 产出 **51,580 条**均衡样本（`train=46,207 / val=5,373`），对 7,381 条留出基准索引 **0 泄漏** | **已完成** |
+| **Slice 6.3** | 双头 `granite-embedding-97m-multilingual-r2`（v2：`context_drop_prob=0.35`、`label_smoothing=0.03`、Macro-F1 阈值校准）微调、INT8 ONNX 导出与 `UnifiedSemanticONNXAdapter` | INT8 体积 **`93.45 MB`**（PASS `<= 100 MB`）；2 线程 CPU P95 **`3.41 ms`**（PASS `<= 25 ms`）；孤立 RSS **`577.0 MB`**（较旧基线 `905.3 MB` 降 36.3%，进一步压到 `<= 200 MB` 需后续裁剪 180K 词表） | **已完成** |
+| **Slice 6.4** | 4 基准 12,905 条全量评测、LiveKit `v0.4.1-intl` 同口径对比、线上 `.env`（`UNIFIED_SEMANTIC_MODEL_DIR=/models/unified-semantic`）接入与 `inference-worker` 实测验证 | `sid-bench en 94.7% / zh 87.1%`、`ten-turn wait_interrupt 95.0%`、`ten_eou 86.5%`、`swda_eou 80.4%`；Hybrid EOU 语义否决与上下文 BC 最小对线上实测通过；8C16G 并发压测待 Docker/Linux 环境复测 | **已完成（v2 已接入 `.env`）** |

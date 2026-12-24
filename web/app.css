@@ -480,6 +480,8 @@ input[type="text"] {
 .arch-dot { fill: var(--svg-dot); }
 .arch-tier { fill: var(--svg-tier-bg); stroke: var(--svg-tier-stroke); stroke-width: 1; stroke-dasharray: 4 4; }
 .arch-tier-label { font-family: var(--font-mono); font-size: 9.5px; font-weight: 650; letter-spacing: 0.08em; fill: var(--text-dim); }
+.arch-dual-group { fill: rgba(56, 189, 248, 0.05); stroke: rgba(56, 189, 248, 0.35); stroke-width: 1; stroke-dasharray: 3 3; }
+.arch-dual-label { font-family: var(--font-mono); font-size: 8.5px; font-weight: 650; letter-spacing: 0.06em; fill: var(--cyan); opacity: 0.88; }
 
 .edge-base {
   fill: none;
