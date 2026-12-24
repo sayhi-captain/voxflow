@@ -70,7 +70,8 @@ func (s *Session) OnVAD(r vad.Result) {
 			s.cancelPrefetchLocked()
 			s.partialGraceUntil = 0
 			s.partialGraceSpeechEnd = 0
-			if s.adaptive != nil && s.endTs > 0 && r.EventTs > s.endTs {
+			sig, hasSig := s.policySignalsLocked()
+			if s.adaptive != nil && s.endTs > 0 && r.EventTs > s.endTs && (!hasSig || !sig.DigitMode) {
 				adj, ok := s.adaptive.OnSpeechResumed(clock.SamplesToMs(r.EventTs - s.endTs))
 				s.applyAdaptiveLocked(adj, ok)
 			}

@@ -7,12 +7,13 @@ import (
 )
 
 const (
-	maxEchoFloorBoostDB     = 14.0
-	maxEchoRefMarginBoostDB = 8.0
-	maxAdaptiveFloorDB      = -16.0
-	maxFalseBargeSteps      = 4
-	onsetGateStepMs         = 32
-	baseResidualEchoDB      = 14.0
+	maxEchoFloorBoostDB      = 14.0
+	maxEchoRefMarginBoostDB  = 8.0
+	maxAdaptiveFloorDB       = -16.0
+	maxFalseBargeSteps       = 4
+	onsetGateStepMs          = 32
+	baseResidualEchoDB       = 14.0
+	defaultLowEnergyResumeMs = 288
 )
 
 // OnMicBlock updates recent microphone block energy (dBFS) and the online
@@ -146,6 +147,12 @@ func (b *BargeArbiter) effectiveNoTextTimeoutSamples() int64 {
 // and the effective EchoGate floor (dBFS) for structured barge-in diagnostics.
 func (b *BargeArbiter) EchoDebugStats() (micDB, refDB, effFloorDB float64) {
 	return b.lastMicDB, b.lastRefDB, b.effectiveEchoFloorDB()
+}
+
+// PendingPeakDB returns the peak microphone energy (dBFS) observed during the
+// current or just-finished InterruptPending overlap window.
+func (b *BargeArbiter) PendingPeakDB() float64 {
+	return b.pendingPeakDB
 }
 
 // onFalseBarge tightens playback EchoGate thresholds after a zero-text

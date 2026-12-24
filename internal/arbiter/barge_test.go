@@ -626,3 +626,57 @@ func TestBargeEffectiveNoTextTimeoutTightensAndEchoDebugStats(t *testing.T) {
 		t.Fatal("expected non-trivial EchoDebugStats floor value")
 	}
 }
+
+func TestBargeLowEnergyEarlyResumeAndPendingPeakDB(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	cfg.RequireTextForDLong = true
+	cfg.OnsetGateMs = 96
+	cfg.DVerifyMs = 450
+	cfg.DLongMs = 700
+	cfg.NoTextTimeoutMs = 1100
+	cfg.EchoEnergyFloorDB = -32.0
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.OnAgentStart(msSamples(1000), true)
+
+	// Transient spike (~ -18 dBFS) enters InterruptPending.
+	loud := make([]int16, 512)
+	for i := range loud {
+		loud[i] = 4000
+	}
+	b.OnMicBlock(loud)
+	b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), Speaking: true}, true, false, msSamples(2032))
+	if d := b.Tick(true, false, msSamples(2096)); d.Action != BargeEnterPending {
+		t.Fatalf("expected BargeEnterPending, got %+v", d)
+	}
+	if peak := b.PendingPeakDB(); peak < -22.0 {
+		t.Fatalf("expected PendingPeakDB around -18 dBFS, got %.1f", peak)
+	}
+
+	// Mic energy immediately drops below floor (~ -50 dBFS) while VAD stays stuck with zero text.
+	quiet := make([]int16, 512)
+	for i := range quiet {
+		quiet[i] = 100
+	}
+	b.OnMicBlock(quiet)
+
+	// Starts low-energy timer on first tick (2128 ms); must NOT resume yet at 2384 ms (256 ms elapsed).
+	if d := b.Tick(false, true, msSamples(2128)); d.Action != BargeNone {
+		t.Fatalf("expected BargeNone at low-energy start, got %+v", d)
+	}
+	if d := b.Tick(false, true, msSamples(2384)); d.Action != BargeNone {
+		t.Fatalf("expected BargeNone before 288 ms low-energy window, got %+v", d)
+	}
+	// At 2416 ms (288 ms continuous sub-floor with zero text) -> early resume well before 1100 ms.
+	beforeFloor := b.effectiveEchoFloorDB()
+	d := b.Tick(false, true, msSamples(2416))
+	if d.Action != BargeResume || d.Reason != "low_energy_timeout" {
+		t.Fatalf("expected BargeResume(low_energy_timeout), got %+v", d)
+	}
+	if afterFloor := b.effectiveEchoFloorDB(); afterFloor <= beforeFloor {
+		t.Fatalf("expected adaptive echo floor boost after low_energy_timeout: before=%.1f after=%.1f", beforeFloor, afterFloor)
+	}
+}

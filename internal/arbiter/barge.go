@@ -161,13 +161,14 @@ type BargeDecision struct {
 type BargeArbiter struct {
 	cfg BargeConfig
 
-	onsetGateSamples     int64
-	dVerifySamples       int64
-	dLongSamples         int64
-	falseResumeSamples   int64
-	noTextTimeoutSamples int64
-	boundaryStartSamp    int64
-	aecWarmupSamples     int64
+	onsetGateSamples       int64
+	dVerifySamples         int64
+	dLongSamples           int64
+	falseResumeSamples     int64
+	noTextTimeoutSamples   int64
+	lowEnergyResumeSamples int64
+	boundaryStartSamp      int64
+	aecWarmupSamples       int64
 
 	sessionStartTs int64
 	agentStartTs   int64
@@ -194,6 +195,7 @@ type BargeArbiter struct {
 	speechEnded        bool
 	speechEndTs        int64
 	pendingStartTs     int64
+	lowEnergyStartTs   int64
 	pendingText        string
 	classifiedText     string
 	classifyDispatched bool
@@ -208,17 +210,19 @@ func NewBargeArbiter(cfg BargeConfig) (*BargeArbiter, error) {
 		return nil, err
 	}
 	return &BargeArbiter{
-		cfg:                  norm,
-		onsetGateSamples:     clock.MsToSamples(int64(norm.OnsetGateMs)),
-		dVerifySamples:       clock.MsToSamples(int64(norm.DVerifyMs)),
-		dLongSamples:         clock.MsToSamples(int64(norm.DLongMs)),
-		falseResumeSamples:   clock.MsToSamples(int64(norm.FalseInterruptResumeMs)),
-		noTextTimeoutSamples: clock.MsToSamples(int64(norm.NoTextTimeoutMs)),
-		boundaryStartSamp:    clock.MsToSamples(int64(norm.BoundaryStartMs)),
-		aecWarmupSamples:     clock.MsToSamples(int64(norm.AECWarmupMs)),
-		interruptible:        true,
-		lastMicDB:            -120,
-		lastRefDB:            -120,
+		cfg:                    norm,
+		onsetGateSamples:       clock.MsToSamples(int64(norm.OnsetGateMs)),
+		dVerifySamples:         clock.MsToSamples(int64(norm.DVerifyMs)),
+		dLongSamples:           clock.MsToSamples(int64(norm.DLongMs)),
+		falseResumeSamples:     clock.MsToSamples(int64(norm.FalseInterruptResumeMs)),
+		noTextTimeoutSamples:   clock.MsToSamples(int64(norm.NoTextTimeoutMs)),
+		lowEnergyResumeSamples: clock.MsToSamples(defaultLowEnergyResumeMs),
+		boundaryStartSamp:      clock.MsToSamples(int64(norm.BoundaryStartMs)),
+		aecWarmupSamples:       clock.MsToSamples(int64(norm.AECWarmupMs)),
+		interruptible:          true,
+		lastMicDB:              -120,
+		lastRefDB:              -120,
+		pendingPeakDB:          -120,
 	}, nil
 }
 
@@ -280,6 +284,7 @@ func (b *BargeArbiter) ResetPending() {
 	b.speechEnded = false
 	b.speechEndTs = 0
 	b.pendingStartTs = 0
+	b.lowEnergyStartTs = 0
 	b.pendingPeakDB = -120.0
 	b.pendingText = ""
 	b.classifiedText = ""

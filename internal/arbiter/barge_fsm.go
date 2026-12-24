@@ -204,6 +204,29 @@ func (b *BargeArbiter) Tick(speaking, pending bool, now int64) BargeDecision {
 		return BargeDecision{}
 	}
 
+	// 0. Early low-energy recovery: if a transient spike or residual bleed
+	// entered InterruptPending but mic energy stays below the EchoGate floor
+	// with zero ASR transcript, resume promptly instead of staying ducked until
+	// the full NoTextTimeoutMs ceiling.
+	if b.pendingText != "" || !b.hasMicEnergy {
+		b.lowEnergyStartTs = 0
+	} else if suspect, reason := b.isEchoSuspected(now); suspect {
+		if b.lowEnergyStartTs == 0 {
+			b.lowEnergyStartTs = now
+		} else if now-b.lowEnergyStartTs >= b.lowEnergyResumeSamples {
+			b.onFalseBarge()
+			return BargeDecision{
+				Action:      BargeResume,
+				Reason:      "low_energy_timeout",
+				OnsetTs:     b.onsetStartTs,
+				SpeechMs:    b.currentSpeechMs(now),
+				IntentLabel: reason,
+			}
+		}
+	} else {
+		b.lowEnergyStartTs = 0
+	}
+
 	elapsed := now - b.onsetStartTs
 	// 1. Sustained speech >= DLongMs -> mandatory hard interrupt once ASR has
 	// confirmed real speech (when RequireTextForDLong is enabled). Continuous

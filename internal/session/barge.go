@@ -272,6 +272,7 @@ func (s *Session) resumeFromPendingLocked(now int64, d arbiter.BargeDecision) {
 		return
 	}
 	gen := s.gen
+	pendingPeakDB := s.barge.PendingPeakDB()
 	s.cancelBackchannelLocked()
 	s.barge.ResetPending()
 	if s.adaptive != nil {
@@ -310,12 +311,13 @@ func (s *Session) resumeFromPendingLocked(now int64, d arbiter.BargeDecision) {
 			slog.String("text", d.Text),
 			slog.Uint64("speech_ms", uint64(d.SpeechMs)),
 		}
-		if d.Reason == "no_text_timeout" || d.Reason == "false_interrupt_timeout" {
+		if d.Reason == "no_text_timeout" || d.Reason == "false_interrupt_timeout" || d.Reason == "low_energy_timeout" {
 			micDB, refDB, effFloorDB := s.barge.EchoDebugStats()
 			attrs = append(attrs,
 				slog.Float64("mic_db", round1(micDB)),
 				slog.Float64("ref_db", round1(refDB)),
 				slog.Float64("eff_floor_db", round1(effFloorDB)),
+				slog.Float64("pending_peak_db", round1(pendingPeakDB)),
 			)
 		}
 		s.d.Log.LogAttrs(s.ctx, slog.LevelInfo, "barge_in_resumed", attrs...)
