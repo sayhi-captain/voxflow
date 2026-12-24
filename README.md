@@ -9,8 +9,6 @@ built for low-latency VAD, acoustic/semantic turn detection (EOU), full-duplex
 barge-in arbitration, and reproducible virtual-clock calibration against locked
 baselines.
 
-> **Non-Commercial & Local Personal Learning Notice**: This repository is **strictly for local personal learning and research** — **no commercial use and no public release/redistribution of model weights or distilled derivatives**. Third-party model weights remain subject to their respective upstream licenses: in particular, `livekit/turn-detector` is governed by the LiveKit Model License (which restricts standalone use outside LiveKit Agents and prohibits using its outputs to develop non-LiveKit models, with no personal/research exception). Any local experimentation with it is strictly private and never published; for any external/redistributable setup, disable it via `TEXT_EOU_MODEL_DIR=off` (audio-only mode).
-
 ## Status
 
 | Phase | Scope | State |

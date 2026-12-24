@@ -4,7 +4,6 @@
   <a href="./phase6-compact-eou-backchannel-plan.md">English</a> | <strong>简体中文</strong>
 </p>
 
-> **本地个人学习与 LiveKit 许可声明**：本项目**严格仅限本地个人学习与技术研究使用，不发布、不商用、不对外分发任何模型权重或蒸馏派生模型**。需明确 `livekit/turn-detector` 受 LiveKit Model License 约束（条款禁止在 LiveKit Agents 之外单独使用，并禁止使用其输出开发非 LiveKit 模型，且无个人/非商用例外）。因此 Slice 6.2 中任何涉及 LiveKit 教师软标签的实验均严格限于个人本地环境、**永不对外发布或分发**；如需对外发布或部署，必须关闭 LiveKit（`TEXT_EOU_MODEL_DIR=off`）并仅基于人工标注/宽松开源许可数据训练（或将 Phase 6 收缩为仅训练 Backchannel/打断分类头）。  
 > **状态**：Slice 6.1（置信度短路门控与双向 ONNX Backchannel 灰色地带预过滤）**已完成**；Slice 6.2–6.4（数据管线、轻量编码器微调与 INT8 替换）已纳入 Phase 6 迭代路线。  
 > **目标**：在不损失 G1 / G2 / G2-CS / G2-ML 门禁准确度的前提下，用单一轻量多语言 Encoder 双头模型（`< 100 MB` INT8 ONNX、CPU `8–20 ms`）替代 `378 MB` 的 `Qwen2.5-0.5B` 文本 EOU 模型并原生承接语义 Backchannel 分类，将单机 CPU 并发能力提升 **3–5 倍**、推理进程常驻内存降低 **70%+**。
 
@@ -47,7 +46,7 @@
 | 任务 | 推荐开源数据集 | 规模与特点 | 使用方式与注意事项 |
 | :--- | :--- | :--- | :--- |
 | **EOU 底座** | `pipecat-ai/smart-turn-data-v3.2-train` | 27.1 万条音频，覆盖 23 语种 | 提取转写与完结标签用于多语言语义对齐与验证 |
-| **EOU 文本截断** | SpokenWOZ、MultiWOZ、DailyDialog、中文 LCCC | 几十万轮自然口语对话 | 按随机词边界构造“句中未完（0） vs 句尾完结（1）”样本，经教师模型打软标签 |
+| **EOU 文本截断** | SpokenWOZ、MultiWOZ、DailyDialog、中文 LCCC | 几十万轮自然口语对话 | 按随机词边界构造“句中未完（0） vs 句尾完结（1）”样本，通过大模型 API 离线打标 |
 | **Backchannel 底座** | Switchboard Backchannel 标注集（`phiresky/backchannel-prediction`） | 区分 `non-bc` / `dialog-bc` / `monologuing-bc` | 英文附和词与插话基础训练集 |
 | **真实重叠对话** | CANDOR 语料库 | 1,656 段自然双人对话、850+ 小时、词级毫秒时间戳 | 提取真实叠声插话与短促附和片段 |
 | **严格隔离测试集** | `livekit/eot-bench-data`（中英 2,088 条） | 真实人机对话评测集 | **严禁混入训练集**，仅保留用于最终 G1 校准门禁 |
@@ -58,11 +57,11 @@
 2. **线上真实 ASR 脏转写日志（2,000–5,000 条）**：从 Deepgram / Gladia 实际通话日志中脱敏抽样，保留同音错字、口吃重复、中英混说和无标点残缺句，重点沉淀误抢话与误打断难例。
 3. **中文/混说短打断 vs 附和词对立样本（每类 2,000–3,000 条）**：补充开源数据稀缺的中文短词消歧（如附和 `"嗯嗯/对/好的/行/明白"` vs 短打断 `"不对/等等/停下/换一个/错了/先别说"`），结合 `agent_text` 上下文由 LLM 批量合成并人工抽检清洗。
 
-## 4. 微调、蒸馏与量化方案
+## 4. 大模型 API 打标、微调与量化方案
 
-1. **教师软标签蒸馏（Knowledge Distillation）**：
-   - 使用本地已有的 `livekit/turn-detector-v0.4.1-intl`（以及更强云端 LLM 辅助难例）对 EOU 训练集打出连续概率软标签 $p_{\text{teacher}}$。
-   - EOU 头采用 `α · KL(p_student || p_teacher) + (1 - α) · BCE(y)` 联合损失；Backchannel 头采用加权 `BCE`（提高真实打断召回权重，防止漏打断）。
+1. **大模型 API 离线打标与软标签评分**：
+   - 统一通过 **OpenAI 兼容大模型 API**（优先选用 Apache-2.0 / MIT 开源权重模型，如 Qwen2.5/Qwen3、DeepSeek）对 EOU 与 Backchannel 样本执行批量离线打标与难例合成：基于 `[agent_text, user_text]` 分类提示词，在接口支持 logprobs 时直接提取首 token（`Y`/`N` 或 `1`/`0`）概率得到连续软标签 $p_{\text{llm}}$，否则输出结构化 JSON 标签与置信度。
+   - EOU 头采用 `α · KL(p_student || p_llm) + (1 - α) · BCE(y)`（硬标签场景采用校准 `BCE`）；Backchannel 头采用加权 `BCE`（提高真实打断召回权重，防止漏打断）。
 2. **防偷懒预处理对齐**：
    - EOU 分支训练与推理严格执行 **NFKC 归一化 + 小写 + 剥离所有标点**，避免模型依赖 ASR 句号偷懒。
    - Backchannel 分支保留 `?`/`!` 等语气标点特征，但训练时随机以 30% 概率丢弃标点，确保无标点短打断也能靠语义准确识别。
@@ -75,6 +74,6 @@
 | 阶段 | 核心交付 | 验收门禁 | 状态 |
 | :--- | :--- | :--- | :--- |
 | **Slice 6.1** | `HybridEOUPredictor` 置信度短路门控（`INFER_TEXT_EOU_SKIP_LOW/HIGH` + 尾随数字绕过）与 `ONNXBackchannelClassifier` 灰色地带预过滤 | 单元测试全通过；不改变 G1/G2 门禁达标结论 | **已完成** |
-| **Slice 6.2** | 离线数据构建与教师软标签蒸馏流水线（开源数据清洗 + 结构化口述/中文短打断合成脚本） | 产出 10 万+ 脱敏平衡样本，零 `eot-bench` 泄露 | 待启动 |
+| **Slice 6.2** | 离线数据构建与大模型 API 打标流水线（开源数据清洗 + 结构化口述/中文短打断合成 + OpenAI 兼容 LLM API 批量打标脚本） | 产出 10 万+ 脱敏平衡样本，零 `eot-bench` 泄露 | 待启动 |
 | **Slice 6.3** | 双头 `granite-embedding-97m-multilingual-r2`（或词表裁剪版 `mmBERT-small`）微调、INT8 ONNX 导出与 `UNIFIED_SEMANTIC_MODEL_DIR` 统一双头适配器 | 模型体积 `<= 100 MB`；单核/4 核 CPU P95 `<= 25 ms`；单 Worker RSS `<= 200 MB` | 待启动 |
 | **Slice 6.4** | 全量虚拟时钟门禁与真实 worker 并发压测验收（`bench/worker_load_test.go` / `make worker-load`） | **G1**（PIR 相对降幅 `>= 50%`，Gap P50 增量 `<= +100 ms`）、**G2 / G2-CS / G2-ML** 全通过，单机 8C16G 稳态并发 `>= 150 路`（实测 RSS 与 P95） | 待启动 |

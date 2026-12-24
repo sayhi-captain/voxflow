@@ -4,7 +4,6 @@
   <strong>English</strong> | <a href="./phase4-eou-hybrid-calibration.zh-CN.md">简体中文</a>
 </p>
 
-> **Local Personal Learning & License Notice**: This repository is **strictly for local personal learning and research** — **no commercial use and no public release/redistribution of weights or derived models**. `livekit/turn-detector` is governed by the LiveKit Model License (which restricts standalone use outside LiveKit Agents and prohibits using its outputs to develop non-LiveKit models, with no personal/research exception); any local experiments here are strictly private and never redistributed. For external/redistributable deployments, disable Text EOU via `TEXT_EOU_MODEL_DIR=off`.  
 > **Conclusion**: Recalibrating LiveKit Turn Detector's language threshold midpoint (`INFER_TEXT_EOU_THRESH_SCALE=3.0`), removing the high-confidence acoustic short-circuit (`INFER_TEXT_EOU_SKIP_HIGH=1.0`), reducing text fusion weight (`INFER_TEXT_EOU_WEIGHT=0.45`), and pairing with `w_max_ms=1350` shifts the **PIR vs. Response Gap P95 Pareto frontier inward**, simultaneously outperforming both Audio-Only (`Smart Turn v3.2`) and Default Hybrid on **Overall PIR, EN PIR, ZH PIR, and Response Gap P95** on the locked held-out test split (`1,462` turns).
 
 ## 1. Motivation & Experimental Protocol
@@ -98,4 +97,15 @@ voxflow-replay \
 voxflow-calibrate \
   -baseline out/exp-g1/baseline-fixed500/scores.json \
   -candidate out/exp-g1/hybrid-recal/scores.json -gate g1
+
+# Like-for-like audio-only control at w_max=1350 (pending local-model run before scoping Phase 6):
+# Start inference-worker with TEXT_EOU_MODEL_DIR=off, then run:
+voxflow-replay \
+  -dataset out/splits/eot_test.json \
+  -config eval/configs/dynamic_prob_hybrid_recalibrated.json \
+  -out out/exp-g1/audio-only-wmax1350 \
+  -infer-sock /run/voice/infer.sock -infer-timeout-ms 500 -ann-asr -require-text
+voxflow-calibrate \
+  -baseline out/exp-g1/baseline-fixed500/scores.json \
+  -candidate out/exp-g1/audio-only-wmax1350/scores.json -gate g1
 ```

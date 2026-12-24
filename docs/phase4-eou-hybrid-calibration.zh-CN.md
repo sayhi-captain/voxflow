@@ -4,7 +4,6 @@
   <a href="./phase4-eou-hybrid-calibration.md">English</a> | <strong>简体中文</strong>
 </p>
 
-> **本地个人学习与许可声明**：本项目**严格仅限本地个人学习与技术研究使用，不发布、不商用、不对外分发任何模型权重或蒸馏派生模型**。`livekit/turn-detector` 受 LiveKit Model License 约束（禁止在 LiveKit Agents 之外单独使用，并禁止使用其输出开发非 LiveKit 模型，且无个人/学术例外）；本文涉及该模型的本地实验严格限于个人本地环境、永不对外发布。如需对外使用或分发，请设 `TEXT_EOU_MODEL_DIR=off` 切至纯声学模式。  
 > **核心结论**：将 LiveKit Turn Detector 的语言阈值中点缩放 3 倍（`INFER_TEXT_EOU_THRESH_SCALE=3.0`）、放开高声学置信度短路（`INFER_TEXT_EOU_SKIP_HIGH=1.0`）、下调文本融合权重（`INFER_TEXT_EOU_WEIGHT=0.45`）并配合 `w_max_ms=1350`，能够**真正将 PIR vs. Response Gap P95 的帕累托前沿向内推移**；在完全隔离的 `1,462` 条测试集上，在 **总体 PIR、英文 PIR、中文 PIR 以及整体/中英文 Gap P95** 全部维度上同时优于纯声学基线（`Smart Turn v3.2`）和旧版默认 Hybrid。
 
 ## 1. 调优背景与防泄露实验协议
@@ -98,4 +97,15 @@ voxflow-replay \
 voxflow-calibrate \
   -baseline out/exp-g1/baseline-fixed500/scores.json \
   -candidate out/exp-g1/hybrid-recal/scores.json -gate g1
+
+# 同口径 w_max=1350 纯声学对照（待本地模型运行时执行，用于确定 Phase 6 范围）：
+# 以 TEXT_EOU_MODEL_DIR=off 启动 inference-worker 后执行：
+voxflow-replay \
+  -dataset out/splits/eot_test.json \
+  -config eval/configs/dynamic_prob_hybrid_recalibrated.json \
+  -out out/exp-g1/audio-only-wmax1350 \
+  -infer-sock /run/voice/infer.sock -infer-timeout-ms 500 -ann-asr -require-text
+voxflow-calibrate \
+  -baseline out/exp-g1/baseline-fixed500/scores.json \
+  -candidate out/exp-g1/audio-only-wmax1350/scores.json -gate g1
 ```

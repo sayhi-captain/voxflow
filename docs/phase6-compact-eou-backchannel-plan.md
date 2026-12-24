@@ -4,7 +4,6 @@
   <strong>English</strong> | <a href="./phase6-compact-eou-backchannel-plan.zh-CN.md">简体中文</a>
 </p>
 
-> **Local Personal Learning & LiveKit License Notice**: This project is **strictly for local personal learning and research — no commercial use and no public release or redistribution of model weights or distilled derivatives**. Note that `livekit/turn-detector` is governed by the LiveKit Model License, which restricts standalone use outside LiveKit Agents and prohibits using its outputs to develop non-LiveKit models (with no personal/non-commercial carve-out). Any teacher-distillation experiment in Slice 6.2 is therefore strictly private/local-only and will **never** be published or distributed; any publishable/external path must disable LiveKit (`TEXT_EOU_MODEL_DIR=off`) and train solely on human or permissively-licensed labels (or scope Phase 6 to the backchannel/interruption head only).  
 > **Status**: Slice 6.1 (confidence short-circuit gating & bidirectional ONNX backchannel gray-zone pre-filtering) **completed**; Slices 6.2–6.4 (data pipeline, compact encoder fine-tuning, and INT8 drop-in replacement) planned for Phase 6.  
 > **Goal**: Replace the `378 MB` `Qwen2.5-0.5B` text EOU model and avoid mounting a separate 4th semantic backchannel model by introducing a single compact multilingual dual-head encoder (`< 100 MB` INT8 ONNX, `8–20 ms` CPU latency), increasing CPU-only concurrency by **3–5×** and cutting per-worker RSS by **70%+** without regressing G1 / G2 / G2-CS / G2-ML gates.
 
@@ -47,7 +46,7 @@ Attach two lightweight linear classification heads on top of the shared encoder 
 | Task | Dataset | Scale & Coverage | Role & Leakage Rule |
 | :--- | :--- | :--- | :--- |
 | **EOU Audio + Text** | `pipecat-ai/smart-turn-data-v3.2-train` | 271k clips across 23 languages | Multilingual turn-completion alignment & transcript extraction |
-| **EOU Truncated Text** | SpokenWOZ, MultiWOZ, DailyDialog, LCCC (ZH) | Hundreds of thousands of spoken turns | Random word-boundary splits (incomplete vs. complete) scored with teacher soft labels |
+| **EOU Truncated Text** | SpokenWOZ, MultiWOZ, DailyDialog, LCCC (ZH) | Hundreds of thousands of spoken turns | Random word-boundary splits (incomplete vs. complete) scored via LLM API labeling |
 | **Backchannel** | Switchboard backchannel annotations (`phiresky/backchannel-prediction`) | Labeled `non-bc` / `dialog-bc` / `monologuing-bc` | English backchannel vs. interruption baseline |
 | **Natural Overlap** | CANDOR corpus | 1,656 dyadic conversations, 850+ hrs, ms word timestamps | Real overlapping interruptions & brief continuers |
 | **Held-Out Eval Only** | `livekit/eot-bench-data` (2,088 EN+ZH turns) | Real human-to-agent dialogues | **Strictly excluded from training**; reserved for G1 regression gate |
@@ -58,11 +57,11 @@ Attach two lightweight linear classification heads on top of the shared encoder 
 2. **Production Noisy ASR Logs (2k–5k anonymized turns)**: Sampled from live Deepgram / Gladia transcripts containing homophones, disfluencies, code-switching, and missing punctuation—focusing on hard false-interruption and premature-cut failures.
 3. **ZH & Code-Switched Short Interruption Contrast Pairs (2k–3k per class)**: Bridges the English/Japanese skew in public backchannel corpora by contrasting 1–3 char continuers (`"嗯嗯/对/好的/行"`) against brief flat interruptions (`"不对/等等/停下/换一个"`) conditioned on `agent_text`.
 
-## 4. Distillation, Fine-Tuning & Quantization Recipe
+## 4. LLM API Labeling, Fine-Tuning & Quantization Recipe
 
-1. **Teacher Soft-Label Distillation**:
-   - Score EOU training examples with `livekit/turn-detector-v0.4.1-intl` (optionally assisted by a larger LLM on hard edge cases) to obtain continuous soft probabilities $p_{\text{teacher}}$.
-   - Train the EOU head with `α · KL(p_student || p_teacher) + (1 - α) · BCE(y)` and the Backchannel head with recall-weighted `BCE` to protect genuine interruption recall.
+1. **LLM API Offline Labeling & Soft-Label Scoring**:
+   - Score both EOU and Backchannel training examples by calling an **OpenAI-compatible LLM API** (preferring Apache-2.0 / MIT open-weights models such as Qwen2.5/Qwen3 or DeepSeek) on `[agent_text, user_text]` classification prompts—extracting first-token logprobs (`Y`/`N` or `1`/`0`) where supported to obtain continuous soft probabilities $p_{\text{llm}}$, or structured JSON labels + confidence scores.
+   - Train the EOU head with `α · KL(p_student || p_llm) + (1 - α) · BCE(y)` (or calibrated `BCE` when using hard labels) and the Backchannel head with recall-weighted `BCE` to protect genuine interruption recall.
 2. **Anti-Shortcut Preprocessing Alignment**:
    - EOU branch enforces identical train/serve normalization: **NFKC + lowercase + strip all punctuation**, preventing shortcut reliance on ASR periods.
    - Backchannel branch retains `?`/`!` while randomly dropping punctuation on 30% of training samples so unpunctuated brief interruptions are still caught semantically.
@@ -75,6 +74,6 @@ Attach two lightweight linear classification heads on top of the shared encoder 
 | Slice | Deliverable | Exit Criteria | Status |
 | :--- | :--- | :--- | :--- |
 | **Slice 6.1** | `HybridEOUPredictor` confidence short-circuit gating (`INFER_TEXT_EOU_SKIP_LOW/HIGH` + trailing-digit bypass) & `ONNXBackchannelClassifier` gray-zone pre-filter | Unit tests pass; G1/G2 verdicts preserved | **Completed** |
-| **Slice 6.2** | Offline data pipeline & teacher soft-label distillation scripts (open-source cleaning + structured dictation / ZH contrast synthesis) | 100k+ balanced anonymized examples; zero `eot-bench` leakage | Planned |
+| **Slice 6.2** | Offline data pipeline & LLM API labeling/synthesis scripts (open-source cleaning + structured dictation / ZH contrast synthesis + OpenAI-compatible LLM API scoring) | 100k+ balanced anonymized examples; zero `eot-bench` leakage | Planned |
 | **Slice 6.3** | Dual-head `granite-embedding-97m-multilingual-r2` (or vocab-pruned `mmBERT-small`) fine-tuning, INT8 ONNX export & `UNIFIED_SEMANTIC_MODEL_DIR` adapter | Artifact `<= 100 MB`; CPU P95 `<= 25 ms`; per-worker RSS `<= 200 MB` | Planned |
 | **Slice 6.4** | Full virtual-clock gate & live worker concurrency load verification (`bench/worker_load_test.go`, `make worker-load`) | **G1** (PIR `-50%+`, Gap P50 `<= +100 ms`), **G2 / G2-CS / G2-ML** PASS; `>= 150` steady concurrent calls on 8C16G CPU with measured RSS & P95 | Planned |
