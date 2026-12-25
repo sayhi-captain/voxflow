@@ -77,10 +77,19 @@ type Conn struct {
 
 	wmu       sync.Mutex
 	closeSent bool
+	onPong    func()
 }
 
 func newConn(c net.Conn, br *bufio.Reader, client bool) *Conn {
 	return &Conn{c: c, br: br, client: client, MaxMessage: DefaultMaxMessage}
+}
+
+// SetPongHandler registers an optional callback invoked whenever ReadMessage
+// receives an RFC 6455 Pong control frame.
+func (c *Conn) SetPongHandler(fn func()) {
+	c.wmu.Lock()
+	c.onPong = fn
+	c.wmu.Unlock()
 }
 
 // RemoteAddr returns the peer address.
@@ -423,6 +432,12 @@ func (c *Conn) ReadMessage() (op int, data []byte, err error) {
 				return 0, nil, err
 			}
 		case OpPong:
+			c.wmu.Lock()
+			fn := c.onPong
+			c.wmu.Unlock()
+			if fn != nil {
+				fn()
+			}
 		case OpClose:
 			ce := &CloseError{Code: 1005}
 			if len(f.payload) >= 2 {

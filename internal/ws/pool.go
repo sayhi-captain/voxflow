@@ -183,9 +183,12 @@ func (p *Pool) evictExpiredLocked() {
 		return
 	}
 	now := p.now()
+	nowWall := now.Round(0)
 	kept := p.idle[:0]
 	for _, pc := range p.idle {
-		if now.Sub(pc.createdAt) >= p.cfg.MaxIdleAge {
+		// Check both monotonic and wall-clock age so connections created before
+		// host/VM suspend (where CLOCK_MONOTONIC freezes) are evicted on wakeup.
+		if now.Sub(pc.createdAt) >= p.cfg.MaxIdleAge || nowWall.Sub(pc.createdAt.Round(0)) >= p.cfg.MaxIdleAge {
 			_ = pc.conn.Close()
 			continue
 		}

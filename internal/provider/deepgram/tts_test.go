@@ -716,3 +716,139 @@ func TestTTSFluxV2IgnoresFlushedBeforeAudioAndCompletesOnSpeechMetadata(t *testi
 		t.Fatalf("samples = %v, want [321 654] (Flushed must not terminate Flux v2 stream before audio)", samples)
 	}
 }
+
+func TestDeepgramTTSFirstAudioTimeoutRetriesFreshConn(t *testing.T) {
+	var mu sync.Mutex
+	var connNum int
+	var up ws.Upgrader
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := up.Accept(w, r)
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		mu.Lock()
+		connNum++
+		id := connNum
+		mu.Unlock()
+
+		for {
+			op, data, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			if op != ws.OpText {
+				continue
+			}
+			// Connection #1 stalls silently without closing or sending audio.
+			if id == 1 {
+				continue
+			}
+			var m struct {
+				Type string `json:"type"`
+			}
+			_ = json.Unmarshal(data, &m)
+			switch m.Type {
+			case "Speak":
+				buf := make([]byte, 4)
+				binary.LittleEndian.PutUint16(buf[0:], 77)
+				binary.LittleEndian.PutUint16(buf[2:], 88)
+				_ = c.WriteBinary(buf)
+			case "Flush":
+				_ = c.WriteText(`{"type":"Flushed","sequence_id":1}`)
+			case "Close":
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	tts, err := NewTTS(TTSConfig{
+		APIKey:            "dg-secret",
+		URL:               "ws" + strings.TrimPrefix(srv.URL, "http"),
+		FirstAudioTimeout: 80 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tts.Close() }()
+
+	got := make(chan provider.TTSAudio, 8)
+	in, err := tts.Open(context.Background(), provider.TTSRequest{Language: "en-US"}, func(a provider.TTSAudio) {
+		got <- a
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := in.Push("Wake up stalled socket.", true); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+
+	var samples []int16
+	var sawFinal bool
+	deadline := time.After(2 * time.Second)
+	for !sawFinal {
+		select {
+		case a := <-got:
+			if a.Err != nil {
+				t.Fatalf("expected transparent retry after first-audio timeout, got err: %v", a.Err)
+			}
+			samples = append(samples, a.PCM...)
+			if a.Final {
+				sawFinal = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for retried TTS audio")
+		}
+	}
+	if len(samples) != 2 || samples[0] != 77 || samples[1] != 88 {
+		t.Fatalf("samples = %v, want [77 88]", samples)
+	}
+}
+
+func TestDeepgramTTSFirstAudioTimeoutSurfacesErrAfterRetry(t *testing.T) {
+	var up ws.Upgrader
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := up.Accept(w, r)
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	tts, err := NewTTS(TTSConfig{
+		APIKey:            "dg-secret",
+		URL:               "ws" + strings.TrimPrefix(srv.URL, "http"),
+		FirstAudioTimeout: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tts.Close() }()
+
+	got := make(chan provider.TTSAudio, 8)
+	in, err := tts.Open(context.Background(), provider.TTSRequest{Language: "en-US"}, func(a provider.TTSAudio) {
+		got <- a
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := in.Push("Always stalled.", true); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+
+	select {
+	case a := <-got:
+		if !a.Final || a.Err == nil || !strings.Contains(a.Err.Error(), "first audio timeout") {
+			t.Fatalf("got = %+v, want Final with first audio timeout error", a)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first-audio timeout error")
+	}
+}

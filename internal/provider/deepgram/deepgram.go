@@ -22,10 +22,17 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/ws"
 )
 
-// Default endpoint and idle KeepAlive interval for Deepgram streaming ASR.
+// Default endpoint, KeepAlive, and stream liveness timeouts for Deepgram ASR.
 const (
 	DefaultURL               = "wss://api.deepgram.com/v1/listen"
 	DefaultKeepAliveInterval = 5 * time.Second
+	DefaultReadTimeout       = 15 * time.Second
+	DefaultFinalizeTimeout   = 3 * time.Second
+)
+
+var (
+	errASRReadTimeout     = errors.New("deepgram: read liveness timeout")
+	errASRFinalizeTimeout = errors.New("deepgram: finalize response timeout")
 )
 
 // nova3MultiHintAllowed lists the 55 language codes accepted by Deepgram's
@@ -67,13 +74,20 @@ type Config struct {
 	URL               string        // default DefaultURL (override in tests)
 	EndpointingMs     int           // optional Deepgram utterance endpointing in ms (default 150)
 	KeepAliveInterval time.Duration // idle KeepAlive interval on /v1/listen (default 5s; <0 disables)
+	ReadTimeout       time.Duration // max silence from server (incl. Pong) before closing (default 15s; <0 disables)
+	FinalizeTimeout   time.Duration // max wait for any server frame after Finalize before closing (default 3s; <0 disables)
 }
 
 // ASR is one streaming recognition session (one per call).
 type ASR struct {
-	conn      *ws.Conn
-	results   chan provider.ASRResult
-	lastAudio atomic.Int64 // unix nanos of last Push (or Dial)
+	conn            *ws.Conn
+	results         chan provider.ASRResult
+	lastAudio       atomic.Int64 // unix nanos of last Push (or Dial)
+	lastServerMsg   atomic.Int64 // unix nanos of last server frame or Pong (or Dial)
+	finalizeTimeout time.Duration
+
+	finalizeMu    sync.Mutex
+	finalizeTimer *time.Timer
 
 	mu     sync.Mutex
 	err    error
@@ -153,15 +167,34 @@ func Dial(ctx context.Context, cfg Config) (*ASR, error) {
 	if err != nil {
 		return nil, fmt.Errorf("deepgram: %w", err)
 	}
-	a := &ASR{conn: conn, results: make(chan provider.ASRResult, 256), done: make(chan struct{})}
-	a.lastAudio.Store(time.Now().UnixNano())
+	readTimeout := cfg.ReadTimeout
+	if readTimeout == 0 {
+		readTimeout = DefaultReadTimeout
+	}
+	finalizeTimeout := cfg.FinalizeTimeout
+	if finalizeTimeout == 0 {
+		finalizeTimeout = DefaultFinalizeTimeout
+	}
+	a := &ASR{
+		conn:            conn,
+		results:         make(chan provider.ASRResult, 256),
+		finalizeTimeout: finalizeTimeout,
+		done:            make(chan struct{}),
+	}
+	nowNs := time.Now().UnixNano()
+	a.lastAudio.Store(nowNs)
+	a.lastServerMsg.Store(nowNs)
+	conn.SetPongHandler(func() {
+		a.lastServerMsg.Store(time.Now().UnixNano())
+	})
 	go a.readLoop()
 	kaInterval := cfg.KeepAliveInterval
 	if kaInterval == 0 {
 		kaInterval = DefaultKeepAliveInterval
 	}
-	if kaInterval > 0 && supportsKeepAlive(cfg.URL, cfg.Model) {
-		go a.keepAliveLoop(kaInterval)
+	supportsKA := supportsKeepAlive(cfg.URL, cfg.Model)
+	if (kaInterval > 0 && supportsKA) || readTimeout > 0 {
+		go a.keepAliveLoop(kaInterval, supportsKA, readTimeout)
 	}
 	return a, nil
 }
@@ -173,8 +206,19 @@ func (a *ASR) Push(pcm []byte, _ int64) error {
 	return a.conn.WriteBinary(pcm)
 }
 
-func (a *ASR) keepAliveLoop(interval time.Duration) {
-	t := time.NewTicker(interval)
+func (a *ASR) keepAliveLoop(kaInterval time.Duration, supportsKA bool, readTimeout time.Duration) {
+	pingInterval := readTimeout / 3
+	if pingInterval <= 0 {
+		pingInterval = kaInterval
+	}
+	tickInterval := kaInterval
+	if tickInterval <= 0 || (pingInterval > 0 && pingInterval < tickInterval) {
+		tickInterval = pingInterval
+	}
+	if tickInterval <= 0 {
+		return
+	}
+	t := time.NewTicker(tickInterval)
 	defer t.Stop()
 	for {
 		select {
@@ -184,7 +228,17 @@ func (a *ASR) keepAliveLoop(interval time.Duration) {
 			if a.closed.Load() {
 				return
 			}
-			if now.Sub(time.Unix(0, a.lastAudio.Load())) >= interval {
+			if readTimeout > 0 {
+				sinceServer := now.Sub(time.Unix(0, a.lastServerMsg.Load()))
+				if sinceServer >= readTimeout {
+					a.failStream(errASRReadTimeout)
+					return
+				}
+				if sinceServer >= pingInterval {
+					_ = a.conn.WritePing(nil)
+				}
+			}
+			if kaInterval > 0 && supportsKA && now.Sub(time.Unix(0, a.lastAudio.Load())) >= kaInterval {
 				_ = a.conn.WriteText(`{"type":"KeepAlive"}`)
 			}
 		}
@@ -193,7 +247,50 @@ func (a *ASR) keepAliveLoop(interval time.Duration) {
 
 // Finalize asks Deepgram to flush buffered audio into a final result.
 func (a *ASR) Finalize(context.Context) error {
-	return a.conn.WriteText(`{"type":"Finalize"}`)
+	err := a.conn.WriteText(`{"type":"Finalize"}`)
+	if err == nil && a.finalizeTimeout > 0 {
+		a.armFinalizeTimer()
+	}
+	return err
+}
+
+func (a *ASR) armFinalizeTimer() {
+	a.finalizeMu.Lock()
+	defer a.finalizeMu.Unlock()
+	if a.closed.Load() || a.finalizeTimer != nil {
+		return
+	}
+	a.finalizeTimer = time.AfterFunc(a.finalizeTimeout, func() {
+		a.failStream(errASRFinalizeTimeout)
+	})
+}
+
+func (a *ASR) clearFinalizeTimer() {
+	a.finalizeMu.Lock()
+	if a.finalizeTimer != nil {
+		a.finalizeTimer.Stop()
+		a.finalizeTimer = nil
+	}
+	a.finalizeMu.Unlock()
+}
+
+func (a *ASR) setErr(err error) {
+	a.mu.Lock()
+	if a.err == nil {
+		a.err = err
+	}
+	a.mu.Unlock()
+}
+
+// failStream terminates a stalled or errored stream so readLoop exits and
+// upstream reconnect logic (switchableASR) can redial cleanly.
+func (a *ASR) failStream(err error) {
+	if a.closed.Load() {
+		return
+	}
+	a.setErr(err)
+	a.clearFinalizeTimer()
+	_ = a.conn.Close()
 }
 
 // Results delivers partial and final transcripts; it is closed when the
@@ -213,6 +310,7 @@ func (a *ASR) Close() error {
 		<-a.done
 		return nil
 	}
+	a.clearFinalizeTimer()
 	_ = a.conn.WriteText(`{"type":"CloseStream"}`)
 	err := a.conn.Close()
 	<-a.done
@@ -257,7 +355,28 @@ func parseResult(data []byte) (provider.ASRResult, bool) {
 	}, true
 }
 
+type asrErrorMsg struct {
+	Type        string `json:"type"`
+	Description string `json:"description"`
+	Message     string `json:"message"`
+	ErrMsg      string `json:"err_msg"`
+}
+
+func parseServerError(data []byte) (string, bool) {
+	var m asrErrorMsg
+	if json.Unmarshal(data, &m) != nil || !strings.EqualFold(m.Type, "Error") {
+		return "", false
+	}
+	for _, s := range []string{m.Description, m.Message, m.ErrMsg} {
+		if s != "" {
+			return s, true
+		}
+	}
+	return string(data), true
+}
+
 func (a *ASR) readLoop() {
+	defer a.clearFinalizeTimer()
 	defer close(a.done)
 	defer close(a.results)
 	for {
@@ -265,14 +384,19 @@ func (a *ASR) readLoop() {
 		if err != nil {
 			var ce *ws.CloseError
 			if !a.closed.Load() && (!errors.As(err, &ce) || ce.Code != ws.CloseNormal) {
-				a.mu.Lock()
-				a.err = err
-				a.mu.Unlock()
+				a.setErr(err)
 			}
 			return
 		}
+		a.lastServerMsg.Store(time.Now().UnixNano())
 		if op != ws.OpText {
 			continue
+		}
+		a.clearFinalizeTimer()
+		if errDetail, isErr := parseServerError(data); isErr {
+			a.setErr(fmt.Errorf("deepgram: %s", errDetail))
+			_ = a.conn.Close()
+			return
 		}
 		if res, ok := parseResult(data); ok {
 			a.results <- res

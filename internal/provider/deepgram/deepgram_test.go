@@ -202,3 +202,119 @@ func TestParseResultLanguages(t *testing.T) {
 		t.Fatalf("r2 = (%+v, %v), want Language=zh-CN Text=你好", r2, ok)
 	}
 }
+
+func TestASRFinalizeTimeoutClosesStalledStream(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&ws.Upgrader{}).Accept(w, r)
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+			// Silently swallow Finalize without sending any response.
+		}
+	}))
+	defer srv.Close()
+
+	a, err := Dial(context.Background(), Config{
+		APIKey:          "k",
+		URL:             "ws" + strings.TrimPrefix(srv.URL, "http"),
+		FinalizeTimeout: 60 * time.Millisecond,
+		ReadTimeout:     -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+
+	if err := a.Finalize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case _, ok := <-a.Results():
+		if ok {
+			t.Fatal("unexpected result from stalled server")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected stalled ASR stream to close on finalize timeout")
+	}
+	if a.Err() == nil || !strings.Contains(a.Err().Error(), "finalize response timeout") {
+		t.Fatalf("Err() = %v, want finalize response timeout", a.Err())
+	}
+}
+
+func TestASRReadTimeoutAndPongKeepAlive(t *testing.T) {
+	// Healthy server uses ws.Conn.ReadMessage, which automatically answers Ping
+	// with Pong. Stream must stay open past ReadTimeout.
+	healthySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&ws.Upgrader{}).Accept(w, r)
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer healthySrv.Close()
+
+	a, err := Dial(context.Background(), Config{
+		APIKey:            "k",
+		URL:               "ws" + strings.TrimPrefix(healthySrv.URL, "http"),
+		KeepAliveInterval: -1,
+		ReadTimeout:       90 * time.Millisecond,
+		FinalizeTimeout:   -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-a.Results():
+		t.Fatalf("healthy stream closed prematurely: err=%v", a.Err())
+	case <-time.After(180 * time.Millisecond):
+	}
+	_ = a.Close()
+}
+
+func TestASRServerErrorFrameClosesStream(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&ws.Upgrader{}).Accept(w, r)
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_ = c.WriteText(`{"type":"Error","description":"stream session expired"}`)
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	a, err := Dial(context.Background(), Config{
+		APIKey: "k",
+		URL:    "ws" + strings.TrimPrefix(srv.URL, "http"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+
+	select {
+	case _, ok := <-a.Results():
+		if ok {
+			t.Fatal("unexpected result")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected stream to close after Error frame")
+	}
+	if a.Err() == nil || !strings.Contains(a.Err().Error(), "stream session expired") {
+		t.Fatalf("Err() = %v, want stream session expired", a.Err())
+	}
+}

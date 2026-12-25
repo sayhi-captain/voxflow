@@ -188,3 +188,36 @@ func TestPoolAcquireHitsWarmConnDuringKeepAlive(t *testing.T) {
 	close(releaseKeepAlive)
 	<-done
 }
+
+func TestPoolEvictsOnWallClockJumpAfterSleep(t *testing.T) {
+	srv := startEchoWSServer(t, nil)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	// Start with a timestamp carrying a monotonic reading.
+	base := time.Now()
+	cur := base
+	pool := NewPool(PoolConfig{
+		Dial: func(ctx context.Context) (*Conn, error) {
+			return Dial(ctx, wsURL, nil)
+		},
+		Size:       1,
+		MaxIdleAge: 45 * time.Second,
+		Now:        func() time.Time { return cur },
+	})
+	defer func() { _ = pool.Close() }()
+
+	if err := pool.Warm(context.Background()); err != nil {
+		t.Fatalf("Warm failed: %v", err)
+	}
+	if pool.Len() != 1 {
+		t.Fatalf("pool.Len() = %d, want 1", pool.Len())
+	}
+
+	// Simulate host/VM sleep: wall clock advances 14 hours while monotonic clock
+	// stays frozen (Round(0) strips monotonic, so Sub uses wall clock).
+	cur = base.Round(0).Add(14 * time.Hour)
+	pool.maintainOnce()
+	if pool.Len() != 0 {
+		t.Fatalf("sleep-aged conn not evicted: Len() = %d, want 0", pool.Len())
+	}
+}

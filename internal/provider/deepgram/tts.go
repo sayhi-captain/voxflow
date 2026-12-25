@@ -20,18 +20,26 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/ws"
 )
 
+// DefaultFirstAudioTimeout bounds how long a Deepgram TTS connection may
+// wait for the first PCM frame after sending text before retrying on a fresh
+// WebSocket (or surfacing an error for fallback failover).
+const DefaultFirstAudioTimeout = 2500 * time.Millisecond
+
+var errFirstAudioTimeout = errors.New("first audio timeout")
+
 // TTSConfig configures Deepgram WebSocket streaming TTS (/v1/speak for Aura-1/2
 // and /v2/speak for Flux TTS). Only APIKey is required; Model defaults to the
 // lowest-cost model supporting each turn's language (aura-asteria-en for English,
 // flux-bo-zh for Chinese).
 type TTSConfig struct {
-	APIKey       string
-	Model        string       // optional preferred model (e.g. "aura-asteria-en", "flux-bo-zh")
-	Voice        string       // optional alias for Model when Model is empty or default
-	URL          string       // optional endpoint override (used in tests or self-hosted endpoints)
-	Speed        float64      // optional Flux TTS speed multiplier (0 = omit)
-	Expressivity int          // optional Flux TTS expressivity (-2..2; 0 = omit)
-	Log          *slog.Logger // optional logger for stale-pool retry / model selection warnings
+	APIKey            string
+	Model             string        // optional preferred model (e.g. "aura-asteria-en", "flux-bo-zh")
+	Voice             string        // optional alias for Model when Model is empty or default
+	URL               string        // optional endpoint override (used in tests or self-hosted endpoints)
+	Speed             float64       // optional Flux TTS speed multiplier (0 = omit)
+	Expressivity      int           // optional Flux TTS expressivity (-2..2; 0 = omit)
+	FirstAudioTimeout time.Duration // optional first-audio watchdog (default 2.5s; <0 disables)
+	Log               *slog.Logger  // optional logger for stale-pool retry / model selection warnings
 }
 
 // TTS synthesizes speech via Deepgram's streaming WebSocket API at 16 kHz raw
@@ -277,19 +285,20 @@ type ttsGen struct {
 	ctx      context.Context
 	sink     func(provider.TTSAudio)
 
-	writeMu        sync.Mutex
-	pending        []speakChunk
-	audioSeen      bool
-	retried        bool
-	firstFlushed   bool
-	flushMu        sync.Mutex // guards pendingFlushes and finalFlushed atomically
-	pendingFlushes int
-	finalFlushed   bool
-	hasText        atomic.Bool
-	flushed        atomic.Bool
-	closed         atomic.Bool
-	done           chan struct{}
-	doneOnce       sync.Once
+	writeMu         sync.Mutex
+	pending         []speakChunk
+	audioSeen       bool
+	retried         bool
+	firstFlushed    bool
+	firstAudioTimer *time.Timer
+	flushMu         sync.Mutex // guards pendingFlushes and finalFlushed atomically
+	pendingFlushes  int
+	finalFlushed    bool
+	hasText         atomic.Bool
+	flushed         atomic.Bool
+	closed          atomic.Bool
+	done            chan struct{}
+	doneOnce        sync.Once
 }
 
 func (g *ttsGen) finishDone() {
@@ -388,6 +397,7 @@ func (g *ttsGen) writeChunkLocked(conn *ws.Conn, trimmed string, last bool) erro
 			return fmt.Errorf("deepgram tts: write speak: %w", err)
 		}
 		g.hasText.Store(true)
+		g.armFirstAudioTimerLocked(conn)
 		if !last && !g.isFlux && !g.firstFlushed {
 			g.firstFlushed = true
 			if err := g.sendFlushLocked(conn, false); err != nil {
@@ -458,6 +468,7 @@ func (g *ttsGen) retryFreshLocked(cause error) error {
 		return errors.New("deepgram tts: retry unavailable")
 	}
 	g.retried = true
+	g.stopFirstAudioTimerLocked()
 	if g.t.cfg.Log != nil {
 		g.t.cfg.Log.LogAttrs(g.ctx, slog.LevelWarn, "tts_pool_retry",
 			slog.String("provider", "deepgram"),
@@ -483,6 +494,7 @@ func (g *ttsGen) retryFreshLocked(cause error) error {
 	g.flushMu.Unlock()
 	for _, ch := range g.pending {
 		if err := g.writeChunkLocked(fresh, ch.text, ch.last); err != nil {
+			g.stopFirstAudioTimerLocked()
 			_ = fresh.Close()
 			return err
 		}
@@ -491,11 +503,70 @@ func (g *ttsGen) retryFreshLocked(cause error) error {
 	return nil
 }
 
+func (g *ttsGen) firstAudioTimeout() time.Duration {
+	d := g.t.cfg.FirstAudioTimeout
+	if d == 0 {
+		return DefaultFirstAudioTimeout
+	}
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+func (g *ttsGen) armFirstAudioTimerLocked(conn *ws.Conn) {
+	if g.audioSeen || g.closed.Load() || g.firstAudioTimer != nil {
+		return
+	}
+	d := g.firstAudioTimeout()
+	if d <= 0 {
+		return
+	}
+	g.firstAudioTimer = time.AfterFunc(d, func() {
+		g.onFirstAudioTimeout(conn)
+	})
+}
+
+func (g *ttsGen) stopFirstAudioTimerLocked() {
+	if g.firstAudioTimer != nil {
+		g.firstAudioTimer.Stop()
+		g.firstAudioTimer = nil
+	}
+}
+
+func (g *ttsGen) onFirstAudioTimeout(conn *ws.Conn) {
+	if g.closed.Load() || g.ctx.Err() != nil {
+		return
+	}
+	g.writeMu.Lock()
+	if g.conn != conn || g.audioSeen || g.closed.Load() || g.ctx.Err() != nil {
+		g.writeMu.Unlock()
+		return
+	}
+	g.firstAudioTimer = nil
+	if !g.retried {
+		rerr := g.retryFreshLocked(errFirstAudioTimeout)
+		g.writeMu.Unlock()
+		if rerr == nil {
+			return
+		}
+		g.closeSocket()
+		g.sink(provider.TTSAudio{Final: true, Err: fmt.Errorf("deepgram tts: %w", rerr)})
+		g.finishDone()
+		return
+	}
+	g.writeMu.Unlock()
+	g.closeSocket()
+	g.sink(provider.TTSAudio{Final: true, Err: fmt.Errorf("deepgram tts: %w", errFirstAudioTimeout)})
+	g.finishDone()
+}
+
 func (g *ttsGen) closeSocket() {
 	if g.closed.Swap(true) {
 		return
 	}
 	g.writeMu.Lock()
+	g.stopFirstAudioTimerLocked()
 	if g.conn != nil {
 		_ = g.conn.WriteText(`{"type":"Close"}`)
 		_ = g.conn.Close()
@@ -534,6 +605,7 @@ func (g *ttsGen) readLoop(conn *ws.Conn) {
 					g.writeMu.Lock()
 					g.audioSeen = true
 					g.pending = nil
+					g.stopFirstAudioTimerLocked()
 					g.writeMu.Unlock()
 				}
 				g.sink(provider.TTSAudio{First: first, PCM: pcm})
@@ -563,6 +635,7 @@ func (g *ttsGen) handleReadErr(conn *ws.Conn, err error) bool {
 	audioSeen := g.audioSeen
 	var ce *ws.CloseError
 	if errors.As(err, &ce) && ce.Code == ws.CloseNormal && g.flushed.Load() && (audioSeen || !g.hasText.Load()) {
+		g.stopFirstAudioTimerLocked()
 		g.writeMu.Unlock()
 		g.sink(provider.TTSAudio{Final: true})
 		return true
@@ -574,6 +647,7 @@ func (g *ttsGen) handleReadErr(conn *ws.Conn, err error) bool {
 			return false
 		}
 	} else {
+		g.stopFirstAudioTimerLocked()
 		g.writeMu.Unlock()
 	}
 
