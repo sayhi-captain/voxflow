@@ -66,8 +66,8 @@ func Default() Config {
 			WMinMs:             300,
 			WMaxMs:             1350,
 			WMaxDigitMs:        exp.Endpoint.WMaxDigitMs,
-			PHi:                0.92,
-			PLo:                0.60,
+			PHi:                0.86,
+			PLo:                0.55,
 			PPrefetch:          exp.Endpoint.PPrefetch,
 		},
 		BargeIn: BargeInConfig{

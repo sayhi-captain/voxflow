@@ -16,6 +16,7 @@ import (
 	"github.com/sayhi-captain/voxflow/internal/clock"
 	"github.com/sayhi-captain/voxflow/internal/experiment"
 	"github.com/sayhi-captain/voxflow/internal/session"
+	"github.com/sayhi-captain/voxflow/internal/telemetry"
 	"github.com/sayhi-captain/voxflow/internal/vad"
 )
 
@@ -36,6 +37,7 @@ type callIngester struct {
 	send    func(v any)
 	sess    *session.Session
 	asr     *switchableASR
+	rec     *callRecorder
 	curLang string
 	clk     *clock.Anchored
 	log     *slog.Logger
@@ -81,6 +83,28 @@ func (in *callIngester) initVAD(cfg experiment.Config) error {
 		}
 	} else {
 		m = vad.NewEnergyModel(cfg.VAD.EnergyCenterDB, cfg.VAD.EnergySlopeDB)
+	}
+	if sm, ok := m.(*vad.SileroModel); ok {
+		var lastEmitNs atomic.Int64
+		sm.WithErrorCallback(func(err error) {
+			nowNs := time.Now().UnixNano()
+			prev := lastEmitNs.Load()
+			if prev != 0 && nowNs-prev < int64(5*time.Second) {
+				return
+			}
+			if !lastEmitNs.CompareAndSwap(prev, nowNs) {
+				return
+			}
+			if in.rec != nil {
+				in.rec.Emit(telemetry.Event{
+					Type:      telemetry.InferenceDegraded,
+					TsSamples: in.curPts.Load(),
+					Payload:   map[string]any{"component": "silero_vad", "error": err.Error()},
+				})
+			} else if in.log != nil {
+				in.log.Warn("inference_degraded", slog.String("component", "silero_vad"), slog.String("err", err.Error()))
+			}
+		})
 	}
 	in.vadModel = m
 	in.eng = vad.NewEngine(m, vad.Config{

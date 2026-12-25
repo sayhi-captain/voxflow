@@ -1,0 +1,10 @@
+{
+  "experiment_id": "dynamic_prob_unified_v4",
+  "endpoint": {
+    "arm": "dynamic_prob",
+    "w_min_ms": 300,
+    "w_max_ms": 1350,
+    "p_hi": 0.86,
+    "p_lo": 0.55
+  }
+}

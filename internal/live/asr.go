@@ -80,6 +80,7 @@ func (s *Server) openFallbackASR(ctx context.Context, lang string) (ASR, error) 
 type switchableASR struct {
 	mu           sync.Mutex
 	cur          ASR
+	lastErr      error
 	closed       bool
 	onDisconnect func()
 	results      chan provider.ASRResult
@@ -118,12 +119,25 @@ func (sw *switchableASR) startForwarder(a ASR) {
 		}
 		sw.mu.Lock()
 		unexpected := !sw.closed && sw.cur == a
+		if unexpected {
+			if e, ok := a.(interface{ Err() error }); ok {
+				sw.lastErr = e.Err()
+			}
+		}
 		cb := sw.onDisconnect
 		sw.mu.Unlock()
 		if unexpected && cb != nil {
 			cb()
 		}
 	}()
+}
+
+// LastErr returns the most recent unexpected disconnect error reported by the
+// active ASR stream, if it exposes Err() error.
+func (sw *switchableASR) LastErr() error {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.lastErr
 }
 
 func (sw *switchableASR) Push(pcm []byte, pts int64) error {

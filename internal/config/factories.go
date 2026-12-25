@@ -196,8 +196,10 @@ func (c Config) NewInferenceClient() (*inference.Client, error) {
 		timeout = inference.DefaultTimeout
 	}
 	return inference.NewClient(inference.Config{
-		Address: sock,
-		Timeout: timeout,
+		Address:      sock,
+		BCAddress:    strings.TrimSpace(c.Inference.BCAddress),
+		Timeout:      timeout,
+		MaxIdleConns: c.Inference.MaxIdleConns,
 	})
 }
 

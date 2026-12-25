@@ -197,8 +197,10 @@ type TTSConfig struct {
 
 // InferenceConfig holds sidecar inference worker connection settings.
 type InferenceConfig struct {
-	SocketPath string `json:"socket_path,omitempty"` // unix socket path or host:port
-	TimeoutMs  int    `json:"timeout_ms,omitempty"`
+	SocketPath   string `json:"socket_path,omitempty"` // unix socket path or host:port
+	BCAddress    string `json:"bc_address,omitempty"`  // optional dedicated backchannel endpoint
+	TimeoutMs    int    `json:"timeout_ms,omitempty"`
+	MaxIdleConns int    `json:"max_idle_conns,omitempty"` // per-transport HTTP keep-alive pool size
 }
 
 // Load layers Default() -> optional JSON file -> environment variables ->

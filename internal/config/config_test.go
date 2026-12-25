@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -219,7 +220,7 @@ func TestContinuousResponsivenessAndExplicitOverride(t *testing.T) {
 	}
 
 	// Default EffectiveResponsiveness is balanced (0.5) and matches the
-	// G1-recalibrated endpoint preset (eval/configs/dynamic_prob_hybrid_recalibrated.json).
+	// G1-calibrated Phase 6 v4 endpoint preset (eval/configs/dynamic_prob_unified_v4.json).
 	defCfg, err := Load("", mapGetter(baseEnv()))
 	if err != nil {
 		t.Fatal(err)
@@ -228,12 +229,12 @@ func TestContinuousResponsivenessAndExplicitOverride(t *testing.T) {
 		t.Fatalf("EffectiveResponsiveness = %v, want 0.5", defCfg.EffectiveResponsiveness())
 	}
 	if defCfg.Endpoint.WMinMs != 300 || defCfg.Endpoint.WMaxMs != 1350 ||
-		defCfg.Endpoint.PHi != 0.92 || defCfg.Endpoint.PLo != 0.60 {
-		t.Fatalf("default Endpoint = %+v, want recalibrated 300/1350/0.92/0.60", defCfg.Endpoint)
+		defCfg.Endpoint.PHi != 0.86 || defCfg.Endpoint.PLo != 0.55 {
+		t.Fatalf("default Endpoint = %+v, want calibrated 300/1350/0.86/0.55", defCfg.Endpoint)
 	}
 	if cfgBal.Endpoint.WMinMs != 300 || cfgBal.Endpoint.WMaxMs != 1350 ||
-		cfgBal.Endpoint.PHi != 0.92 || cfgBal.Endpoint.PLo != 0.60 {
-		t.Fatalf("responsiveness=0.5 Endpoint = %+v, want recalibrated 300/1350/0.92/0.60", cfgBal.Endpoint)
+		cfgBal.Endpoint.PHi != 0.86 || cfgBal.Endpoint.PLo != 0.55 {
+		t.Fatalf("responsiveness=0.5 Endpoint = %+v, want calibrated 300/1350/0.86/0.55", cfgBal.Endpoint)
 	}
 
 	// Shipped defaults include EN+ZH bare short commands out of the box.
@@ -372,6 +373,26 @@ func TestAutoStrategyResolution(t *testing.T) {
 	}
 	if cfg2.Server.MaxCalls < 4 {
 		t.Fatalf("auto-derived MaxCalls = %d, want >= 4", cfg2.Server.MaxCalls)
+	}
+
+	// Sibling infer-bc.sock next to VOXFLOW_INFER_SOCKET is auto-detected without env.
+	sockDir := t.TempDir()
+	eouSock := filepath.Join(sockDir, "infer.sock")
+	bcSock := filepath.Join(sockDir, "infer-bc.sock")
+	ln, err := net.Listen("unix", bcSock)
+	if err != nil {
+		t.Fatalf("listen unix bc socket: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	envBC := baseEnv()
+	envBC["VOXFLOW_INFER_SOCKET"] = eouSock
+	cfgBC, err := Load("", mapGetter(envBC))
+	if err != nil {
+		t.Fatalf("Load(auto bc socket) failed: %v", err)
+	}
+	if cfgBC.Inference.BCAddress != bcSock {
+		t.Fatalf("Inference.BCAddress = %q, want auto-detected %q", cfgBC.Inference.BCAddress, bcSock)
 	}
 }
 

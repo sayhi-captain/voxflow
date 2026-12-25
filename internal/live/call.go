@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/arbiter"
@@ -57,12 +58,13 @@ type recorderItem struct {
 // marshaling never extends the session critical section and transcript messages
 // never overtake earlier ASRPartial/ASRFinal/TurnCommitted events.
 type callRecorder struct {
-	c    *call
-	prom *telemetry.PromRegistry
-	ch   chan recorderItem
-	done chan struct{}
-	mu   sync.Mutex
-	shut bool
+	c       *call
+	prom    *telemetry.PromRegistry
+	ch      chan recorderItem
+	done    chan struct{}
+	dropped atomic.Uint64
+	mu      sync.Mutex
+	shut    bool
 }
 
 func newCallRecorder(c *call, prom *telemetry.PromRegistry) *callRecorder {
@@ -85,8 +87,18 @@ func (r *callRecorder) enqueue(item recorderItem) {
 	select {
 	case r.ch <- item:
 	default:
+		r.dropped.Add(1)
 	}
 	r.mu.Unlock()
+}
+
+// Dropped returns the number of telemetry or transcript frames dropped because
+// the 512-item recorder queue was full.
+func (r *callRecorder) Dropped() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.dropped.Load()
 }
 
 func (r *callRecorder) Emit(e telemetry.Event) {
@@ -232,11 +244,16 @@ func (s *Server) RunTransportCall(parentCtx context.Context, tr CallTransport, i
 	c.sendJSON(s.readyMessage(c.uuid, tr, initialLang, inHz, outHz))
 
 	ing := &callIngester{
-		srv: s, send: c.sendJSON, sess: sess, asr: asr, curLang: initialLang,
+		srv: s, send: c.sendJSON, sess: sess, asr: asr, rec: c.rec, curLang: initialLang,
 		clk: clk, log: c.log, ring: ring, ringMu: &ringMu,
 		asrRing: audio.NewRing(asrReplayMaxSamples, 0),
 	}
 	asr.SetOnDisconnect(func() {
+		attrs := []slog.Attr{slog.String("language", ing.currentLang())}
+		if err := asr.LastErr(); err != nil {
+			attrs = append(attrs, slog.String("err", err.Error()))
+		}
+		c.log.LogAttrs(ctx, slog.LevelWarn, "asr_disconnected", attrs...)
 		ing.triggerASRReconnect(ctx)
 	})
 	var ingestErr error
@@ -460,6 +477,9 @@ func (c *call) logEnded(ctx context.Context, stats session.Stats, ingestErr erro
 	logCtx := context.WithoutCancel(ctx)
 	if d, ok := c.tr.(interface{ Dropped() uint64 }); ok && d.Dropped() > 0 {
 		c.log.LogAttrs(logCtx, slog.LevelWarn, "outbound_messages_dropped", slog.Uint64("count", d.Dropped()))
+	}
+	if dropped := c.rec.Dropped(); dropped > 0 {
+		c.log.LogAttrs(logCtx, slog.LevelWarn, "recorder_events_dropped", slog.Uint64("count", dropped))
 	}
 	c.log.LogAttrs(logCtx, slog.LevelInfo, "call_ended", append(c.srv.cfg.Capabilities.StrategyAttrs(),
 		slog.String("hangup_reason", hReason), slog.String("close_reason", closeReason),

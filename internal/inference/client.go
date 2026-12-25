@@ -34,36 +34,100 @@ const (
 	DefaultTimeout = 500 * time.Millisecond
 	// DefaultBackchannelTimeout is the per-request ClassifyBackchannel deadline budget.
 	DefaultBackchannelTimeout = 80 * time.Millisecond
+	// DefaultMaxIdleConns sizes per-transport keep-alive pools for high-concurrency bursts.
+	DefaultMaxIdleConns = 128
 )
 
 // Config configures a Client.
 type Config struct {
 	// Address is a Unix socket path ("/run/voice/infer.sock" or
 	// "unix:///run/voice/infer.sock") or a TCP host:port ("127.0.0.1:9000").
-	Address      string
+	Address string
+	// BCAddress optionally routes ClassifyBackchannel RPCs to an isolated
+	// listener/deployment so EOU queueing cannot starve backchannel latency.
+	BCAddress    string
 	Timeout      time.Duration
+	MaxIdleConns int
 	Model        string
 	ModelVersion string
 	ExperimentID string
 	// HTTPClient optionally overrides the underlying HTTP client (tests).
 	HTTPClient *http.Client
+	// BCHTTPClient optionally overrides the backchannel HTTP client (tests).
+	BCHTTPClient *http.Client
 }
 
 // Client talks to the inference worker and implements provider.TurnPredictor.
 type Client struct {
 	scheme       string
 	host         string
+	bcScheme     string
+	bcHost       string
 	timeoutNs    atomic.Int64
 	model        string
 	modelVersion string
 	experimentID string
 	http         *http.Client
+	bcHTTP       *http.Client
 }
 
 var (
 	_ provider.TurnPredictor         = (*Client)(nil)
 	_ provider.BackchannelClassifier = (*Client)(nil)
 )
+
+func buildHTTPTransportClient(addr string, timeout time.Duration, maxIdle int, override *http.Client) (string, string, *http.Client, error) {
+	scheme := "http"
+	host := "localhost"
+	hc := override
+
+	if strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://") {
+		u, err := url.Parse(addr)
+		if err != nil || u.Host == "" {
+			return "", "", nil, fmt.Errorf("inference: invalid address %q", addr)
+		}
+		scheme = u.Scheme
+		host = u.Host
+		if hc == nil {
+			hc = &http.Client{
+				Transport: &http.Transport{
+					MaxIdleConns:        maxIdle,
+					MaxIdleConnsPerHost: maxIdle,
+					IdleConnTimeout:     60 * time.Second,
+				},
+			}
+		}
+		return scheme, host, hc, nil
+	}
+	if !strings.HasPrefix(addr, "/") && !strings.HasPrefix(addr, "unix://") && strings.Contains(addr, ":") {
+		host = addr
+		if hc == nil {
+			hc = &http.Client{
+				Transport: &http.Transport{
+					MaxIdleConns:        maxIdle,
+					MaxIdleConnsPerHost: maxIdle,
+					IdleConnTimeout:     60 * time.Second,
+				},
+			}
+		}
+		return scheme, host, hc, nil
+	}
+	sockPath := strings.TrimPrefix(addr, "unix://")
+	if hc == nil {
+		dialer := &net.Dialer{Timeout: timeout}
+		hc = &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return dialer.DialContext(ctx, "unix", sockPath)
+				},
+				MaxIdleConns:        maxIdle,
+				MaxIdleConnsPerHost: maxIdle,
+				IdleConnTimeout:     60 * time.Second,
+			},
+		}
+	}
+	return scheme, host, hc, nil
+}
 
 // NewClient constructs a Client for a Unix socket path or TCP address.
 func NewClient(cfg Config) (*Client, error) {
@@ -75,62 +139,39 @@ func NewClient(cfg Config) (*Client, error) {
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
+	maxIdle := cfg.MaxIdleConns
+	if maxIdle <= 0 {
+		maxIdle = DefaultMaxIdleConns
+	}
 
-	scheme := "http"
-	host := "localhost"
-	hc := cfg.HTTPClient
+	scheme, host, hc, err := buildHTTPTransportClient(addr, timeout, maxIdle, cfg.HTTPClient)
+	if err != nil {
+		return nil, err
+	}
 
-	if strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://") {
-		u, err := url.Parse(addr)
-		if err != nil || u.Host == "" {
-			return nil, fmt.Errorf("inference: invalid address %q", addr)
+	bcAddr := strings.TrimSpace(cfg.BCAddress)
+	bcOverride := cfg.BCHTTPClient
+	if bcAddr == "" {
+		bcAddr = addr
+		if bcOverride == nil && cfg.HTTPClient != nil {
+			bcOverride = hc
 		}
-		scheme = u.Scheme
-		host = u.Host
-		if hc == nil {
-			hc = &http.Client{
-				Transport: &http.Transport{
-					MaxIdleConns:        16,
-					MaxIdleConnsPerHost: 16,
-					IdleConnTimeout:     60 * time.Second,
-				},
-			}
-		}
-	} else if !strings.HasPrefix(addr, "/") && !strings.HasPrefix(addr, "unix://") && strings.Contains(addr, ":") {
-		host = addr
-		if hc == nil {
-			hc = &http.Client{
-				Transport: &http.Transport{
-					MaxIdleConns:        16,
-					MaxIdleConnsPerHost: 16,
-					IdleConnTimeout:     60 * time.Second,
-				},
-			}
-		}
-	} else {
-		sockPath := strings.TrimPrefix(addr, "unix://")
-		if hc == nil {
-			dialer := &net.Dialer{Timeout: timeout}
-			hc = &http.Client{
-				Transport: &http.Transport{
-					DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-						return dialer.DialContext(ctx, "unix", sockPath)
-					},
-					MaxIdleConns:        16,
-					MaxIdleConnsPerHost: 16,
-					IdleConnTimeout:     60 * time.Second,
-				},
-			}
-		}
+	}
+	bcScheme, bcHost, bcHC, err := buildHTTPTransportClient(bcAddr, timeout, maxIdle, bcOverride)
+	if err != nil {
+		return nil, err
 	}
 
 	c := &Client{
 		scheme:       scheme,
 		host:         host,
+		bcScheme:     bcScheme,
+		bcHost:       bcHost,
 		model:        cfg.Model,
 		modelVersion: cfg.ModelVersion,
 		experimentID: cfg.ExperimentID,
 		http:         hc,
+		bcHTTP:       bcHC,
 	}
 	c.timeoutNs.Store(int64(timeout))
 	return c, nil
@@ -138,6 +179,10 @@ func NewClient(cfg Config) (*Client, error) {
 
 func (c *Client) endpoint(path string) string {
 	return (&url.URL{Scheme: c.scheme, Host: c.host, Path: path}).String()
+}
+
+func (c *Client) bcEndpoint(path string) string {
+	return (&url.URL{Scheme: c.bcScheme, Host: c.bcHost, Path: path}).String()
 }
 
 type wireCtx struct {
@@ -419,13 +464,13 @@ func (c *Client) ClassifyBackchannelSync(ctx context.Context, req provider.Backc
 	if err != nil {
 		return provider.BackchannelResult{Err: fmt.Errorf("inference: marshal backchannel request: %w", err)}
 	}
-	httpReq, err := http.NewRequestWithContext(rctx, http.MethodPost, c.endpoint("/v1/classify_backchannel"), bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(rctx, http.MethodPost, c.bcEndpoint("/v1/classify_backchannel"), bytes.NewReader(body))
 	if err != nil {
 		return provider.BackchannelResult{Err: fmt.Errorf("inference: build backchannel request: %w", err)}
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.http.Do(httpReq)
+	resp, err := c.bcHTTP.Do(httpReq)
 	if err != nil {
 		return provider.BackchannelResult{Err: fmt.Errorf("inference: classify_backchannel rpc: %w", err)}
 	}

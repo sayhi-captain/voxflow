@@ -1,10 +1,12 @@
 package config
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/sayhi-captain/voxflow/internal/arbiter"
 	"github.com/sayhi-captain/voxflow/internal/vad"
@@ -38,12 +40,19 @@ func findFile(candidates ...string) string {
 	return ""
 }
 
-// findSocket returns the first existing unix socket among candidates.
+// findSocket returns the first live, dialable unix socket among candidates.
 func findSocket(candidates ...string) string {
 	for _, c := range candidates {
-		if fi, err := os.Stat(c); err == nil && fi.Mode()&os.ModeSocket != 0 {
-			return c
+		fi, err := os.Stat(c)
+		if err != nil || fi.Mode()&os.ModeSocket == 0 {
+			continue
 		}
+		conn, err := net.DialTimeout("unix", c, 50*time.Millisecond)
+		if err != nil {
+			continue
+		}
+		_ = conn.Close()
+		return c
 	}
 	return ""
 }
@@ -58,6 +67,17 @@ func (c *Config) resolveAuto() {
 	c.resolveVAD()
 	if strings.TrimSpace(c.Inference.SocketPath) == "" {
 		c.Inference.SocketPath = findSocket("/run/voice/infer.sock", "run/infer.sock")
+	}
+	if strings.TrimSpace(c.Inference.BCAddress) == "" {
+		var bcCands []string
+		if sock := strings.TrimSpace(c.Inference.SocketPath); sock != "" &&
+			!strings.HasPrefix(sock, "http://") && !strings.HasPrefix(sock, "https://") &&
+			(strings.HasPrefix(sock, "/") || strings.HasPrefix(sock, "unix://") || !strings.Contains(sock, ":")) {
+			clean := strings.TrimPrefix(sock, "unix://")
+			bcCands = append(bcCands, filepath.Join(filepath.Dir(clean), "infer-bc.sock"))
+		}
+		bcCands = append(bcCands, "/run/voice/infer-bc.sock", "run/infer-bc.sock")
+		c.Inference.BCAddress = findSocket(bcCands...)
 	}
 	if strings.TrimSpace(c.Inference.SocketPath) != "" {
 		c.endpointStrategy = arbiter.StrategyDynamicProb

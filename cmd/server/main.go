@@ -486,7 +486,7 @@ func serveHTTP(ctx context.Context, cfg config.Config, srv *live.Server, rtcSrv 
 	mux.HandleFunc("/rtc/restart", rtcSrv.ServeRestart)
 	metricsHandler := prom.Handler()
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
-		if !srv.AuthorizeRequest(r) {
+		if !srv.AuthorizeBearer(r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}

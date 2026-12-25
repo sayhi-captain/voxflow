@@ -306,3 +306,53 @@ func TestClientBackchannelAndErrorHandling(t *testing.T) {
 		}
 	})
 }
+
+func TestClientDedicatedBackchannelTransportAndPoolSizing(t *testing.T) {
+	var eouHost, bcHost string
+	eouHC := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			eouHost = r.URL.Host
+			return jsonResp(http.StatusOK, `{"eou_prob":0.81,"audio_prob":0.81,"text_prob":0.0}`), nil
+		}),
+	}
+	bcHC := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			bcHost = r.URL.Host
+			return jsonResp(http.StatusOK, `{"is_backchannel":true,"confidence":0.95,"intent_label":"backchannel"}`), nil
+		}),
+	}
+	c, err := NewClient(Config{
+		Address:      "127.0.0.1:9001",
+		BCAddress:    "127.0.0.1:9002",
+		HTTPClient:   eouHC,
+		BCHTTPClient: bcHC,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := c.PredictTurnSync(context.Background(), provider.TurnRequest{HasCachedAudioProb: true, CachedAudioProb: 0.81})
+	if tr.Err != nil || eouHost != "127.0.0.1:9001" {
+		t.Fatalf("unexpected EOU routing: res=%+v host=%q", tr, eouHost)
+	}
+	br := c.ClassifyBackchannelSync(context.Background(), provider.BackchannelRequest{Text: "mmhmm"})
+	if br.Err != nil || !br.IsBackchannel || bcHost != "127.0.0.1:9002" {
+		t.Fatalf("unexpected BC routing: res=%+v host=%q", br, bcHost)
+	}
+
+	// Default construction allocates separate transports sized to MaxIdleConns.
+	c2, err := NewClient(Config{Address: "127.0.0.1:9001", MaxIdleConns: 256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c2.http == c2.bcHTTP {
+		t.Fatal("expected dedicated HTTP clients for EOU and backchannel")
+	}
+	trp, ok := c2.http.Transport.(*http.Transport)
+	if !ok || trp.MaxIdleConns != 256 || trp.MaxIdleConnsPerHost != 256 {
+		t.Fatalf("unexpected EOU transport pool config: %+v", c2.http.Transport)
+	}
+	bcTrp, ok := c2.bcHTTP.Transport.(*http.Transport)
+	if !ok || bcTrp.MaxIdleConns != 256 || bcTrp.MaxIdleConnsPerHost != 256 {
+		t.Fatalf("unexpected BC transport pool config: %+v", c2.bcHTTP.Transport)
+	}
+}

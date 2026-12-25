@@ -103,6 +103,7 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 	str("VOXFLOW_SYSTEM_PROMPT", &cfg.Session.SystemPrompt)
 	str("VOXFLOW_SILERO_MODEL_PATH", &cfg.VAD.SileroModelPath)
 	str("VOXFLOW_INFER_SOCKET", &cfg.Inference.SocketPath)
+	str("VOXFLOW_INFER_BC_SOCKET", &cfg.Inference.BCAddress)
 	str("VOXFLOW_WEBRTC_NAT_1TO1_IP", &cfg.WebRTC.NAT1To1IP)
 	str("VOXFLOW_WEBRTC_TURN_USERNAME", &cfg.WebRTC.TURNUsername)
 	sec("VOXFLOW_WEBRTC_TURN_CREDENTIAL", &cfg.WebRTC.TURNCredential)
@@ -171,6 +172,7 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 			return nil
 		},
 		func() error { return num("VOXFLOW_INFER_TIMEOUT_MS", &cfg.Inference.TimeoutMs) },
+		func() error { return num("VOXFLOW_INFER_MAX_IDLE_CONNS", &cfg.Inference.MaxIdleConns) },
 		func() error { return num("VOXFLOW_W_MIN_MS", &cfg.Endpoint.WMinMs) },
 		func() error { return num("VOXFLOW_W_MAX_MS", &cfg.Endpoint.WMaxMs) },
 		func() error { return num("VOXFLOW_W_MAX_DIGIT_MS", &cfg.Endpoint.WMaxDigitMs) },

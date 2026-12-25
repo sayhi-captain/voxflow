@@ -25,8 +25,8 @@ func applyResponsiveness(cfg *Config, r float64) {
 	lerp := func(a, b float64) float64 { return a + (b-a)*r }
 	lerpInt := func(a, b int) int { return int(math.Round(lerp(float64(a), float64(b)))) }
 
-	cfg.Endpoint.PHi = math.Round(lerp(0.96, 0.88)*100) / 100
-	cfg.Endpoint.PLo = math.Round(lerp(0.72, 0.48)*100) / 100
+	cfg.Endpoint.PHi = math.Round(lerp(0.90, 0.82)*100) / 100
+	cfg.Endpoint.PLo = math.Round(lerp(0.67, 0.43)*100) / 100
 	cfg.Endpoint.WMinMs = lerpInt(450, 150)
 	cfg.Endpoint.WMaxMs = lerpInt(1800, 900)
 	cfg.BargeIn.OnsetGateMs = lerpInt(128, 64)

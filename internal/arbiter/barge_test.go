@@ -680,3 +680,56 @@ func TestBargeLowEnergyEarlyResumeAndPendingPeakDB(t *testing.T) {
 		t.Fatalf("expected adaptive echo floor boost after low_energy_timeout: before=%.1f after=%.1f", beforeFloor, afterFloor)
 	}
 }
+
+func TestBargePostSpeechSilenceWaitsForSlowASRInsteadOfLowEnergyResume(t *testing.T) {
+	cfg := DefaultBargeConfig()
+	cfg.Strategy = BargeTwoStage
+	cfg.RequireTextForDLong = true
+	cfg.OnsetGateMs = 96
+	cfg.DVerifyMs = 450
+	cfg.DLongMs = 700
+	cfg.FalseInterruptResumeMs = 600
+	cfg.NoTextTimeoutMs = 1100
+	b, err := NewBargeArbiter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.OnAgentStart(msSamples(1000), true)
+
+	// Genuine 768 ms user command enters InterruptPending, then speech ends.
+	speech := make([]int16, 512)
+	for i := range speech {
+		speech[i] = 4500
+	}
+	b.OnMicBlock(speech)
+	b.OnVAD(vad.Result{Event: vad.EventSpeechStart, EventTs: msSamples(2000), Speaking: true}, true, false, msSamples(2032))
+	if d := b.Tick(true, false, msSamples(2096)); d.Action != BargeEnterPending {
+		t.Fatalf("expected BargeEnterPending, got %+v", d)
+	}
+	b.OnVAD(vad.Result{Event: vad.EventSpeechEnd, EventTs: msSamples(2768), Speaking: false}, false, true, msSamples(2768))
+
+	// Post-speech silence is naturally below EchoEnergyFloorDB while slow ASR is still in flight.
+	quiet := make([]int16, 512)
+	for i := range quiet {
+		quiet[i] = 80
+	}
+	b.OnMicBlock(quiet)
+	beforeFloor := b.effectiveEchoFloorDB()
+
+	// Must NOT resume at 288 ms or 600 ms after speech end; sustained (>= DLong) speech
+	// holds the 1000 ms grace window for slow ASR transcripts.
+	for _, tsMs := range []int64{2800, 3056, 3088, 3400, 3700} {
+		if d := b.Tick(false, true, msSamples(tsMs)); d.Action != BargeNone {
+			t.Fatalf("at %d ms expected BargeNone waiting for slow ASR, got %+v", tsMs, d)
+		}
+	}
+	if got := b.effectiveEchoFloorDB(); got != beforeFloor {
+		t.Fatalf("echo floor must not tighten while waiting for slow ASR: before=%.1f got=%.1f", beforeFloor, got)
+	}
+
+	// Only after the 1000 ms post-speech grace window (2768 + 1000 = 3768 ms) should it resume.
+	d := b.Tick(false, true, msSamples(3768))
+	if d.Action != BargeResume || d.Reason != "false_interrupt_timeout" {
+		t.Fatalf("expected BargeResume(false_interrupt_timeout) at 3768 ms, got %+v", d)
+	}
+}

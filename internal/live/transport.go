@@ -33,9 +33,9 @@ type CallTransport interface {
 	Close()
 }
 
-// AuthorizeRequest checks Authorization: Bearer <token> or ?token= against
-// Server's configured Token using constant-time comparison.
-func (s *Server) AuthorizeRequest(r *http.Request) bool {
+// AuthorizeBearer checks strictly the Authorization: Bearer <token> header
+// using constant-time comparison (never accepting ?token= query parameters).
+func (s *Server) AuthorizeBearer(r *http.Request) bool {
 	if s.cfg.Token == "" {
 		return true
 	}
@@ -44,6 +44,16 @@ func (s *Server) AuthorizeRequest(r *http.Request) bool {
 		if subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.Token)) == 1 {
 			return true
 		}
+	}
+	return false
+}
+
+// AuthorizeRequest checks Authorization: Bearer <token> or ?token= (required
+// by browser WebSocket clients that cannot set custom headers) against Server's
+// configured Token using constant-time comparison.
+func (s *Server) AuthorizeRequest(r *http.Request) bool {
+	if s.AuthorizeBearer(r) {
+		return true
 	}
 	return subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(s.cfg.Token)) == 1
 }

@@ -205,10 +205,13 @@ func (b *BargeArbiter) Tick(speaking, pending bool, now int64) BargeDecision {
 	}
 
 	// 0. Early low-energy recovery: if a transient spike or residual bleed
-	// entered InterruptPending but mic energy stays below the EchoGate floor
-	// with zero ASR transcript, resume promptly instead of staying ducked until
-	// the full NoTextTimeoutMs ceiling.
-	if b.pendingText != "" || !b.hasMicEnergy {
+	// entered InterruptPending while VAD has not ended speech, yet mic energy
+	// stays below the EchoGate floor with zero ASR transcript, resume promptly
+	// instead of staying ducked until the full NoTextTimeoutMs ceiling. Once
+	// speechEnded is set, defer to step 3's post-speech grace window so slow
+	// streaming ASR partials for a finished command are not preempted by normal
+	// post-speech silence.
+	if b.speechEnded || b.pendingText != "" || !b.hasMicEnergy {
 		b.lowEnergyStartTs = 0
 	} else if suspect, reason := b.isEchoSuspected(now); suspect {
 		if b.lowEnergyStartTs == 0 {
