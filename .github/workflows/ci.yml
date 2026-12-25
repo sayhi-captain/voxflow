@@ -89,3 +89,13 @@ jobs:
         with:
           name: baseline-fixed500
           path: out/baseline-fixed500
+
+  docker-build:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build voxflow-server (Silero ONNX + WebRTC Opus CGO)
+        run: docker build --build-arg ENABLE_SILERO_ONNX=1 -t voxflow-server:ci .
+      - name: Build inference-worker (lightweight check)
+        run: docker build --build-arg INSTALL_ONNX=0 -t voxflow-infer-worker:ci ./inference-worker

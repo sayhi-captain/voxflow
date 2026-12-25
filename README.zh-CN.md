@@ -96,12 +96,13 @@ make web-test   # 浏览器 PCM/重采样/缓冲逻辑单测
 
 需要 Go 1.24+（核心编排与媒体管线仅依赖标准库，WebRTC 传输层使用 `github.com/pion/webrtc/v4`）。
 
-### Docker 一键运行（Silero VAD v5 + Smart Turn v3.2 + LiveKit Turn Detector）
+### Docker 一键运行（Silero VAD v5 + Smart Turn v3.2 + Unified Semantic）
 
 ```sh
-# 1. 下载全部模型至 ./models/（内置大文件 16 线程并行下载、失败重试、已存在自动跳过）
+# 1. 下载默认模型至 ./models/（Silero VAD + Smart Turn v3.2 + unified-semantic-v4）
 ./scripts/fetch_models.sh
-# 可选按需下载：--silero-only | --smart-turn-only | --text-eou-intl | --text-eou-en | --no-text-eou | --force
+# 私有仓库说明：脚本会自动复用 `gh` CLI（`gh auth login`）或 `GITHUB_TOKEN` / `GH_TOKEN` 拉取 Release 模型。
+# 可选按需下载：--silero-only | --smart-turn-only | --unified-semantic-only | --no-unified-semantic | --unified-tag TAG | --with-text-eou | --text-eou-intl | --text-eou-en | --force
 
 # 2. 复制并填写 .env 凭证与策略配置
 cp .env.example .env

@@ -1,0 +1,101 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: voxflow-infer-eou
+  labels:
+    app.kubernetes.io/name: voxflow-infer-eou
+    app.kubernetes.io/component: inference-eou
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: voxflow-infer-eou
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: voxflow-infer-eou
+        app.kubernetes.io/component: inference-eou
+    spec:
+      containers:
+        - name: inference-worker
+          image: voxflow-inference-worker:latest
+          ports:
+            - name: http
+              containerPort: 9001
+          env:
+            - name: INFER_ROLE
+              value: "eou"
+            - name: INFER_BACKEND
+              value: "smart_turn_onnx"
+            - name: INFER_TCP_ADDR
+              value: "0.0.0.0:9001"
+            - name: INFER_WORKERS
+              value: "1"
+            - name: SMART_TURN_MODEL_PATH
+              value: "/models/smart-turn-v3.2-cpu.onnx"
+            - name: SMART_TURN_BATCH_MAX
+              value: "8"
+            - name: SMART_TURN_ORT_CPU_MEM_ARENA
+              value: "1"
+            - name: UNIFIED_SEMANTIC_MODEL_DIR
+              value: "/models/unified-semantic"
+            - name: UNIFIED_SEMANTIC_CONCURRENCY
+              value: "auto"
+          resources:
+            requests:
+              cpu: "2"
+              memory: "1Gi"
+            limits:
+              cpu: "4"
+              memory: "2Gi"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: voxflow-models-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: voxflow-infer-eou
+spec:
+  selector:
+    app.kubernetes.io/name: voxflow-infer-eou
+  ports:
+    - name: http
+      port: 9001
+      targetPort: http
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: voxflow-infer-eou
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: voxflow-infer-eou
+  minReplicas: 2
+  maxReplicas: 12
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65

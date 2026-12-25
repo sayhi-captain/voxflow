@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: voxflow-server
+  labels:
+    app.kubernetes.io/name: voxflow-server
+    app.kubernetes.io/component: media-server
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: voxflow-server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: voxflow-server
+        app.kubernetes.io/component: media-server
+    spec:
+      terminationGracePeriodSeconds: 630
+      containers:
+        - name: voxflow-server
+          image: voxflow-server:latest
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: webrtc-udp
+              containerPort: 50000
+              protocol: UDP
+          env:
+            - name: VOXFLOW_ADDR
+              value: ":8080"
+            - name: VOXFLOW_INFER_SOCKET
+              value: "http://voxflow-infer-eou:9001"
+            - name: VOXFLOW_INFER_BC_SOCKET
+              value: "http://voxflow-infer-bc:9002"
+            - name: VOXFLOW_INFER_MAX_IDLE_CONNS
+              value: "128"
+            - name: VOXFLOW_PRESTOP_DELAY_MS
+              value: "5000"
+          envFrom:
+            - secretRef:
+                name: voxflow-provider-secrets
+          resources:
+            requests:
+              cpu: "2"
+              memory: "1Gi"
+            limits:
+              cpu: "4"
+              memory: "2Gi"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: voxflow-server
+spec:
+  selector:
+    app.kubernetes.io/name: voxflow-server
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

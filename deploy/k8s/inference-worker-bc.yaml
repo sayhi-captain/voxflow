@@ -1,0 +1,95 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: voxflow-infer-bc
+  labels:
+    app.kubernetes.io/name: voxflow-infer-bc
+    app.kubernetes.io/component: inference-bc
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: voxflow-infer-bc
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: voxflow-infer-bc
+        app.kubernetes.io/component: inference-bc
+    spec:
+      containers:
+        - name: inference-worker
+          image: voxflow-inference-worker:latest
+          ports:
+            - name: http
+              containerPort: 9002
+          env:
+            - name: INFER_ROLE
+              value: "bc"
+            - name: INFER_BACKEND
+              value: "smart_turn_onnx"
+            - name: INFER_TCP_ADDR
+              value: "0.0.0.0:9002"
+            - name: INFER_WORKERS
+              value: "1"
+            - name: UNIFIED_SEMANTIC_MODEL_DIR
+              value: "/models/unified-semantic"
+            - name: UNIFIED_SEMANTIC_CONCURRENCY
+              value: "auto"
+          resources:
+            requests:
+              cpu: "1"
+              memory: "768Mi"
+            limits:
+              cpu: "2"
+              memory: "1536Mi"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: voxflow-models-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: voxflow-infer-bc
+spec:
+  selector:
+    app.kubernetes.io/name: voxflow-infer-bc
+  ports:
+    - name: http
+      port: 9002
+      targetPort: http
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: voxflow-infer-bc
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: voxflow-infer-bc
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60

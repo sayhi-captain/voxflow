@@ -99,12 +99,13 @@ make web-test   # node --test for browser PCM/resampling/buffering logic
 
 Requires Go 1.24+ (core media/orchestration kernel uses stdlib only; `github.com/pion/webrtc/v4` is used for the optional WebRTC transport).
 
-### Docker Stack (Silero VAD v5 + Smart Turn v3.2 + LiveKit Turn Detector)
+### Docker Stack (Silero VAD v5 + Smart Turn v3.2 + Unified Semantic)
 
 ```sh
-# 1. Fetch all ONNX models into ./models/ (16-thread parallel range download, retries, auto-skip existing)
+# 1. Fetch default ONNX models into ./models/ (Silero VAD + Smart Turn v3.2 + unified-semantic-v4)
 ./scripts/fetch_models.sh
-# Optional flags: --silero-only | --smart-turn-only | --text-eou-intl | --text-eou-en | --no-text-eou | --force
+# Private repo note: authenticates automatically via `gh` CLI (`gh auth login`) or `GITHUB_TOKEN` / `GH_TOKEN`.
+# Optional flags: --silero-only | --smart-turn-only | --unified-semantic-only | --no-unified-semantic | --unified-tag TAG | --with-text-eou | --text-eou-intl | --text-eou-en | --force
 
 # 2. Configure credentials and strategies in .env
 cp .env.example .env

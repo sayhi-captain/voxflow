@@ -8,7 +8,7 @@ services:
     image: voxflow-infer-worker:latest
     container_name: voxflow-infer-worker
     restart: unless-stopped
-    mem_limit: "${VOXFLOW_WORKER_MEM_LIMIT:-768m}"
+    mem_limit: "${VOXFLOW_WORKER_MEM_LIMIT:-1280m}"
     cpus: "${VOXFLOW_WORKER_CPUS:-4}"
     logging:
       options:
@@ -20,9 +20,51 @@ services:
       INFER_ORT_CPU_MEM_ARENA: "${INFER_ORT_CPU_MEM_ARENA:-0}"
       INFER_SOCKET: /run/voice/infer.sock
       INFER_BACKEND: "${INFER_BACKEND:-auto}"
+      INFER_ROLE: "${INFER_ROLE:-all}"
       INFER_WORKERS: "${INFER_WORKERS:-1}"
       SMART_TURN_MODEL_PATH: "${SMART_TURN_MODEL_PATH:-/models/smart-turn-v3.2-cpu.onnx}"
+      SMART_TURN_BATCH_MAX: "${SMART_TURN_BATCH_MAX:-1}"
       UNIFIED_SEMANTIC_MODEL_DIR: "${UNIFIED_SEMANTIC_MODEL_DIR:-}"
+      UNIFIED_SEMANTIC_CONCURRENCY: "${UNIFIED_SEMANTIC_CONCURRENCY:-auto}"
+      TEXT_EOU_MODEL_DIR: "${TEXT_EOU_MODEL_DIR:-}"
+      BACKCHANNEL_MODEL_DIR: "${BACKCHANNEL_MODEL_DIR:-}"
+      INFER_TEXT_EOU_ON_PARTIAL: "${INFER_TEXT_EOU_ON_PARTIAL:-}"
+      INFER_TEXT_EOU_SKIP_LOW: "${INFER_TEXT_EOU_SKIP_LOW:-}"
+      INFER_TEXT_EOU_SKIP_HIGH: "${INFER_TEXT_EOU_SKIP_HIGH:-}"
+      INFER_TEXT_EOU_WEIGHT: "${INFER_TEXT_EOU_WEIGHT:-}"
+      INFER_TEXT_EOU_VETO_THRESH: "${INFER_TEXT_EOU_VETO_THRESH:-}"
+      INFER_TEXT_EOU_THRESH_SCALE: "${INFER_TEXT_EOU_THRESH_SCALE:-}"
+      INFER_ESCAPE_PHRASES: "${INFER_ESCAPE_PHRASES:-stop,wait,hold on,不对,停下,等等,换一个}"
+      INFER_LOG_REQUESTS: "${INFER_LOG_REQUESTS:-0}"
+    volumes:
+      - voice_run:/run/voice
+      - ./models:/models:ro
+
+  inference-worker-bc:
+    profiles:
+      - split-bc
+    image: voxflow-infer-worker:latest
+    container_name: voxflow-infer-worker-bc
+    restart: unless-stopped
+    depends_on:
+      - inference-worker
+    mem_limit: "${VOXFLOW_BC_WORKER_MEM_LIMIT:-768m}"
+    cpus: "${VOXFLOW_BC_WORKER_CPUS:-1}"
+    logging:
+      options:
+        max-size: "20m"
+        max-file: "3"
+    environment:
+      TZ: "${TZ:-UTC}"
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      INFER_ORT_CPU_MEM_ARENA: "${INFER_ORT_CPU_MEM_ARENA:-0}"
+      INFER_SOCKET: /run/voice/infer-bc.sock
+      INFER_BACKEND: "${INFER_BACKEND:-auto}"
+      INFER_ROLE: bc
+      INFER_WORKERS: "1"
+      UNIFIED_SEMANTIC_MODEL_DIR: "${UNIFIED_SEMANTIC_MODEL_DIR:-}"
+      UNIFIED_SEMANTIC_CONCURRENCY: "${UNIFIED_SEMANTIC_CONCURRENCY:-auto}"
+      BACKCHANNEL_MODEL_DIR: "${BACKCHANNEL_MODEL_DIR:-}"
       INFER_ESCAPE_PHRASES: "${INFER_ESCAPE_PHRASES:-stop,wait,hold on,不对,停下,等等,换一个}"
       INFER_LOG_REQUESTS: "${INFER_LOG_REQUESTS:-0}"
     volumes:
@@ -47,6 +89,9 @@ services:
     depends_on:
       inference-worker:
         condition: service_healthy
+      inference-worker-bc:
+        condition: service_healthy
+        required: false
     ports:
       - "${VOXFLOW_PORT:-8080}:8080"
       - "${VOXFLOW_WEBRTC_PORT:-8081}:${VOXFLOW_WEBRTC_PORT:-8081}/udp"
@@ -60,6 +105,8 @@ services:
       VOXFLOW_WEBRTC_NAT_1TO1_IP: "${VOXFLOW_WEBRTC_NAT_1TO1_IP:-127.0.0.1}"
       VOXFLOW_WEBRTC_ICE_SERVERS: "${VOXFLOW_WEBRTC_ICE_SERVERS:-}"
       VOXFLOW_INFER_SOCKET: /run/voice/infer.sock
+      VOXFLOW_INFER_BC_SOCKET: "${VOXFLOW_INFER_BC_SOCKET:-}"
+      VOXFLOW_INFER_MAX_IDLE_CONNS: "${VOXFLOW_INFER_MAX_IDLE_CONNS:-128}"
       VOXFLOW_RESPONSIVENESS: "${VOXFLOW_RESPONSIVENESS:-0.5}"
       VOXFLOW_BARGE_ESCAPE_PHRASES: "${VOXFLOW_BARGE_ESCAPE_PHRASES:-}"
       INFER_ESCAPE_PHRASES: "${INFER_ESCAPE_PHRASES:-stop,wait,hold on,不对,停下,等等,换一个}"

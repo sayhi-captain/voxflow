@@ -24,8 +24,10 @@ COMPOSE_FILE="${ROOT_DIR}/docker-compose.yml"
 ENV_FILE="${ROOT_DIR}/.env"
 RUN_DIR="${ROOT_DIR}/out/run"
 WORKER_PID_FILE="${RUN_DIR}/infer-worker.pid"
+BC_WORKER_PID_FILE="${RUN_DIR}/infer-worker-bc.pid"
 SERVER_PID_FILE="${RUN_DIR}/voxflow-server.pid"
 LOCAL_SOCK="${VOXFLOW_INFER_SOCKET:-${RUN_DIR}/infer.sock}"
+LOCAL_BC_SOCK="${VOXFLOW_INFER_BC_SOCKET:-${RUN_DIR}/infer-bc.sock}"
 COMPOSE_PROJECT="${COMPOSE_PROJECT_NAME:-$(basename "$ROOT_DIR" | tr '[:upper:]' '[:lower:]')}"
 
 log()  { printf '[voxflow] %s\n' "$*"; }
@@ -360,27 +362,65 @@ is_pid_running() {
   [[ -f "$pid_file" ]] && kill -0 "$(cat "$pid_file")" 2>/dev/null
 }
 
+split_bc_enabled() {
+  [[ ",${COMPOSE_PROFILES:-}," == *",split-bc,"* || "${INFER_ROLE:-}" == "eou" ]]
+}
+
 cmd_local_start() {
   load_env
   mkdir -p "$RUN_DIR"
-  if ! is_pid_running "$WORKER_PID_FILE"; then
-    log "Starting inference-worker locally (${LOCAL_SOCK}) ..."
-    INFER_SOCKET="$LOCAL_SOCK" \
-      nohup python3 "${ROOT_DIR}/inference-worker/server.py" \
-      >"${RUN_DIR}/infer-worker.log" 2>&1 &
-    echo $! >"$WORKER_PID_FILE"
-    sleep 1
+  if split_bc_enabled; then
+    if ! is_pid_running "$WORKER_PID_FILE"; then
+      log "Starting EOU inference-worker locally (${LOCAL_SOCK}) ..."
+      INFER_ROLE=eou INFER_SOCKET="$LOCAL_SOCK" \
+        nohup python3 "${ROOT_DIR}/inference-worker/server.py" \
+        >"${RUN_DIR}/infer-worker.log" 2>&1 &
+      echo $! >"$WORKER_PID_FILE"
+      sleep 1
+    else
+      log "inference-worker (eou) is already running (PID $(cat "$WORKER_PID_FILE"))"
+    fi
+
+    if ! is_pid_running "$BC_WORKER_PID_FILE"; then
+      log "Starting BC inference-worker locally (${LOCAL_BC_SOCK}) ..."
+      INFER_ROLE=bc INFER_SOCKET="$LOCAL_BC_SOCK" \
+        nohup python3 "${ROOT_DIR}/inference-worker/server.py" \
+        >"${RUN_DIR}/infer-worker-bc.log" 2>&1 &
+      echo $! >"$BC_WORKER_PID_FILE"
+      sleep 1
+    else
+      log "inference-worker (bc) is already running (PID $(cat "$BC_WORKER_PID_FILE"))"
+    fi
   else
-    log "inference-worker is already running (PID $(cat "$WORKER_PID_FILE"))"
+    if is_pid_running "$BC_WORKER_PID_FILE"; then
+      kill "$(cat "$BC_WORKER_PID_FILE")" 2>/dev/null || true
+    fi
+    rm -f "$BC_WORKER_PID_FILE" "$LOCAL_BC_SOCK"
+    if ! is_pid_running "$WORKER_PID_FILE"; then
+      log "Starting combined inference-worker locally (${LOCAL_SOCK}) ..."
+      INFER_ROLE=all INFER_SOCKET="$LOCAL_SOCK" \
+        nohup python3 "${ROOT_DIR}/inference-worker/server.py" \
+        >"${RUN_DIR}/infer-worker.log" 2>&1 &
+      echo $! >"$WORKER_PID_FILE"
+      sleep 1
+    else
+      log "inference-worker (all) is already running (PID $(cat "$WORKER_PID_FILE"))"
+    fi
   fi
 
   if ! is_pid_running "$SERVER_PID_FILE"; then
     local bin="${RUN_DIR}/voxflow-server"
     log "Building and starting voxflow-server locally ..."
     go build -o "$bin" ./cmd/server
-    VOXFLOW_INFER_SOCKET="$LOCAL_SOCK" \
-      nohup "$bin" \
-      >"${RUN_DIR}/voxflow-server.log" 2>&1 &
+    if split_bc_enabled; then
+      VOXFLOW_INFER_SOCKET="$LOCAL_SOCK" VOXFLOW_INFER_BC_SOCKET="$LOCAL_BC_SOCK" \
+        nohup "$bin" \
+        >"${RUN_DIR}/voxflow-server.log" 2>&1 &
+    else
+      VOXFLOW_INFER_SOCKET="$LOCAL_SOCK" \
+        nohup "$bin" \
+        >"${RUN_DIR}/voxflow-server.log" 2>&1 &
+    fi
     echo $! >"$SERVER_PID_FILE"
     wait_http_health || true
   else
@@ -389,7 +429,7 @@ cmd_local_start() {
 }
 
 cmd_local_stop() {
-  for pf in "$SERVER_PID_FILE" "$WORKER_PID_FILE"; do
+  for pf in "$SERVER_PID_FILE" "$BC_WORKER_PID_FILE" "$WORKER_PID_FILE"; do
     if is_pid_running "$pf"; then
       local pid
       pid="$(cat "$pf")"
@@ -398,12 +438,12 @@ cmd_local_stop() {
     fi
     rm -f "$pf"
   done
-  rm -f "$LOCAL_SOCK"
+  rm -f "$LOCAL_SOCK" "$LOCAL_BC_SOCK"
   log "Local processes stopped."
 }
 
 cmd_local_status() {
-  for name_pf in "inference-worker:${WORKER_PID_FILE}" "voxflow-server:${SERVER_PID_FILE}"; do
+  for name_pf in "inference-worker(eou):${WORKER_PID_FILE}" "inference-worker(bc):${BC_WORKER_PID_FILE}" "voxflow-server:${SERVER_PID_FILE}"; do
     local name="${name_pf%%:*}"
     local pf="${name_pf#*:}"
     if is_pid_running "$pf"; then

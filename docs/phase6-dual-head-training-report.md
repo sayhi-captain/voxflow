@@ -103,22 +103,51 @@ Zero-retraining diagnostics on v1 proved three actionable findings:
   - **Hybrid EOU semantic veto**: Complete English turn → `fused=0.8782` (`audio=0.9870`, `text=0.7325`); incomplete Chinese dictation (`"我的手机号是一三八"`) → `fused=0.2500` (`audio=0.9870`, `text=0.0050`), confirming high-`audio_prob` semantic veto remains active.
   - **Contextual BC & control-command escape**: Agent statement + `"好"` → `BC=True (0.980)`; agent confirmation question + `"好"` → `BC=False (0.984, interruption)`; control command `"停一下"` → `BC=False (0.996, interruption)`.
 
-### 6.2 Comparison Against LiveKit `turn-detector-v0.4.1-intl` Baseline
-Measured on the same machine (`eval_benchmarks.py --backend legacy-onnx --max-per-subset 200`):
+### 6.2 Full Like-for-Like Comparison Against LiveKit `turn-detector-v0.4.1-intl` Baseline (12,905 items)
+Measured on the same machine with full evaluation (no `--max-per-subset` cap) across all 12,905 items (`out/phase6-eval-legacy-full.json`, `out/phase6-eval-unified-fixed-trunc.json`, `out/phase6-eval-unified-granite97m-v3.json`, `out/phase6-eval-unified-granite97m-v4.json`):
 
-| Metric / Subset | Legacy Baseline (`turn-detector-v0.4.1-intl` + Heuristic BC) | Phase 6 v2 (`models/unified-semantic`) | Delta |
-| :--- | :--- | :--- | :--- |
-| **ONNX Artifact Size** | `378 MB` (EOU only) | **`93.45 MB`** (Unified EOU + BC) | **-75.3%** |
-| **Isolated Worker Peak RSS** | `905.3 MB` (eval peak `1079.8 MB`) | **`577.0 MB`** (low-mem ORT `568.2 MB`) | **-36.3%** |
-| **CPU Latency (EOU)** | `P50=18.50 ms / P95=18.61 ms` | **`P50=2.33 ms / P95=3.06 ms`** | **~6–8× faster** |
-| **CPU Latency (BC)** | Heuristic only (no semantic model) | **`P50=2.63 ms / P95=3.16 ms`** | Native semantic head |
-| `ten-turn wait_interrupt` (BC) | `82.50%` | **`95.00%`** | **+12.50%** |
-| `synthetic_bc` (BC) | `95.83%` | **`100.00%`** | **+4.17%** |
-| `swda_eou` (EOU, Acc / Macro-F1) | `73.50% / 0.5132` | **`80.43% / 0.6346`** | **+12.14% F1** |
-| `eot-bench zh` (EOU) | `55.50%` | **`57.10%`** | **+1.60%** |
-| `eot-bench en` (EOU) | **`66.50%`** | `50.16%` | -16.34% (0.5B English prior; fused with acoustic prosody live) |
+| Metric / Subset | Task | N | Legacy (`turn-detector-v0.4.1-intl` + Heuristic BC) | Phase 6 v3 (zero-leak) | Phase 6 v4 (short-turn + SGD/MWOZ + T-cal) |
+| :--- | :--- | ---: | :--- | :--- | :--- |
+| **ONNX Artifact Size** | All | — | `378 MB` (EOU only) | `93.45 MB` (EOU + BC) | **`93.68 MB`** (EOU + BC) |
+| **Eval Peak RSS** | All | 12,905 | `1166.0 MB` (worker `905.3 MB`) | `748.6 MB` | **`738.8 MB`** |
+| **Eval Latency (P50 / P95)** | All | 12,905 | `9.55 ms / 34.2 ms` | `1.78 ms / 4.94 ms` | **`1.96 ms / 6.20 ms`** |
+| `ten-turn eou` | EOU | 934 | **0.8683 / 0.8664** | 0.8383 / 0.8349 | 0.8201 / 0.8200 |
+| `semantic-turn-taking ten_eou` | EOU | 428 | **0.9650 / 0.9645** | 0.9065 / 0.9035 | **0.9229 / 0.9224** |
+| `semantic-turn-taking swda_eou` | EOU | 2,688 | **0.7604 / 0.5835** | 0.7407 / 0.5824 *(0 leaks)* | **0.7519 / 0.5802** *(0 leaks)* |
+| `semantic-turn-taking synthetic_eou` | EOU | 36 | **0.9444 / 0.9398** | 0.8889 / 0.8691 | 0.8611 / 0.8519 |
+| `eot-bench en` | EOU | 3,483 | **0.7327 / 0.7235** | 0.4777 / 0.4689 | **0.6164 / 0.6085** *(+13.96% F1 vs v3)* |
+| `eot-bench zh` | EOU | 1,077 | 0.5422 / 0.5410 | 0.5246 / 0.5218 | **0.5896 / 0.5785** *(beats Legacy)* |
+| `sid-bench en` | BC | 1,600 | 0.8850 / 0.8522 | 0.9350 / 0.9209 | **0.9387 / 0.9268** |
+| `sid-bench zh` | BC | 1,600 | 0.8400 / 0.7830 | 0.8781 / 0.8534 | **0.9019 / 0.8874** |
+| `semantic-turn-taking swda_bc` | BC | 835 | **0.9701 / 0.4924** | 0.9593 / 0.4896 | 0.9581 / 0.4893 |
+| `semantic-turn-taking synthetic_bc` | BC | 24 | 0.9583 / 0.9583 | 0.9583 / 0.9583 | **1.0000 / 1.0000** |
+| `ten-turn wait_interrupt` | BC | 200 | 0.8250 / 0.4521 | **0.9700 / 0.4924** | 0.9550 / 0.4885 |
 
-### 6.3 RSS Breakdown & `<= 200 MB` Gate Note
+### 6.3 v3 -> v4 Model-Side Iteration & G1 End-to-End Held-Out Gate (`eot-bench-test-70`, 1,462 files)
+- **v3 dataset & training updates**:
+  - Added `eval/datasets/semantic-turn-taking` (parquet + `conversation` `User:` turns) to `DEFAULT_EVAL_BENCH_DIRS`, expanding the anti-leakage `forbidden_index` from `7,381` to **`10,427`** and filtering `851` open-corpus leaks (vs. `295` in v2). Final `data/phase6/train_all.jsonl` had `51,055` clean samples (`0` leaks).
+  - Aligned both training (`scripts/phase6/train_dual_head.py`) and serving (`inference-worker/server.py`) to reserve token budget for `[SEP] + user_text` while left-trimming `agent_text` (`eou_max_len=128`, `bc_max_len=64`).
+- **v4 model-side upgrades (zero runtime heuristics, `skip_high=1.0`)**:
+  - Expanded open corpora with **Google DSTC8 SGD** and **MultiWOZ 2.2** plus unlocked short complete turns (`1-24` words SwDA, `>= 2` chars ZH) with length-balanced sampling and `2,000` short-utterance EOU contrast pairs -> **`70,339`** clean samples (`0` leaks against `10,427` forbidden index).
+  - Enabled `attn_implementation="eager"` on Granite-97M load, validation NLL temperature scaling (`eou_temperature=1.3096`, reducing val ECE from `0.0413` to `0.0237`, fixed `languages.json` thresholds at `0.50`), fused `1/T` into `eou_head` before export, and upgraded ONNX INT8 quantization to `per_channel=True, reduce_range=False` excluding `/eou_head/Gemm` and `/bc_head/Gemm` (`max_eou_prob_diff` dropped from `0.18712` to `0.12689`; 2-thread CPU P50 `2.63 ms`, P95 `2.91 ms`, size `93.68 MB`).
+- **G1 held-out replay gate (`cmd/replay` + `cmd/calibrate`, `eval/configs/dynamic_prob_hybrid_recalibrated.json`, `-ann-asr -require-text`)**:
+
+| Arm | PIR (audio) | PIR Rel Reduction vs Fixed-500 | Response Gap P50 (Delta vs 425 ms) | Response Gap P95 | Excess Wait P50 / P95 | G1 Verdict |
+| :--- | ---: | ---: | :--- | ---: | :--- | :--- |
+| `baseline-fixed500` | `0.398` | — | `425 ms` (`0 ms`) | — | — | Baseline |
+| Audio-Only (`Smart Turn v3.2`) | `0.122` | `-69.5%` | `337 ms` (`-88 ms`) | `1609 ms` | `12 ms / 1284 ms` | **PASS** |
+| Legacy Hybrid (`turn-detector-v0.4.1-intl` + Smart Turn) | `0.117` | `-70.6%` | `389 ms` (`-36 ms`) | `1481 ms` | `64 ms / 1156 ms` | **PASS** |
+| Unified v3 Hybrid (clean runtime, `skip_high=1.0`) | `0.134` | `-66.4%` | `721 ms` (`+296 ms`) | `1325 ms` | `396 ms / 1000 ms` | **FAIL** (`+296 ms > +100 ms`) |
+| *Experiment (reverted):* Unified v3 + `skip_high=0.85` + spoken-digit guard | `0.154` | `-61.4%` | `329 ms` (`-96 ms`) | `1321 ms` | `4 ms / 996 ms` | *PASS (reverted — heuristic)* |
+| Unified v4 Hybrid (clean runtime, `skip_high=1.0`, Legacy `p_hi=0.92` config) | **`0.110`** | **`-72.3%`** *(best)* | `585 ms` (`+160 ms`) | `1353 ms` | `260 ms / 1028 ms` | **FAIL** (`+160 ms > +100 ms`) |
+| **Unified v4 Hybrid (clean runtime, `skip_high=1.0`, dev-calibrated `dynamic_prob_unified_v4.json`: `p_hi=0.86, p_lo=0.55`)** | **`0.125`** | **`-68.7%`** | **`393 ms`** (`-32 ms`) | **`1325 ms`** *(best P95)* | **`68 ms / 1000 ms`** | **PASS** |
+
+- **v4 G1 dev-split calibration & held-out verification**:
+  - The short-utterance length bias is **fully resolved**: English short-turn (`<= 4` words) false-veto rate (`prob <= 0.30`) fell from `32.5%` (`197/607`) in v3 to **`7.7%` (`47/607`)** in v4—lower than Legacy (`8.6%`, `52/607`)—cutting English `commit_lat P50` by `208 ms` (`816 ms -> 608 ms`).
+  - Because v4 fuses `eou_temperature=1.3096` (`ECE=0.0237`), its calibrated probability scale maps Legacy's uncalibrated `(p_hi=0.92, p_lo=0.60)` to `(0.866, 0.577)` under `sigmoid(logit / T)`. A 5-point sweep strictly on the dev split (`out/splits/eot_dev.json`, 626 files, `baseline-fixed500` PIR `0.4603`, Gap P50 `425 ms`) passed G1 at every point and selected `(p_hi=0.86, p_lo=0.55)` (`dev PIR=0.1700 / -63.1%`, `Gap P50=401 ms / -24 ms`, `Gap P95=1325 ms`, `NoResp=24`)—saved to `eval/configs/dynamic_prob_unified_v4.json` (keeping `w_min_ms=300, w_max_ms=1350` unchanged).
+  - Evaluated once on the untouched held-out test split (`out/splits/eot_test.json`, 1,462 files), `dynamic_prob_unified_v4.json` **passed G1 cleanly** (`PIR=0.125 / -68.7%`, `Gap P50=393 ms / -32 ms`, `Gap P95=1325 ms`, `Excess Wait P50/P95=68/1000 ms`)—matching Legacy's median latency (`393 ms` vs `389 ms`) while beating Legacy's P95 by **`156 ms`** (`1325 ms` vs `1481 ms`) with zero runtime heuristics.
+
+### 6.4 RSS Breakdown & `<= 200 MB` Gate Note
 - Isolated worker RSS (`577.0 MB`) breaks down into: **Python base `51.8 MB` + 180K-vocab `tokenizer.json` (`24 MB` on disk → `291.0 MB` resident) + ONNX Runtime session `223.7 MB`**.
 - While already **328 MB (-36.3%) lower** than the legacy 0.5B baseline (`905.3 MB`), reaching `<= 200 MB` per worker would require pruning the 180K multilingual vocabulary down to active target languages (cutting both tokenizer memory and embedding weight footprint by 60%+).
 
@@ -127,7 +156,14 @@ Measured on the same machine (`eval_benchmarks.py --backend legacy-onnx --max-pe
 ## 7. Reproducible Commands
 
 ```bash
-cd ~/voxflow
+cd /Users/joshchen/Desktop/github-project/voxflow
+
+.venv-phase6/bin/python scripts/phase6/ingest_open_corpora.py \
+  --out data/phase6/open_corpora.jsonl \
+  --swda-zip data/phase6/raw_open/swda_repo/swda.zip \
+  --kdconv-dir data/phase6/raw_open/kdconv_repo/data \
+  --ramc-txt-dir data/phase6/raw_open/magicdata_ramc/MDT2021S003/TXT \
+  --crosswoz-zip data/phase6/raw_open/crosswoz_repo/data.zip
 
 .venv-phase6/bin/python scripts/phase6/synth_data.py \
   --out data/phase6/synth_gapfill.jsonl \
@@ -137,18 +173,18 @@ cd ~/voxflow
 
 .venv-phase6/bin/python scripts/phase6/train_dual_head.py \
   --data data/phase6/train_all.jsonl \
-  --out-dir out/phase6-granite97m-v2-ckpt \
+  --out-dir out/phase6-granite97m-v3-ckpt \
   --backbone models/hf-granite-97m-r2 \
   --epochs 3 --batch-size 32 --eval-batch-size 64 \
   --context-drop-prob 0.35 --label-smoothing 0.03 --device mps
 
 .venv-phase6/bin/python scripts/phase6/export_onnx_int8.py \
-  --ckpt-dir out/phase6-granite97m-v2-ckpt \
+  --ckpt-dir out/phase6-granite97m-v3-ckpt \
   --out-dir models/unified-semantic \
   --bench-runs 100 --intra-threads 2
 
 .venv-phase6/bin/python scripts/phase6/eval_benchmarks.py \
   --backend unified-onnx \
   --model-dir models/unified-semantic \
-  --out-json out/phase6-eval-unified-granite97m-v2.json
+  --out-json out/phase6-eval-unified-granite97m-v3.json
 ```
