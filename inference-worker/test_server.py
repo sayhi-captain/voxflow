@@ -1027,25 +1027,210 @@ class TestMetricsAndMultiWorker(unittest.TestCase):
             intra_op_num_threads = 0
             inter_op_num_threads = 0
             enable_cpu_mem_arena = True
+            graph_optimization_level = None
 
-        fake_ort = SimpleNamespace(SessionOptions=FakeSessionOptions)
+        fake_ort = SimpleNamespace(
+            SessionOptions=FakeSessionOptions,
+            GraphOptimizationLevel=SimpleNamespace(ORT_ENABLE_ALL="ALL"),
+        )
         prev = os.environ.get("INFER_ORT_CPU_MEM_ARENA")
+        prev_st = os.environ.get("SMART_TURN_ORT_CPU_MEM_ARENA")
         try:
             os.environ.pop("INFER_ORT_CPU_MEM_ARENA", None)
+            os.environ.pop("SMART_TURN_ORT_CPU_MEM_ARENA", None)
             opts = _make_ort_session_options(fake_ort, "TEST_THREADS", parallel_models=1, workers=1)
             self.assertFalse(opts.enable_cpu_mem_arena)
+            self.assertEqual(opts.graph_optimization_level, "ALL")
             self.assertEqual(opts.inter_op_num_threads, 1)
             self.assertGreaterEqual(opts.intra_op_num_threads, 1)
 
             os.environ["INFER_ORT_CPU_MEM_ARENA"] = "1"
             opts_on = _make_ort_session_options(fake_ort, "TEST_THREADS", parallel_models=1, workers=1)
             self.assertTrue(opts_on.enable_cpu_mem_arena)
+
+            os.environ.pop("INFER_ORT_CPU_MEM_ARENA", None)
+            opts_default_on = _make_ort_session_options(
+                fake_ort,
+                "SMART_TURN_THREADS",
+                parallel_models=1,
+                workers=1,
+                default_arena=True,
+                arena_env_var="SMART_TURN_ORT_CPU_MEM_ARENA",
+            )
+            self.assertTrue(opts_default_on.enable_cpu_mem_arena)
+            os.environ["SMART_TURN_ORT_CPU_MEM_ARENA"] = "0"
+            opts_override_off = _make_ort_session_options(
+                fake_ort,
+                "SMART_TURN_THREADS",
+                parallel_models=1,
+                workers=1,
+                default_arena=True,
+                arena_env_var="SMART_TURN_ORT_CPU_MEM_ARENA",
+            )
+            self.assertFalse(opts_override_off.enable_cpu_mem_arena)
         finally:
             if prev is None:
                 os.environ.pop("INFER_ORT_CPU_MEM_ARENA", None)
             else:
                 os.environ["INFER_ORT_CPU_MEM_ARENA"] = prev
+            if prev_st is None:
+                os.environ.pop("SMART_TURN_ORT_CPU_MEM_ARENA", None)
+            else:
+                os.environ["SMART_TURN_ORT_CPU_MEM_ARENA"] = prev_st
+
+    def test_fast_whisper_log_mel_matches_reference(self) -> None:
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        from server import _mel_filterbank_whisper, _whisper_log_mel
+
+        filters = _mel_filterbank_whisper(np)
+        rng = np.random.default_rng(42)
+        for length in (16000 * 2, 16000 * 8):
+            audio = rng.uniform(-0.5, 0.5, size=length).astype(np.float32)
+            got = _whisper_log_mel(np, audio, filters)
+
+            # Reference full-window Whisper log-mel computation.
+            padded = np.zeros(128000, dtype=np.float32)
+            padded[-len(audio):] = audio
+            n_fft, hop = 400, 160
+            pad = n_fft // 2
+            ref_pad = np.pad(padded, (pad, pad), mode="reflect")
+            strides = (ref_pad.strides[0] * hop, ref_pad.strides[0])
+            frames = np.lib.stride_tricks.as_strided(ref_pad, shape=(800, n_fft), strides=strides)
+            window = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n_fft, dtype=np.float32) / n_fft)).astype(np.float32)
+            spec = np.fft.rfft(frames * window[None, :], axis=1)
+            mag = (spec.real * spec.real + spec.imag * spec.imag).astype(np.float32).T
+            mel = filters @ mag
+            log_spec = np.log10(np.maximum(mel, np.float32(1e-10)))
+            log_spec = np.maximum(log_spec, log_spec.max() - np.float32(8.0))
+            ref = ((log_spec + np.float32(4.0)) * np.float32(0.25)).astype(np.float32)[None, :, :]
+
+            self.assertEqual(got.shape, (1, 80, 800))
+            max_diff = float(np.max(np.abs(got - ref)))
+            self.assertLess(max_diff, 1e-5, f"log-mel diff too high ({max_diff}) for len={length}")
+
+    def test_idle_immediate_batcher_coalesces_without_idle_delay(self) -> None:
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        import threading
+        import time
+        from server import _IdleImmediateBatcher
+
+        batches_seen: list[int] = []
+        first_started = threading.Event()
+        release_first = threading.Event()
+
+        def _run_batch(stacked):
+            batches_seen.append(int(stacked.shape[0]))
+            if len(batches_seen) == 1:
+                first_started.set()
+                release_first.wait(timeout=2.0)
+            return stacked[:, 0] * 10.0
+
+        batcher = _IdleImmediateBatcher(_run_batch, np, max_batch=8)
+        results: dict[int, tuple[float, int, float]] = {}
+
+        # First request runs immediately when idle.
+        t0 = threading.Thread(
+            target=lambda: results.__setitem__(0, batcher.submit(np.array([[1.0]], dtype=np.float32)))
+        )
+        t0.start()
+        self.assertTrue(first_started.wait(timeout=1.0))
+
+        # Concurrent arrivals while busy coalesce into a single follow-up batch.
+        threads = []
+        for idx in range(1, 5):
+            t = threading.Thread(
+                target=lambda i=idx: results.__setitem__(
+                    i, batcher.submit(np.array([[float(i + 1)]], dtype=np.float32))
+                )
+            )
+            t.start()
+            threads.append(t)
+        time.sleep(0.03)
+        release_first.set()
+        t0.join(timeout=2.0)
+        for t in threads:
+            t.join(timeout=2.0)
+
+        self.assertEqual(batches_seen[0], 1)
+        self.assertEqual(sum(batches_seen), 5)
+        self.assertGreaterEqual(max(batches_seen[1:]), 2)
+        for idx in range(5):
+            val, bsz, _wait_ms = results[idx]
+            self.assertAlmostEqual(val, float((idx + 1) * 10), places=5)
+            self.assertGreaterEqual(bsz, 1)
+
+    def test_infer_role_bc_and_semantic_concurrency_resolution(self) -> None:
+        import os
+        from server import _resolve_semantic_concurrency, build_worker_models
+
+        old_conc = os.environ.get("UNIFIED_SEMANTIC_CONCURRENCY")
+        old_role = os.environ.get("INFER_ROLE")
+        old_backend = os.environ.get("INFER_BACKEND")
+        try:
+            os.environ.pop("UNIFIED_SEMANTIC_CONCURRENCY", None)
+            self.assertEqual(_resolve_semantic_concurrency(workers=2), 1)
+            self.assertGreaterEqual(_resolve_semantic_concurrency(workers=1), 1)
+            os.environ["UNIFIED_SEMANTIC_CONCURRENCY"] = "3"
+            self.assertEqual(_resolve_semantic_concurrency(workers=2), 3)
+
+            os.environ["INFER_ROLE"] = "bc"
+            os.environ["INFER_BACKEND"] = "heuristic"
+            pred, bc = build_worker_models(workers=1)
+            self.assertEqual(pred.name, "voxflow-eou-universal")
+            self.assertIsNotNone(bc)
+        finally:
+            for k, v in (
+                ("UNIFIED_SEMANTIC_CONCURRENCY", old_conc),
+                ("INFER_ROLE", old_role),
+                ("INFER_BACKEND", old_backend),
+            ):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_pair_token_budget_preserves_user_words_on_long_chinese_agent_text(self) -> None:
+        from server import _encode_pair_token_ids
+
+        class _CharTok:
+            class _Enc:
+                def __init__(self, ids):
+                    self.ids = ids
+
+            def encode(self, text: str, add_special_tokens: bool = True):
+                body = [ord(ch) for ch in text]
+                if add_special_tokens:
+                    return self._Enc([101] + body + [102])
+                return self._Enc(body)
+
+        tok = _CharTok()
+        long_zh_agent = "您好，我是智能语音客服助手，关于您刚才咨询的订单配送进度和售后政策我已经为您查询到了最新物流轨迹，目前包裹已到达当地分拨中心预计今天下午派送，请您保持手机畅通，请问还有其他需要我帮您处理的吗？" * 2
+        user_eou = "我的手机号是一三八"
+        user_bc = "好的谢谢"
+
+        # EOU (128 tokens): user text + [SEP] + special affixes must survive intact.
+        eou_ids = _encode_pair_token_ids(tok, long_zh_agent[:200], user_eou, max_tokens=128)
+        self.assertLessEqual(len(eou_ids), 128)
+        self.assertEqual(eou_ids[0], 101)
+        self.assertEqual(eou_ids[-1], 102)
+        eou_decoded = "".join(chr(x) for x in eou_ids[1:-1])
+        self.assertTrue(eou_decoded.endswith(f" [SEP] {user_eou}"), eou_decoded)
+
+        # BC (64 tokens): 120-char Chinese agent must be trimmed from the start, keeping user words.
+        bc_ids = _encode_pair_token_ids(tok, long_zh_agent[:120], user_bc, max_tokens=64)
+        self.assertLessEqual(len(bc_ids), 64)
+        self.assertEqual(bc_ids[0], 101)
+        self.assertEqual(bc_ids[-1], 102)
+        bc_decoded = "".join(chr(x) for x in bc_ids[1:-1])
+        self.assertTrue(bc_decoded.endswith(f" [SEP] {user_bc}"), bc_decoded)
 
 
 if __name__ == "__main__":
     unittest.main()
+

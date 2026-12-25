@@ -114,6 +114,7 @@ DEFAULT_EVAL_BENCH_DIRS = (
     "eval/datasets/eot-bench",
     "eval/datasets/sid-bench",
     "eval/datasets/ten-turn",
+    "eval/datasets/semantic-turn-taking",
 )
 
 _BREAK_TAG_RE = re.compile(r"<\s*break\s*>", re.IGNORECASE)
@@ -128,16 +129,42 @@ def _add_forbidden_text(val: Any, out: Set[str]) -> None:
         out.add(norm)
 
 
+def _extract_conversation_user_turns(conv: Any, out: Set[str]) -> None:
+    if not isinstance(conv, str):
+        return
+    for line in conv.splitlines():
+        s = line.strip()
+        if s.lower().startswith("user:"):
+            _add_forbidden_text(s[5:].strip(), out)
+
+
 def _extract_texts_from_annotation(obj: Any, out: Set[str]) -> None:
     if isinstance(obj, dict):
         for key in ("text", "transcript", "user_text", "utterance", "text_with_break"):
             _add_forbidden_text(obj.get(key), out)
+        if "conversation" in obj:
+            _extract_conversation_user_turns(obj.get("conversation"), out)
         for v in obj.values():
             if isinstance(v, (dict, list)):
                 _extract_texts_from_annotation(v, out)
     elif isinstance(obj, list):
         for item in obj:
             _extract_texts_from_annotation(item, out)
+
+
+def _read_parquet_dicts(path: str) -> Optional[List[Dict[str, Any]]]:
+    try:
+        import pyarrow.parquet as pq  # type: ignore
+
+        return pq.read_table(path).to_pylist()
+    except ImportError:
+        pass
+    try:
+        import pandas as pd  # type: ignore
+
+        return pd.read_parquet(path).to_dict(orient="records")
+    except Exception:
+        return None
 
 
 def _load_forbidden_file(path: str, out: Set[str]) -> None:
@@ -160,6 +187,11 @@ def _load_forbidden_file(path: str, out: Set[str]) -> None:
                         continue
         except OSError:
             return
+    elif path.endswith(".parquet"):
+        rows = _read_parquet_dicts(path)
+        if rows:
+            for row in rows:
+                _extract_texts_from_annotation(row, out)
     elif path.endswith(".txt"):
         base = os.path.basename(path).lower()
         if base in ("license.txt", "readme.txt", "requirements.txt"):
@@ -173,7 +205,8 @@ def _load_forbidden_file(path: str, out: Set[str]) -> None:
 
 
 def load_forbidden_texts(paths: Iterable[str]) -> Set[str]:
-    """Load normalized utterances from held-out eval manifests/directories (eot-bench, sid-bench, ten-turn)."""
+    """Load normalized utterances from held-out eval manifests/directories
+    (eot-bench, sid-bench, ten-turn, semantic-turn-taking)."""
     forbidden: Set[str] = set()
     for p in paths:
         if not p or not os.path.exists(p):
@@ -182,7 +215,7 @@ def load_forbidden_texts(paths: Iterable[str]) -> Set[str]:
             for root, dirs, files in os.walk(p):
                 dirs[:] = [d for d in dirs if d != ".git"]
                 for fn in files:
-                    if fn.endswith((".json", ".jsonl", ".txt")):
+                    if fn.endswith((".json", ".jsonl", ".txt", ".parquet")):
                         _load_forbidden_file(os.path.join(root, fn), forbidden)
         elif os.path.isfile(p):
             _load_forbidden_file(p, forbidden)

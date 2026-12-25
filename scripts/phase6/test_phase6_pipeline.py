@@ -279,6 +279,34 @@ class TestPhase6LLMAPILabeler(unittest.TestCase):
             rep = evaluate_items(sid_items, lambda it: it.label)
             self.assertEqual(rep["rows"][0]["acc"], 1.0)
 
+    def test_semantic_turn_taking_in_default_forbidden_and_conversation_extract(self) -> None:
+        from schema import DEFAULT_EVAL_BENCH_DIRS, _extract_texts_from_annotation
+
+        self.assertIn("eval/datasets/semantic-turn-taking", DEFAULT_EVAL_BENCH_DIRS)
+        out: set[str] = set()
+        _extract_texts_from_annotation(
+            {"conversation": "Agent: How can I help?\nUser: Wait, check my order please."},
+            out,
+        )
+        self.assertIn("wait check my order please", out)
+
+    def test_train_encode_pair_with_budget_preserves_user_text(self) -> None:
+        from train_dual_head import encode_pair_with_budget
+
+        class _CharHFTok:
+            def encode(self, text: str, add_special_tokens: bool = True):
+                body = [ord(ch) for ch in text]
+                return ([101] + body + [102]) if add_special_tokens else body
+
+        tok = _CharHFTok()
+        long_zh = "您好请问您刚才提到的订单号是多少我可以立刻帮您核实物流状态并安排专员跟进处理" * 4
+        ids = encode_pair_with_budget(tok, long_zh[:120], "停一下", max_length=64)
+        self.assertLessEqual(len(ids), 64)
+        self.assertEqual(ids[0], 101)
+        self.assertEqual(ids[-1], 102)
+        decoded = "".join(chr(x) for x in ids[1:-1])
+        self.assertTrue(decoded.endswith(" [SEP] 停一下"), decoded)
+
 
 if __name__ == "__main__":
     unittest.main()

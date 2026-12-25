@@ -53,7 +53,7 @@ _SWDA_BRACKETS_RE = re.compile(r"[\[\]\{\}+/]|--")
 _SWDA_SPACE_RE = re.compile(r"\s+")
 _ZH_SENT_END_RE = re.compile(r"[。！？.!?…]+$")
 
-_SWDA_COMPLETE_ACTS = frozenset({"sd", "sv", "qy", "qw", "qo", "ad", "aa", "ar", "no", "ng", "nd", "qy^d"})
+_SWDA_COMPLETE_ACTS = frozenset({"sd", "sv", "qy", "qw", "qo", "ad", "aa", "ar", "no", "ng", "nd", "qy^d", "ny", "nn", "ft", "fc", "bk", "ba"})
 _SWDA_INTERRUPT_ACTS = frozenset({"ar", "ng", "nd", "no", "qy", "qw", "qo", "ad", "sd", "sv"})
 
 
@@ -88,13 +88,55 @@ def _balanced_sample(pos: List[SemanticSample], neg: List[SemanticSample], limit
     return out
 
 
+def _length_balanced_sample(
+    pos: List[SemanticSample],
+    neg: List[SemanticSample],
+    limit: int,
+    rng: random.Random,
+    is_short_fn,
+    short_ratio: float = 0.30,
+) -> List[SemanticSample]:
+    """Balance positives/negatives both globally and within the short-utterance bucket
+    to prevent short-length shortcut bias (e.g. 'short text => incomplete')."""
+    if limit <= 0:
+        return []
+    s_pos = [x for x in pos if is_short_fn(x)]
+    l_pos = [x for x in pos if not is_short_fn(x)]
+    s_neg = [x for x in neg if is_short_fn(x)]
+    l_neg = [x for x in neg if not is_short_fn(x)]
+    for bucket in (s_pos, l_pos, s_neg, l_neg):
+        rng.shuffle(bucket)
+
+    target_short_each = min(int(limit * short_ratio) // 2, len(s_pos), len(s_neg))
+    take_pos = s_pos[:target_short_each]
+    take_neg = s_neg[:target_short_each]
+
+    rem_pos = (limit // 2) - len(take_pos)
+    rem_neg = (limit - limit // 2) - len(take_neg)
+    take_pos.extend(l_pos[:rem_pos])
+    if len(take_pos) < limit // 2:
+        take_pos.extend(s_pos[target_short_each : target_short_each + (limit // 2 - len(take_pos))])
+    take_neg.extend(l_neg[:rem_neg])
+    if len(take_neg) < (limit - len(take_pos)):
+        need = limit - len(take_pos) - len(take_neg)
+        take_neg.extend(s_neg[target_short_each : target_short_each + need])
+
+    out = take_pos + take_neg
+    rng.shuffle(out)
+    return out
+
+
 def _make_en_prefix(text: str, rng: random.Random) -> Optional[str]:
     words = text.split()
-    if len(words) < 4:
+    if len(words) < 3:
         return None
-    cut = rng.randint(2, max(2, len(words) - 2))
+    if len(words) == 3:
+        cut = rng.randint(1, 2)
+    else:
+        lo = 1 if rng.random() < 0.25 else 2
+        cut = rng.randint(lo, max(lo, len(words) - 2))
     prefix = " ".join(words[:cut]).rstrip(".,!?;:")
-    return prefix if len(prefix.split()) >= 2 else None
+    return prefix if len(prefix.split()) >= 1 else None
 
 
 def extract_swda_samples(
@@ -155,7 +197,7 @@ def extract_swda_samples(
                             )
                         )
 
-                    if act == "%" and 2 <= n_words <= 14:
+                    if act == "%" and 1 <= n_words <= 14:
                         eou_neg.append(
                             SemanticSample(
                                 task="eou",
@@ -167,7 +209,7 @@ def extract_swda_samples(
                                 meta={"conv_id": conv_id, "act_tag": act},
                             )
                         )
-                    elif act in _SWDA_COMPLETE_ACTS and 3 <= n_words <= 24:
+                    elif act in _SWDA_COMPLETE_ACTS and 1 <= n_words <= 24:
                         eou_pos.append(
                             SemanticSample(
                                 task="eou",
@@ -180,7 +222,7 @@ def extract_swda_samples(
                             )
                         )
                         prefix = _make_en_prefix(text, rng)
-                        if prefix and rng.random() < 0.25:
+                        if prefix and rng.random() < 0.35:
                             eou_neg.append(
                                 SemanticSample(
                                     task="eou",
@@ -195,7 +237,14 @@ def extract_swda_samples(
 
                     last_by_caller[caller] = text
 
-    return _balanced_sample(bc_pos, bc_neg, max_bc, rng) + _balanced_sample(eou_pos, eou_neg, max_eou, rng)
+    return _balanced_sample(bc_pos, bc_neg, max_bc, rng) + _length_balanced_sample(
+        eou_pos,
+        eou_neg,
+        max_eou,
+        rng,
+        is_short_fn=lambda s: len(s.user_text.split()) <= 3,
+        short_ratio=0.35,
+    )
 
 
 def _make_zh_prefix(text: str, rng: random.Random) -> Optional[str]:
@@ -233,7 +282,7 @@ def extract_kdconv_samples(
             prev_text = ""
             for msg in msgs:
                 text = str(msg.get("message") or "").strip()
-                if len(text) < 4:
+                if len(text) < 2:
                     prev_text = text or prev_text
                     continue
                 eou_pos.append(
@@ -262,7 +311,14 @@ def extract_kdconv_samples(
                     )
                 prev_text = text
 
-    return _balanced_sample(eou_pos, eou_neg, max_eou, rng)
+    return _length_balanced_sample(
+        eou_pos,
+        eou_neg,
+        max_eou,
+        rng,
+        is_short_fn=lambda s: len(s.user_text.strip()) <= 4,
+        short_ratio=0.25,
+    )
 
 
 _RAMC_SPAN_RE = re.compile(r"^\[\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\]$")
@@ -356,7 +412,7 @@ def extract_ramc_samples(
                         )
                     )
 
-            if next_seg is not None and len(text) >= 4:
+            if next_seg is not None and len(text) >= 2:
                 gap = next_seg[0] - s_end
                 if next_seg[2] == spk and 0.15 <= gap <= 1.2:
                     eou_neg.append(
@@ -383,7 +439,14 @@ def extract_ramc_samples(
                         )
                     )
 
-    return _balanced_sample(bc_pos, bc_neg, max_bc, rng) + _balanced_sample(eou_pos, eou_neg, max_eou, rng)
+    return _balanced_sample(bc_pos, bc_neg, max_bc, rng) + _length_balanced_sample(
+        eou_pos,
+        eou_neg,
+        max_eou,
+        rng,
+        is_short_fn=lambda s: len(s.user_text.strip()) <= 4,
+        short_ratio=0.30,
+    )
 
 
 def _iter_crosswoz_dialogues(payload: Any) -> Iterable[Tuple[str, List[Tuple[str, str]]]]:
@@ -442,7 +505,7 @@ def extract_crosswoz_samples(
                     if role in ("sys", "system"):
                         prev_sys = text
                         continue
-                    if role not in ("usr", "user") or len(text) < 4:
+                    if role not in ("usr", "user") or len(text) < 2:
                         continue
                     eou_pos.append(
                         SemanticSample(
@@ -469,7 +532,96 @@ def extract_crosswoz_samples(
                             )
                         )
 
-    return _balanced_sample(eou_pos, eou_neg, max_eou, rng)
+    return _length_balanced_sample(
+        eou_pos,
+        eou_neg,
+        max_eou,
+        rng,
+        is_short_fn=lambda s: len(s.user_text.strip()) <= 4,
+        short_ratio=0.25,
+    )
+
+
+def extract_sgd_multiwoz_samples(
+    root_dir: str,
+    source_prefix: str = "sgd",
+    max_eou: int = 10000,
+    seed: int = 42,
+) -> List[SemanticSample]:
+    """Extract English task-oriented virtual-assistant EOU samples from Google SGD
+    or MultiWOZ 2.2 (`train/` and `dev/` `dialogues_*.json`)."""
+    if not root_dir or not os.path.isdir(root_dir):
+        return []
+    rng = random.Random(seed + (404 if source_prefix == "sgd" else 505))
+    eou_pos: List[SemanticSample] = []
+    eou_neg: List[SemanticSample] = []
+
+    json_files: List[str] = []
+    for sub in ("train", "dev"):
+        sub_dir = os.path.join(root_dir, sub)
+        if not os.path.isdir(sub_dir):
+            continue
+        for fn in sorted(os.listdir(sub_dir)):
+            if fn.startswith("dialogues_") and fn.endswith(".json"):
+                json_files.append(os.path.join(sub_dir, fn))
+
+    for path in json_files:
+        with open(path, "r", encoding="utf-8") as f:
+            dialogues = json.load(f)
+        if not isinstance(dialogues, list):
+            continue
+        for idx, dial in enumerate(dialogues):
+            if not isinstance(dial, dict):
+                continue
+            dial_id = str(dial.get("dialogue_id") or idx)
+            conv_id = f"{source_prefix}:{dial_id}"
+            prev_sys = ""
+            for turn in dial.get("turns") or []:
+                speaker = str(turn.get("speaker") or "").strip().upper()
+                text = str(turn.get("utterance") or "").strip()
+                if not text:
+                    continue
+                if speaker == "SYSTEM":
+                    prev_sys = text
+                    continue
+                if speaker != "USER":
+                    continue
+                n_words = len(text.split())
+                if not (1 <= n_words <= 32):
+                    continue
+                eou_pos.append(
+                    SemanticSample(
+                        task="eou",
+                        agent_text=prev_sys,
+                        user_text=text,
+                        lang="en-US",
+                        label=1,
+                        source=f"{source_prefix}_complete",
+                        meta={"conv_id": conv_id},
+                    )
+                )
+                prefix = _make_en_prefix(text, rng)
+                if prefix:
+                    eou_neg.append(
+                        SemanticSample(
+                            task="eou",
+                            agent_text=prev_sys,
+                            user_text=prefix,
+                            lang="en-US",
+                            label=0,
+                            source=f"{source_prefix}_prefix",
+                            meta={"conv_id": conv_id},
+                        )
+                    )
+
+    return _length_balanced_sample(
+        eou_pos,
+        eou_neg,
+        max_eou,
+        rng,
+        is_short_fn=lambda s: len(s.user_text.split()) <= 3,
+        short_ratio=0.35,
+    )
 
 
 def deduplicate_and_split(samples: Iterable[SemanticSample], val_ratio: float = 0.1) -> List[SemanticSample]:
@@ -499,8 +651,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--kdconv-dir", default="data/phase6/raw_open/kdconv_repo/data", help="Path to KdConv data dir.")
     ap.add_argument("--ramc-txt-dir", default="data/phase6/raw_open/magicdata_ramc/MDT2021S003/TXT", help="Path to MagicData-RAMC TXT dir.")
     ap.add_argument("--crosswoz-zip", default="data/phase6/raw_open/crosswoz_repo/data.zip", help="Path to CrossWOZ data.zip.")
+    ap.add_argument("--sgd-dir", default="data/phase6/raw_open/sgd_repo", help="Path to Google SGD repo dir (train/dev).")
+    ap.add_argument("--multiwoz-dir", default="data/phase6/raw_open/multiwoz_repo/data/MultiWOZ_2.2", help="Path to MultiWOZ 2.2 dir (train/dev).")
     ap.add_argument("--swda-bc-max", type=int, default=8000, help="Max English Backchannel samples from SwDA.")
-    ap.add_argument("--swda-eou-max", type=int, default=8000, help="Max English EOU samples from SwDA.")
+    ap.add_argument("--swda-eou-max", type=int, default=12000, help="Max English EOU samples from SwDA.")
+    ap.add_argument("--sgd-eou-max", type=int, default=10000, help="Max English virtual-assistant EOU samples from Google SGD.")
+    ap.add_argument("--multiwoz-eou-max", type=int, default=8000, help="Max English task-oriented EOU samples from MultiWOZ 2.2.")
     ap.add_argument("--kdconv-eou-max", type=int, default=8000, help="Max Chinese EOU samples from KdConv.")
     ap.add_argument("--ramc-bc-max", type=int, default=8000, help="Max Chinese Backchannel samples from MagicData-RAMC.")
     ap.add_argument("--ramc-eou-max", type=int, default=6000, help="Max Chinese spoken EOU samples from MagicData-RAMC.")
@@ -517,6 +673,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     raw_samples: List[SemanticSample] = []
     raw_samples.extend(extract_swda_samples(args.swda_zip, max_bc=args.swda_bc_max, max_eou=args.swda_eou_max, seed=args.seed))
+    raw_samples.extend(extract_sgd_multiwoz_samples(args.sgd_dir, source_prefix="sgd", max_eou=args.sgd_eou_max, seed=args.seed))
+    raw_samples.extend(extract_sgd_multiwoz_samples(args.multiwoz_dir, source_prefix="multiwoz", max_eou=args.multiwoz_eou_max, seed=args.seed))
     raw_samples.extend(extract_kdconv_samples(args.kdconv_dir, max_eou=args.kdconv_eou_max, seed=args.seed))
     raw_samples.extend(extract_ramc_samples(args.ramc_txt_dir, max_bc=args.ramc_bc_max, max_eou=args.ramc_eou_max, seed=args.seed))
     raw_samples.extend(extract_crosswoz_samples(args.crosswoz_zip, max_eou=args.crosswoz_eou_max, seed=args.seed))

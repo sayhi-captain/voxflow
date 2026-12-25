@@ -58,6 +58,7 @@ class TrainConfig:
     bc_punct_drop_prob: float = 0.30
     context_drop_prob: float = 0.35
     label_smoothing: float = 0.03
+    calibration_mode: str = "temperature"
     grad_clip: float = 1.0
     seed: int = 42
 
@@ -179,6 +180,72 @@ def calibrate_lang_thresholds(
     return result
 
 
+def _sigmoid_scalar(x: float) -> float:
+    clamped = max(-60.0, min(60.0, float(x)))
+    return 1.0 / (1.0 + math.exp(-clamped))
+
+
+def compute_binary_nll(logits: Sequence[float], labels: Sequence[int], temperature: float = 1.0) -> float:
+    if not logits:
+        return 0.0
+    t = max(1e-3, float(temperature))
+    total = 0.0
+    for z, y in zip(logits, labels):
+        s = float(z) / t
+        loss = (s + math.log1p(math.exp(-s))) if s >= 0.0 else math.log1p(math.exp(s))
+        total += loss - float(y) * s
+    return total / len(logits)
+
+
+def compute_binary_ece(probs: Sequence[float], labels: Sequence[int], n_bins: int = 10) -> float:
+    if not probs:
+        return 0.0
+    bin_sums = [0.0] * n_bins
+    bin_pos = [0.0] * n_bins
+    bin_cnt = [0] * n_bins
+    for p, y in zip(probs, labels):
+        idx = min(n_bins - 1, max(0, int(float(p) * n_bins)))
+        bin_sums[idx] += float(p)
+        bin_pos[idx] += float(y)
+        bin_cnt[idx] += 1
+    n = len(probs)
+    ece = 0.0
+    for i in range(n_bins):
+        if bin_cnt[i] > 0:
+            ece += (bin_cnt[i] / n) * abs((bin_pos[i] / bin_cnt[i]) - (bin_sums[i] / bin_cnt[i]))
+    return ece
+
+
+def fit_eou_temperature(
+    logits: Sequence[float],
+    labels: Sequence[int],
+    min_t: float = 0.25,
+    max_t: float = 4.0,
+) -> Tuple[float, float, float]:
+    """Fit a single validation NLL-minimizing temperature scalar T for calibrated probabilities."""
+    if len(logits) < 10 or len(set(labels)) < 2:
+        raw = compute_binary_nll(logits, labels, 1.0)
+        return 1.0, raw, raw
+    raw_nll = compute_binary_nll(logits, labels, 1.0)
+    best_t = 1.0
+    best_nll = raw_nll
+    lo_log, hi_log = math.log(min_t), math.log(max_t)
+    for i in range(76):
+        t = math.exp(lo_log + (hi_log - lo_log) * i / 75.0)
+        nll = compute_binary_nll(logits, labels, t)
+        if nll < best_nll:
+            best_nll = nll
+            best_t = t
+    span = max(0.05, best_t * 0.15)
+    for i in range(41):
+        t = max(min_t, min(max_t, best_t - span + (2.0 * span) * i / 40.0))
+        nll = compute_binary_nll(logits, labels, t)
+        if nll < best_nll:
+            best_nll = nll
+            best_t = t
+    return round(best_t, 4), round(raw_nll, 5), round(best_nll, 5)
+
+
 def build_dual_head_model(backbone_name: str, pooling: str = "mean", dropout: float = 0.1):
     """Instantiate the PyTorch dual-head encoder module (lazy-imports torch & transformers)."""
     import torch
@@ -188,7 +255,10 @@ def build_dual_head_model(backbone_name: str, pooling: str = "mean", dropout: fl
     class DualHeadSemanticModel(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.encoder = AutoModel.from_pretrained(backbone_name).float()
+            try:
+                self.encoder = AutoModel.from_pretrained(backbone_name, attn_implementation="eager").float()
+            except TypeError:
+                self.encoder = AutoModel.from_pretrained(backbone_name).float()
             hidden = int(self.encoder.config.hidden_size)
             self.pooling = pooling
             self.dropout = nn.Dropout(dropout)
@@ -258,6 +328,88 @@ def _compute_batch_loss(
     return total_loss
 
 
+def _encode_hf_ids(tokenizer: Any, text: str, add_special_tokens: bool) -> List[int]:
+    try:
+        return list(tokenizer.encode(text, add_special_tokens=add_special_tokens, truncation=False))
+    except TypeError:
+        return list(tokenizer.encode(text, add_special_tokens=add_special_tokens))
+
+
+def _hf_special_affixes(tokenizer: Any) -> Tuple[List[int], List[int]]:
+    empty_with = _encode_hf_ids(tokenizer, "", add_special_tokens=True)
+    empty_raw = _encode_hf_ids(tokenizer, "", add_special_tokens=False)
+    if len(empty_raw) == 0:
+        if len(empty_with) >= 2:
+            return [empty_with[0]], [empty_with[-1]]
+        if len(empty_with) == 1:
+            return [empty_with[0]], []
+    return [], []
+
+
+def encode_pair_with_budget(
+    tokenizer: Any,
+    agent_text: str,
+    user_text: str,
+    max_length: int,
+) -> List[int]:
+    """Encode `agent [SEP] user` within `max_length`, preserving user tokens by
+    trimming `agent_text` from its start (matching serve-time truncation)."""
+    if max_length <= 0:
+        return []
+    pair = f"{agent_text} [SEP] {user_text}" if agent_text else user_text
+    full_ids = _encode_hf_ids(tokenizer, pair, add_special_tokens=True)
+    if len(full_ids) < max_length:
+        return full_ids
+
+    prefix, suffix = _hf_special_affixes(tokenizer)
+    body_budget = max(1, max_length - len(prefix) - len(suffix))
+    if not agent_text:
+        user_ids = _encode_hf_ids(tokenizer, user_text, add_special_tokens=False)
+        return prefix + user_ids[-body_budget:] + suffix
+
+    sep_user_ids = _encode_hf_ids(tokenizer, f" [SEP] {user_text}", add_special_tokens=False)
+    if len(sep_user_ids) >= body_budget:
+        user_ids = _encode_hf_ids(tokenizer, user_text, add_special_tokens=False)
+        return prefix + user_ids[-body_budget:] + suffix
+
+    agent_budget = body_budget - len(sep_user_ids)
+    agent_ids = _encode_hf_ids(tokenizer, agent_text, add_special_tokens=False)
+    kept_agent = agent_ids[-agent_budget:] if agent_budget > 0 else []
+    return prefix + kept_agent + sep_user_ids + suffix
+
+
+def _prepare_pair_fields(
+    sample: SemanticSample,
+    agent_text: str,
+    drop_punct: bool = False,
+) -> Tuple[str, str]:
+    if sample.task == "eou":
+        return normalize_eou_text(agent_text)[-200:], normalize_eou_text(sample.user_text)
+    raw = (sample.user_text or "").strip()
+    if drop_punct:
+        stripped = _BC_PUNCT_RE.sub("", raw).strip()
+        if stripped:
+            raw = stripped
+    return (agent_text or "").strip()[-120:], raw
+
+
+def _pad_id_batch(id_lists: Sequence[List[int]], pad_id: int) -> Dict[str, Any]:
+    import torch
+
+    max_len = max((len(ids) for ids in id_lists), default=1)
+    padded: List[List[int]] = []
+    masks: List[List[int]] = []
+    for ids in id_lists:
+        n = len(ids)
+        pad_n = max_len - n
+        padded.append(ids + [pad_id] * pad_n)
+        masks.append([1] * n + [0] * pad_n)
+    return {
+        "input_ids": torch.tensor(padded, dtype=torch.long),
+        "attention_mask": torch.tensor(masks, dtype=torch.long),
+    }
+
+
 def _evaluate_split(
     model: Any,
     tokenizer: Any,
@@ -268,6 +420,8 @@ def _evaluate_split(
     import torch
 
     model.eval()
+    pad_id = int(tokenizer.pad_token_id) if tokenizer.pad_token_id is not None else 0
+    eou_raw_logits: List[float] = []
     eou_probs: List[float] = []
     eou_labels: List[int] = []
     eou_langs: List[str] = []
@@ -277,32 +431,28 @@ def _evaluate_split(
     with torch.no_grad():
         for start in range(0, len(samples), cfg.eval_batch_size):
             batch = samples[start : start + cfg.eval_batch_size]
-            texts = [
-                format_eou_input(s.agent_text, s.user_text)
-                if s.task == "eou"
-                else format_bc_input(s.agent_text, s.user_text, drop_punct=False)
-                for s in batch
-            ]
-            enc = tokenizer(
-                texts,
-                padding=True,
-                truncation=True,
-                max_length=cfg.eou_max_len,
-                return_tensors="pt",
-            )
+            id_lists: List[List[int]] = []
+            for s in batch:
+                a, u = _prepare_pair_fields(s, s.agent_text, drop_punct=False)
+                max_len = cfg.eou_max_len if s.task == "eou" else cfg.bc_max_len
+                id_lists.append(encode_pair_with_budget(tokenizer, a, u, max_len))
+            enc = _pad_id_batch(id_lists, pad_id)
             eou_logits, bc_logits = model(
                 enc["input_ids"].to(device),
                 enc["attention_mask"].to(device),
             )
+            el = eou_logits.squeeze(-1).cpu().tolist()
             ep = torch.sigmoid(eou_logits.squeeze(-1)).cpu().tolist()
             bp = torch.sigmoid(bc_logits.squeeze(-1)).cpu().tolist()
             if isinstance(ep, float):
+                el = [el]
                 ep = [ep]
                 bp = [bp]
-            for s, p_eou, p_bc in zip(batch, ep, bp):
+            for s, z_eou, p_eou, p_bc in zip(batch, el, ep, bp):
                 if s.label is None:
                     continue
                 if s.task == "eou":
+                    eou_raw_logits.append(float(z_eou))
                     eou_probs.append(float(p_eou))
                     eou_labels.append(int(s.label))
                     eou_langs.append(s.lang)
@@ -310,14 +460,29 @@ def _evaluate_split(
                     bc_probs.append(float(p_bc))
                     bc_labels.append(int(s.label))
 
+    eou_temp, raw_nll, cal_nll = fit_eou_temperature(eou_raw_logits, eou_labels)
+    cal_eou_probs = [_sigmoid_scalar(z / eou_temp) for z in eou_raw_logits]
+    raw_ece = compute_binary_ece(eou_probs, eou_labels)
+    cal_ece = compute_binary_ece(cal_eou_probs, eou_labels)
+
     eou_f1, eou_acc, eou_hold_rec = _f1_at_threshold(eou_probs, eou_labels, 0.5)
     bc_f1, bc_acc, bc_int_rec = _f1_at_threshold(bc_probs, bc_labels, 0.5)
-    lang_cal = calibrate_lang_thresholds(eou_probs, eou_labels, eou_langs)
+    if cfg.calibration_mode == "temperature":
+        lang_cal = calibrate_lang_thresholds(cal_eou_probs, eou_labels, eou_langs, grid_steps=1, min_thresh=0.5, max_thresh=0.5)
+        for entry in lang_cal.values():
+            entry["temperature"] = eou_temp
+    else:
+        lang_cal = calibrate_lang_thresholds(eou_probs, eou_labels, eou_langs)
     metrics = {
         "eou_n": len(eou_labels),
         "eou_acc": round(eou_acc, 4),
         "eou_f1": round(eou_f1, 4),
         "eou_hold_recall": round(eou_hold_rec, 4),
+        "eou_temperature": eou_temp,
+        "eou_nll_raw": raw_nll,
+        "eou_nll_cal": cal_nll,
+        "eou_ece_raw": round(raw_ece, 4),
+        "eou_ece_cal": round(cal_ece, 4),
         "bc_n": len(bc_labels),
         "bc_acc": round(bc_acc, 4),
         "bc_f1": round(bc_f1, 4),
@@ -330,8 +495,10 @@ def _evaluate_split(
 def _make_collate_fn(tokenizer: Any, cfg: TrainConfig, rng: random.Random, is_train: bool):
     import torch
 
+    pad_id = int(tokenizer.pad_token_id) if tokenizer.pad_token_id is not None else 0
+
     def collate(batch: Sequence[SemanticSample]) -> Dict[str, Any]:
-        texts: List[str] = []
+        id_lists: List[List[int]] = []
         task_ids: List[int] = []
         labels: List[float] = []
         soft_probs: List[float] = []
@@ -348,11 +515,13 @@ def _make_collate_fn(tokenizer: Any, cfg: TrainConfig, rng: random.Random, is_tr
             )
             agent_text = "" if drop_ctx else s.agent_text
             if s.task == "eou":
-                texts.append(format_eou_input(agent_text, s.user_text))
+                a, u = _prepare_pair_fields(s, agent_text, drop_punct=False)
+                id_lists.append(encode_pair_with_budget(tokenizer, a, u, cfg.eou_max_len))
                 task_ids.append(0)
             else:
                 drop = is_train and (rng.random() < cfg.bc_punct_drop_prob)
-                texts.append(format_bc_input(agent_text, s.user_text, drop_punct=drop))
+                a, u = _prepare_pair_fields(s, agent_text, drop_punct=drop)
+                id_lists.append(encode_pair_with_budget(tokenizer, a, u, cfg.bc_max_len))
                 task_ids.append(1)
             labels.append(float(s.label if s.label is not None else 0))
             if s.soft_prob is not None:
@@ -362,13 +531,7 @@ def _make_collate_fn(tokenizer: Any, cfg: TrainConfig, rng: random.Random, is_tr
                 soft_probs.append(0.5)
                 has_soft.append(False)
 
-        enc = tokenizer(
-            texts,
-            padding=True,
-            truncation=True,
-            max_length=cfg.eou_max_len,
-            return_tensors="pt",
-        )
+        enc = _pad_id_batch(id_lists, pad_id)
         return {
             "input_ids": enc["input_ids"],
             "attention_mask": enc["attention_mask"],
@@ -464,8 +627,11 @@ def train(data_path: str, out_dir: str, cfg: TrainConfig, device_str: str = "aut
             best_langs = lang_cal
             torch.save(model.state_dict(), os.path.join(out_dir, "model_state.pt"))
             tokenizer.save_pretrained(out_dir)
+            export_cfg = asdict(cfg)
+            if cfg.calibration_mode == "temperature":
+                export_cfg["eou_temperature"] = val_metrics.get("eou_temperature", 1.0)
             with open(os.path.join(out_dir, "dual_head_config.json"), "w", encoding="utf-8") as f:
-                json.dump(asdict(cfg), f, indent=2, ensure_ascii=False)
+                json.dump(export_cfg, f, indent=2, ensure_ascii=False)
             with open(os.path.join(out_dir, "languages.json"), "w", encoding="utf-8") as f:
                 json.dump(best_langs, f, indent=2, ensure_ascii=False)
 
@@ -490,6 +656,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--bc-punct-drop-prob", type=float, default=TrainConfig.bc_punct_drop_prob)
     ap.add_argument("--context-drop-prob", type=float, default=TrainConfig.context_drop_prob)
     ap.add_argument("--label-smoothing", type=float, default=TrainConfig.label_smoothing)
+    ap.add_argument("--calibration-mode", choices=("temperature", "threshold"), default=TrainConfig.calibration_mode)
     ap.add_argument("--device", default="auto", help="Target device: auto, cuda, mps, or cpu")
     ap.add_argument("--seed", type=int, default=TrainConfig.seed)
     args = ap.parse_args(argv)
@@ -506,6 +673,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         bc_punct_drop_prob=args.bc_punct_drop_prob,
         context_drop_prob=args.context_drop_prob,
         label_smoothing=args.label_smoothing,
+        calibration_mode=args.calibration_mode,
         seed=args.seed,
     )
     summary = train(args.data, args.out_dir, cfg, device_str=args.device)

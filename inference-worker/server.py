@@ -110,19 +110,31 @@ class PredictResult:
     audio_infer_ms: int = 0
     text_infer_ms: int = 0
     lock_wait_ms: float = 0.0
+    batch_size: int = 1
 
 
 _LOCK_WAIT_TLS = threading.local()
+_BATCH_SIZE_TLS = threading.local()
 
 
-@contextlib.contextmanager
-def _timed_lock(lock: threading.Lock):
-    t0 = time.monotonic()
-    lock.acquire()
-    waited_ms = (time.monotonic() - t0) * 1000.0
+def _record_lock_wait_ms(waited_ms: float) -> None:
     acc = getattr(_LOCK_WAIT_TLS, "acc", None)
     if acc is not None:
         acc.append(waited_ms)
+
+
+def _record_batch_size(batch_size: int) -> None:
+    if batch_size > 1:
+        prev = getattr(_BATCH_SIZE_TLS, "size", 1)
+        if batch_size > prev:
+            _BATCH_SIZE_TLS.size = batch_size
+
+
+@contextlib.contextmanager
+def _timed_lock(lock: Any):
+    t0 = time.monotonic()
+    lock.acquire()
+    _record_lock_wait_ms((time.monotonic() - t0) * 1000.0)
     try:
         yield
     finally:
@@ -269,6 +281,21 @@ def _mel_filterbank_whisper(np: Any, sr: int = 16000, n_fft: int = 400, n_mels: 
     return weights.astype(np.float32)
 
 
+try:
+    from scipy.fft import rfft as _SCIPY_RFFT  # type: ignore
+except Exception:
+    _SCIPY_RFFT = None
+
+
+def _rfft_mag_sq(np: Any, windowed_frames: Any) -> Any:
+    """Compute power spectrum |rfft|^2 as float32, preferring float32 scipy.fft when available."""
+    if _SCIPY_RFFT is not None:
+        spec = _SCIPY_RFFT(windowed_frames, axis=1, overwrite_x=False)
+        return (spec.real * spec.real + spec.imag * spec.imag).astype(np.float32, copy=False)
+    spec = np.fft.rfft(windowed_frames, axis=1)
+    return (spec.real * spec.real + spec.imag * spec.imag).astype(np.float32)
+
+
 def _whisper_log_mel(
     np: Any,
     audio: Any,
@@ -276,35 +303,79 @@ def _whisper_log_mel(
     target_frames: int = 800,
     window: Any = None,
 ) -> Any:
-    """Compute Whisper-compatible [1, 80, target_frames] log-Mel spectrogram in pure NumPy."""
+    """Compute Whisper-compatible [1, 80, target_frames] log-Mel spectrogram.
+
+    Skips STFT and Mel projection on leading zero-padded frames while preserving
+    exact numerical equivalence with the full 8-second window.
+    """
     n_fft = 400
     hop = 160
-    max_len = target_frames * hop
-    if audio.size >= max_len:
-        wav = audio[-max_len:]
-    else:
-        wav = np.pad(audio, (max_len - audio.size, 0), mode="constant")
-
     pad = n_fft // 2
-    wav = np.pad(wav, (pad, pad), mode="reflect")
+    max_len = target_frames * hop
     if window is None:
         window = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n_fft, dtype=np.float32) / n_fft)).astype(np.float32)
-    n_frames = 1 + (wav.size - n_fft) // hop
-    strides = (wav.strides[0] * hop, wav.strides[0])
-    frames = np.lib.stride_tricks.as_strided(wav, shape=(n_frames, n_fft), strides=strides)
-    spec = np.fft.rfft(frames * window[None, :], axis=1)
-    mag_sq = (spec.real ** 2 + spec.imag ** 2).astype(np.float32)[:-1].T
 
-    mel_spec = mel_filters @ mag_sq
-    log_spec = np.log10(np.maximum(mel_spec, 1e-10))
-    log_spec = np.maximum(log_spec, log_spec.max() - 8.0)
-    log_spec = (log_spec + 4.0) / 4.0
+    if audio.size == 0:
+        val = np.float32((-10.0 + 4.0) / 4.0)
+        return np.full((1, mel_filters.shape[0], target_frames), val, dtype=np.float32)
 
-    if log_spec.shape[1] >= target_frames:
-        log_spec = log_spec[:, -target_frames:]
+    if audio.size >= max_len:
+        wav = audio[-max_len:]
+        wav_pad = np.pad(wav, (pad, pad), mode="reflect")
+        strides = (wav_pad.strides[0] * hop, wav_pad.strides[0])
+        frames = np.lib.stride_tricks.as_strided(wav_pad, shape=(target_frames, n_fft), strides=strides)
+        mag_sq = _rfft_mag_sq(np, frames * window[None, :]).T
+        mel_spec = mel_filters @ mag_sq
+        log_spec = np.log10(np.maximum(mel_spec, np.float32(1e-10)))
+        log_spec = np.maximum(log_spec, log_spec.max() - np.float32(8.0))
+        log_spec = (log_spec + np.float32(4.0)) * np.float32(0.25)
+        return log_spec.astype(np.float32, copy=False)[None, :, :]
+
+    lead_zeros = max_len - audio.size
+    if lead_zeros <= pad:
+        wav = np.pad(audio, (lead_zeros, 0), mode="constant")
+        wav_pad = np.pad(wav, (pad, pad), mode="reflect")
+        strides = (wav_pad.strides[0] * hop, wav_pad.strides[0])
+        frames = np.lib.stride_tricks.as_strided(wav_pad, shape=(target_frames, n_fft), strides=strides)
+        mag_sq = _rfft_mag_sq(np, frames * window[None, :]).T
+        mel_spec = mel_filters @ mag_sq
+        log_spec = np.log10(np.maximum(mel_spec, np.float32(1e-10)))
+        log_spec = np.maximum(log_spec, log_spec.max() - np.float32(8.0))
+        log_spec = (log_spec + np.float32(4.0)) * np.float32(0.25)
+        return log_spec.astype(np.float32, copy=False)[None, :, :]
+
+    first_active = max(0, (pad + lead_zeros - n_fft) // hop + 1)
+    max_first_for_reflect = max(0, (max_len - pad - 1) // hop)
+    if first_active > max_first_for_reflect:
+        first_active = max_first_for_reflect
+
+    n_active = target_frames - first_active
+    start_in_padded = first_active * hop
+    tail_start_unpadded = start_in_padded - pad
+    if tail_start_unpadded < 0:
+        unpadded_tail = np.pad(audio, (lead_zeros, 0), mode="constant")
+        wav_tail = np.pad(unpadded_tail, (pad, pad), mode="reflect")[start_in_padded:]
     else:
-        log_spec = np.pad(log_spec, ((0, 0), (target_frames - log_spec.shape[1], 0)), mode="constant")
-    return log_spec.astype(np.float32)[None, :, :]
+        zeros_before_audio = max(0, lead_zeros - tail_start_unpadded)
+        audio_offset = max(0, tail_start_unpadded - lead_zeros)
+        unpadded_tail = np.pad(audio[audio_offset:], (zeros_before_audio, 0), mode="constant")
+        wav_tail = np.pad(unpadded_tail, (0, pad), mode="reflect")
+
+    strides = (wav_tail.strides[0] * hop, wav_tail.strides[0])
+    frames = np.lib.stride_tricks.as_strided(wav_tail, shape=(n_active, n_fft), strides=strides)
+    mag_sq = _rfft_mag_sq(np, frames * window[None, :]).T
+    mel_spec = mel_filters @ mag_sq
+    active_log = np.log10(np.maximum(mel_spec, np.float32(1e-10)))
+    global_max = float(active_log.max())
+    floor = np.float32(global_max - 8.0)
+    active_log = (np.maximum(active_log, floor) + np.float32(4.0)) * np.float32(0.25)
+    silent_val = np.float32((max(-10.0, global_max - 8.0) + 4.0) * 0.25)
+
+    out = np.empty((1, mel_filters.shape[0], target_frames), dtype=np.float32)
+    if first_active > 0:
+        out[0, :, :first_active] = silent_val
+    out[0, :, first_active:] = active_log
+    return out
 
 
 def _detect_cpu_cores() -> int:
@@ -366,16 +437,117 @@ def _make_ort_session_options(
     env_var: str,
     parallel_models: int = 1,
     workers: int = 1,
+    default_arena: bool = False,
+    arena_env_var: str = "",
 ) -> Any:
     """Create bounded-memory ONNX Runtime SessionOptions for CPU inference."""
     sess_opts = ort.SessionOptions()
     sess_opts.intra_op_num_threads = _resolve_threads(env_var, parallel_models=parallel_models, workers=workers)
     sess_opts.inter_op_num_threads = 1
-    # Disable CPU memory arena by default to avoid unbounded arena hoarding across
-    # variable-length inputs; benchmarked with equal or lower latency on CPU.
-    arena_raw = os.environ.get("INFER_ORT_CPU_MEM_ARENA", "0").strip().lower()
-    sess_opts.enable_cpu_mem_arena = arena_raw in ("1", "true", "yes", "on")
+    if hasattr(ort, "GraphOptimizationLevel"):
+        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    raw = os.environ.get(arena_env_var, "").strip().lower() if arena_env_var else ""
+    if not raw:
+        raw = os.environ.get("INFER_ORT_CPU_MEM_ARENA", "").strip().lower()
+    if raw:
+        sess_opts.enable_cpu_mem_arena = raw in ("1", "true", "yes", "on")
+    else:
+        sess_opts.enable_cpu_mem_arena = default_arena
     return sess_opts
+
+
+def _parse_positive_int_env(name: str, default: int, max_val: int = 64) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        if val > 0:
+            return min(max_val, val)
+    except ValueError:
+        pass
+    return default
+
+
+class _BatchItem:
+    __slots__ = ("tensor", "event", "enqueued_at", "result", "error", "batch_size", "wait_ms")
+
+    def __init__(self, tensor: Any, enqueued_at: float) -> None:
+        self.tensor = tensor
+        self.event = threading.Event()
+        self.enqueued_at = enqueued_at
+        self.result: float = 0.0
+        self.error: Optional[BaseException] = None
+        self.batch_size: int = 1
+        self.wait_ms: float = 0.0
+
+
+class _IdleImmediateBatcher:
+    """Zero-wait-when-idle dynamic micro-batcher for fixed-shape ONNX sessions.
+
+    When the session is idle, the arriving thread executes immediately with
+    batch_size=1 (0 ms artificial coalescing delay). While an execution is
+    in-flight, concurrent arrivals queue up and are drained together into a
+    single batched ORT call (up to max_batch) as soon as the active call finishes.
+    """
+
+    def __init__(self, run_batch_fn: Any, np_mod: Any, max_batch: int = 8) -> None:
+        self._run_batch = run_batch_fn
+        self._np = np_mod
+        self._max_batch = max(1, int(max_batch))
+        self._mu = threading.Lock()
+        self._running = False
+        self._pending: List[_BatchItem] = []
+
+    def submit(self, tensor: Any) -> Tuple[float, int, float]:
+        now = time.monotonic()
+        item = _BatchItem(tensor, now)
+        with self._mu:
+            if not self._running:
+                self._running = True
+                batch = [item]
+            else:
+                self._pending.append(item)
+                batch = []
+
+        if not batch:
+            item.event.wait()
+            if item.error is not None:
+                raise item.error
+            return item.result, item.batch_size, item.wait_ms
+
+        self._drain_loop(batch)
+        if item.error is not None:
+            raise item.error
+        return item.result, item.batch_size, item.wait_ms
+
+    def _drain_loop(self, initial_batch: List[_BatchItem]) -> None:
+        batch = initial_batch
+        while batch:
+            run_start = time.monotonic()
+            bsz = len(batch)
+            try:
+                stacked = batch[0].tensor if bsz == 1 else self._np.concatenate([it.tensor for it in batch], axis=0)
+                outs = self._run_batch(stacked)
+                flat = self._np.reshape(outs, (-1,))
+                for idx, it in enumerate(batch):
+                    it.result = float(flat[idx])
+                    it.batch_size = bsz
+                    it.wait_ms = max(0.0, (run_start - it.enqueued_at) * 1000.0)
+                    it.event.set()
+            except BaseException as exc:
+                for it in batch:
+                    it.error = exc
+                    it.batch_size = bsz
+                    it.wait_ms = max(0.0, (run_start - it.enqueued_at) * 1000.0)
+                    it.event.set()
+            with self._mu:
+                if self._pending:
+                    batch = self._pending[: self._max_batch]
+                    del self._pending[: self._max_batch]
+                else:
+                    self._running = False
+                    batch = []
 
 
 class SmartTurnONNXPredictor(BasePredictor):
@@ -394,9 +566,15 @@ class SmartTurnONNXPredictor(BasePredictor):
         import onnxruntime as ort  # type: ignore
 
         self._np = np
-        self._lock = threading.Lock()
+        slots = _resolve_session_concurrency("SMART_TURN_CONCURRENCY", workers)
+        self._lock: Any = threading.BoundedSemaphore(slots) if slots > 1 else threading.Lock()
         sess_opts = _make_ort_session_options(
-            ort, "SMART_TURN_THREADS", parallel_models=parallel_models, workers=workers
+            ort,
+            "SMART_TURN_THREADS",
+            parallel_models=parallel_models * slots,
+            workers=workers,
+            default_arena=True,
+            arena_env_var="SMART_TURN_ORT_CPU_MEM_ARENA",
         )
         self._sess = ort.InferenceSession(model_path, sess_options=sess_opts, providers=["CPUExecutionProvider"])
         inp0 = self._sess.get_inputs()[0]
@@ -408,6 +586,13 @@ class SmartTurnONNXPredictor(BasePredictor):
         self._hann_window = (
             (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(400, dtype=np.float32) / 400)).astype(np.float32)
             if self._is_mel
+            else None
+        )
+        batch_dim_dynamic = not isinstance(self._input_shape[0], int) or self._input_shape[0] != 1
+        max_batch = _parse_positive_int_env("SMART_TURN_BATCH_MAX", 1, max_val=32)
+        self._batcher: Optional[_IdleImmediateBatcher] = (
+            _IdleImmediateBatcher(self._run_session_batch, np, max_batch=max_batch)
+            if (batch_dim_dynamic and max_batch > 1)
             else None
         )
 
@@ -425,6 +610,10 @@ class SmartTurnONNXPredictor(BasePredictor):
             self.predict(b"\x00" * (16000 * 2), "", "", "en-US")
         except Exception:
             pass
+
+    def _run_session_batch(self, batch_tensor: Any) -> Any:
+        with self._lock:
+            return self._sess.run(None, {self._input_name: batch_tensor})[0]
 
     def predict(
         self,
@@ -453,9 +642,14 @@ class SmartTurnONNXPredictor(BasePredictor):
             else:
                 arr = np.pad(arr, (max_len - arr.size, 0), mode="constant")
             inp = arr.reshape(1, -1)
-        with _timed_lock(self._lock):
-            outputs = self._sess.run(None, {self._input_name: inp})
-        raw = float(np.squeeze(outputs[0]))
+        if self._batcher is not None:
+            raw, bsz, wait_ms = self._batcher.submit(inp)
+            _record_lock_wait_ms(wait_ms)
+            _record_batch_size(bsz)
+        else:
+            with _timed_lock(self._lock):
+                outputs = self._sess.run(None, {self._input_name: inp})
+            raw = float(np.squeeze(outputs[0]))
         prob = _sigmoid(raw) if self._output_logits else max(0.0, min(1.0, raw))
         return prob, prob, 0.0
 
@@ -825,7 +1019,7 @@ class HybridEOUPredictor(BasePredictor):
         self._skip_high = _parse_prob_env("INFER_TEXT_EOU_SKIP_HIGH", 1.0) if skip_high is None else max(0.0, min(1.0, float(skip_high)))
         self._text_weight = _parse_prob_env("INFER_TEXT_EOU_WEIGHT", 0.45)
         self._veto_thresh = _parse_prob_env("INFER_TEXT_EOU_VETO_THRESH", default_veto_thresh)
-        self._pool = ThreadPoolExecutor(max_workers=4)
+        self._pool = ThreadPoolExecutor(max_workers=max(8, _detect_cpu_cores() * 2))
         self.version = f"{audio_pred.version}+{text_pred.version}"
         self.sha256 = audio_pred.sha256
         if getattr(text_pred, "languages", None):
@@ -843,13 +1037,19 @@ class HybridEOUPredictor(BasePredictor):
 
     def _run_audio_timed(
         self, pcm16: bytes, agent_text: str, user_text: str, language: str, asr_confidence: Optional[float]
-    ) -> Tuple[float, float, float, int, float]:
+    ) -> Tuple[float, float, float, int, float, int]:
         t0 = time.monotonic()
-        (eou_p, audio_p, text_p), wait_ms = _run_tracking_lock_wait(
-            lambda: self._audio.predict(pcm16, agent_text, user_text, language, asr_confidence)
-        )
+        prev_bsz = getattr(_BATCH_SIZE_TLS, "size", 1)
+        _BATCH_SIZE_TLS.size = 1
+        try:
+            (eou_p, audio_p, text_p), wait_ms = _run_tracking_lock_wait(
+                lambda: self._audio.predict(pcm16, agent_text, user_text, language, asr_confidence)
+            )
+            bsz = getattr(_BATCH_SIZE_TLS, "size", 1)
+        finally:
+            _BATCH_SIZE_TLS.size = prev_bsz
         audio_ms = max(0, int((time.monotonic() - t0) * 1000 - wait_ms))
-        return eou_p, audio_p, text_p, audio_ms, wait_ms
+        return eou_p, audio_p, text_p, audio_ms, wait_ms, bsz
 
     def _run_text_timed(self, agent_text: str, user_text: str, language: str) -> Tuple[float, int, float]:
         t0 = time.monotonic()
@@ -871,17 +1071,17 @@ class HybridEOUPredictor(BasePredictor):
         text_supported = self._text.supports_language(language) if hasattr(self._text, "supports_language") else True
         skip_text = (not has_text) or (not text_supported) or (text_unfinalized and not self._text_on_partial)
         if skip_text:
-            eou_p, audio_p, text_p, audio_ms, wait_ms = self._run_audio_timed(
+            eou_p, audio_p, text_p, audio_ms, wait_ms, bsz = self._run_audio_timed(
                 pcm16, agent_text, user_text, language, asr_confidence
             )
             if text_unfinalized and not self._text_on_partial:
-                return PredictResult(audio_p, audio_p, 0.0, audio_infer_ms=audio_ms, lock_wait_ms=wait_ms)
-            return PredictResult(eou_p, audio_p, text_p, audio_infer_ms=audio_ms, lock_wait_ms=wait_ms)
+                return PredictResult(audio_p, audio_p, 0.0, audio_infer_ms=audio_ms, lock_wait_ms=wait_ms, batch_size=bsz)
+            return PredictResult(eou_p, audio_p, text_p, audio_infer_ms=audio_ms, lock_wait_ms=wait_ms, batch_size=bsz)
 
         # Confidence short-circuit gating: run lightweight acoustic Smart Turn first
         # and skip the 0.5B Text EOU model when audio_prob is outside the gray zone.
         if self._gating_enabled():
-            _, audio_prob, _, audio_ms, audio_wait_ms = self._run_audio_timed(
+            _, audio_prob, _, audio_ms, audio_wait_ms, bsz = self._run_audio_timed(
                 pcm16, agent_text, user_text, language, asr_confidence
             )
             if self._should_short_circuit(audio_prob, user_text):
@@ -891,13 +1091,14 @@ class HybridEOUPredictor(BasePredictor):
                     text_prob=0.0,
                     audio_infer_ms=audio_ms,
                     lock_wait_ms=audio_wait_ms,
+                    batch_size=bsz,
                 )
             try:
                 text_prob, text_ms, text_wait_ms = self._run_text_timed(agent_text, user_text, language)
             except Exception as exc:
                 sys.stderr.write(f"[infer-worker] text_eou error (degrading to audio-only): {exc}\n")
                 return PredictResult(
-                    audio_prob, audio_prob, 0.0, audio_infer_ms=audio_ms, lock_wait_ms=audio_wait_ms
+                    audio_prob, audio_prob, 0.0, audio_infer_ms=audio_ms, lock_wait_ms=audio_wait_ms, batch_size=bsz
                 )
             eou_prob = fuse_eou_probs(
                 audio_prob,
@@ -919,18 +1120,19 @@ class HybridEOUPredictor(BasePredictor):
                 audio_infer_ms=audio_ms,
                 text_infer_ms=text_ms,
                 lock_wait_ms=audio_wait_ms + text_wait_ms,
+                batch_size=bsz,
             )
 
         fut_audio = self._pool.submit(self._run_audio_timed, pcm16, agent_text, user_text, language, asr_confidence)
         fut_text = self._pool.submit(self._run_text_timed, agent_text, user_text, language)
 
-        _, audio_prob, _, audio_ms, audio_wait_ms = fut_audio.result()
+        _, audio_prob, _, audio_ms, audio_wait_ms, bsz = fut_audio.result()
         try:
             text_prob, text_ms, text_wait_ms = fut_text.result()
         except Exception as exc:
             sys.stderr.write(f"[infer-worker] text_eou error (degrading to audio-only): {exc}\n")
             return PredictResult(
-                audio_prob, audio_prob, 0.0, audio_infer_ms=audio_ms, lock_wait_ms=audio_wait_ms
+                audio_prob, audio_prob, 0.0, audio_infer_ms=audio_ms, lock_wait_ms=audio_wait_ms, batch_size=bsz
             )
         eou_prob = fuse_eou_probs(
             audio_prob,
@@ -952,6 +1154,7 @@ class HybridEOUPredictor(BasePredictor):
             audio_infer_ms=audio_ms,
             text_infer_ms=text_ms,
             lock_wait_ms=max(audio_wait_ms, text_wait_ms),
+            batch_size=bsz,
         )
 
     def predict(
@@ -1159,6 +1362,8 @@ class ONNXBackchannelClassifier(BaseBackchannelClassifier):
         if not os.path.isfile(tok_path):
             raise RuntimeError(f"tokenizer.json not found in BACKCHANNEL_MODEL_DIR: {model_dir!r}")
         tok = Tokenizer.from_file(tok_path)
+        if hasattr(tok, "no_truncation"):
+            tok.no_truncation()
         self._tokenizer = tok.compile() if hasattr(tok, "compile") else tok
         sess_opts = _make_ort_session_options(
             ort, "BACKCHANNEL_THREADS", parallel_models=parallel_models, workers=workers
@@ -1190,9 +1395,8 @@ class ONNXBackchannelClassifier(BaseBackchannelClassifier):
         if units >= 5 or speech_ms >= 1400:
             return False, 0.92, "interruption"
         np = self._np
-        pair = f"{agent_text[-120:]} [SEP] {raw}" if agent_text else raw
-        enc = self._tokenizer.encode(pair)
-        ids = enc.ids[:128]
+        a = (agent_text or "").strip()[-120:]
+        ids = _encode_pair_token_ids(self._tokenizer, a, raw, max_tokens=128)
         if not ids:
             return self._fallback.classify(text, speech_ms, acoustic_features, language, agent_text)
         input_ids = np.array([ids], dtype=np.int64)
@@ -1236,6 +1440,60 @@ def _resolve_dual_output_indices(output_names: List[str]) -> Tuple[int, int]:
     return eou_idx, bc_idx
 
 
+def _encode_ids(tokenizer: Any, text: str, add_special_tokens: bool = True) -> List[int]:
+    if not add_special_tokens:
+        try:
+            return list(tokenizer.encode(text, add_special_tokens=False).ids)
+        except TypeError:
+            pass
+    return list(tokenizer.encode(text).ids)
+
+
+def _special_token_affixes(tokenizer: Any) -> Tuple[List[int], List[int]]:
+    empty_with = _encode_ids(tokenizer, "", add_special_tokens=True)
+    empty_raw = _encode_ids(tokenizer, "", add_special_tokens=False)
+    if len(empty_raw) == 0:
+        if len(empty_with) >= 2:
+            return [empty_with[0]], [empty_with[-1]]
+        if len(empty_with) == 1:
+            return [empty_with[0]], []
+    return [], []
+
+
+def _encode_pair_token_ids(
+    tokenizer: Any,
+    agent_text: str,
+    user_text: str,
+    max_tokens: int,
+) -> List[int]:
+    """Encode `agent [SEP] user` within `max_tokens`, preserving user tokens by
+    trimming `agent_text` from its start (keeping the most recent agent tail)."""
+    if max_tokens <= 0:
+        return []
+    pair = f"{agent_text} [SEP] {user_text}" if agent_text else user_text
+    full_ids = _encode_ids(tokenizer, pair, add_special_tokens=True)
+    # Use strict `<` so tokenizers with a built-in max_length == max_tokens
+    # cannot silently right-truncate user_text and bypass budget trimming.
+    if len(full_ids) < max_tokens:
+        return full_ids
+
+    prefix, suffix = _special_token_affixes(tokenizer)
+    body_budget = max(1, max_tokens - len(prefix) - len(suffix))
+    if not agent_text:
+        user_ids = _encode_ids(tokenizer, user_text, add_special_tokens=False)
+        return prefix + user_ids[-body_budget:] + suffix
+
+    sep_user_ids = _encode_ids(tokenizer, f" [SEP] {user_text}", add_special_tokens=False)
+    if len(sep_user_ids) >= body_budget:
+        user_ids = _encode_ids(tokenizer, user_text, add_special_tokens=False)
+        return prefix + user_ids[-body_budget:] + suffix
+
+    agent_budget = body_budget - len(sep_user_ids)
+    agent_ids = _encode_ids(tokenizer, agent_text, add_special_tokens=False)
+    kept_agent = agent_ids[-agent_budget:] if agent_budget > 0 else []
+    return prefix + kept_agent + sep_user_ids + suffix
+
+
 class UnifiedSemanticONNXAdapter(BasePredictor, BaseBackchannelClassifier):
     """Phase 6 compact dual-head multilingual encoder serving both EOU and Backchannel.
 
@@ -1253,16 +1511,19 @@ class UnifiedSemanticONNXAdapter(BasePredictor, BaseBackchannelClassifier):
         from tokenizers import Tokenizer  # type: ignore
 
         self._np = np
-        self._lock = threading.Lock()
+        slots = _resolve_semantic_concurrency(workers)
+        self._lock: Any = threading.BoundedSemaphore(slots) if slots > 1 else threading.Lock()
         model_path = _find_onnx_model_file(model_dir, "UNIFIED_SEMANTIC_MODEL_DIR")
         tok_path = os.path.join(model_dir, "tokenizer.json")
         if not os.path.isfile(tok_path):
             raise RuntimeError(f"tokenizer.json not found in UNIFIED_SEMANTIC_MODEL_DIR: {model_dir!r}")
         tok = Tokenizer.from_file(tok_path)
+        if hasattr(tok, "no_truncation"):
+            tok.no_truncation()
         self._tokenizer = tok.compile() if hasattr(tok, "compile") else tok
 
         sess_opts = _make_ort_session_options(
-            ort, "UNIFIED_SEMANTIC_THREADS", parallel_models=parallel_models, workers=workers
+            ort, "UNIFIED_SEMANTIC_THREADS", parallel_models=parallel_models * slots, workers=workers
         )
         self._sess = ort.InferenceSession(model_path, sess_options=sess_opts, providers=["CPUExecutionProvider"])
         self._input_names = [inp.name for inp in self._sess.get_inputs()]
@@ -1296,12 +1557,10 @@ class UnifiedSemanticONNXAdapter(BasePredictor, BaseBackchannelClassifier):
             return True
         return raw.split("-")[0] in self._lang_thresholds
 
-    def _encode_feeds(self, text: str, max_tokens: int) -> Optional[Dict[str, Any]]:
-        np = self._np
-        enc = self._tokenizer.encode(text)
-        ids = enc.ids[:max_tokens]
+    def _ids_to_feeds(self, ids: List[int]) -> Optional[Dict[str, Any]]:
         if not ids:
             return None
+        np = self._np
         input_ids = np.array([ids], dtype=np.int64)
         feeds: Dict[str, Any] = {"input_ids": input_ids}
         if "attention_mask" in self._input_names:
@@ -1312,8 +1571,16 @@ class UnifiedSemanticONNXAdapter(BasePredictor, BaseBackchannelClassifier):
             feeds["position_ids"] = np.arange(len(ids), dtype=np.int64).reshape(1, -1)
         return feeds
 
-    def _run_dual(self, text: str, max_tokens: int) -> Optional[Tuple[Any, Any]]:
-        feeds = self._encode_feeds(text, max_tokens)
+    def _encode_feeds(self, text: str, max_tokens: int) -> Optional[Dict[str, Any]]:
+        ids = _encode_pair_token_ids(self._tokenizer, "", text, max_tokens)
+        return self._ids_to_feeds(ids)
+
+    def _encode_pair_feeds(self, agent_text: str, user_text: str, max_tokens: int) -> Optional[Dict[str, Any]]:
+        ids = _encode_pair_token_ids(self._tokenizer, agent_text, user_text, max_tokens)
+        return self._ids_to_feeds(ids)
+
+    def _run_dual(self, text: str, max_tokens: int, agent_text: str = "") -> Optional[Tuple[Any, Any]]:
+        feeds = self._encode_pair_feeds(agent_text, text, max_tokens) if agent_text else self._encode_feeds(text, max_tokens)
         if feeds is None:
             return None
         with _timed_lock(self._lock):
@@ -1325,8 +1592,7 @@ class UnifiedSemanticONNXAdapter(BasePredictor, BaseBackchannelClassifier):
         if not u:
             return 0.5
         a = _normalize_unified_eou_text(agent_text)[-200:]
-        pair = f"{a} [SEP] {u}" if a else u
-        dual = self._run_dual(pair, max_tokens=128)
+        dual = self._run_dual(u, max_tokens=128, agent_text=a)
         if dual is None:
             return 0.5
         prob = _logits_to_prob(self._np, dual[0])
@@ -1365,8 +1631,8 @@ class UnifiedSemanticONNXAdapter(BasePredictor, BaseBackchannelClassifier):
         units, _, _ = _measure_utterance_units(raw)
         if units >= 5 or speech_ms >= 1400:
             return False, 0.92, "interruption"
-        pair = f"{agent_text[-120:]} [SEP] {raw}" if agent_text else raw
-        dual = self._run_dual(pair, max_tokens=64)
+        a = (agent_text or "").strip()[-120:]
+        dual = self._run_dual(raw, max_tokens=64, agent_text=a)
         if dual is None:
             return fb_is_bc, fb_conf, fb_label
         bc_prob = _logits_to_prob(self._np, dual[1])
@@ -1451,19 +1717,63 @@ def build_backchannel_classifier(workers: int = 1) -> BaseBackchannelClassifier:
     return UniversalBackchannelClassifier()
 
 
+def _resolve_session_concurrency(env_var: str, workers: int) -> int:
+    """Concurrent ORT InferenceSession.run() slots inside one worker process.
+
+    Allows a single process to share one copy of model weights and tokenizers
+    across CPU cores instead of multiplying process memory linearly.
+    """
+    raw = os.environ.get(env_var, "").strip().lower()
+    if raw and raw != "auto":
+        try:
+            val = int(raw)
+            if val > 0:
+                return min(16, val)
+        except ValueError:
+            pass
+    if workers > 1:
+        return 1
+    return max(1, min(4, _detect_cpu_cores() // 2))
+
+
+def _resolve_semantic_concurrency(workers: int) -> int:
+    return _resolve_session_concurrency("UNIFIED_SEMANTIC_CONCURRENCY", workers)
+
+
+def _resolve_infer_role() -> str:
+    role = os.environ.get("INFER_ROLE", "all").strip().lower()
+    if role in ("eou", "bc", "all"):
+        return role
+    return "all"
+
+
 def build_worker_models(workers: int = 1) -> Tuple[BasePredictor, BaseBackchannelClassifier]:
-    """Build predictor and backchannel classifier, sharing one UnifiedSemanticONNXAdapter
-    session when UNIFIED_SEMANTIC_MODEL_DIR is active."""
+    """Build predictor and backchannel classifier, honoring INFER_ROLE (all|eou|bc)
+    and sharing one UnifiedSemanticONNXAdapter session when active."""
+    role = _resolve_infer_role()
     backend = os.environ.get("INFER_BACKEND", "heuristic").strip().lower()
     unified_dir = _discover_unified_model_dir(backend)
+
+    if role == "bc":
+        explicit_bc = os.environ.get("BACKCHANNEL_MODEL_DIR", "").strip()
+        if explicit_bc and not _is_disabled_env(explicit_bc) and os.path.isdir(explicit_bc):
+            return HeuristicPredictor(), ONNXBackchannelClassifier(explicit_bc, workers=workers)
+        if unified_dir:
+            return HeuristicPredictor(), UnifiedSemanticONNXAdapter(unified_dir, parallel_models=1, workers=workers)
+        return HeuristicPredictor(), build_backchannel_classifier(workers=workers)
+
     if unified_dir:
         audio_pred = _build_audio_predictor(backend, parallel_models=2, workers=workers)
         unified = UnifiedSemanticONNXAdapter(unified_dir, parallel_models=2, workers=workers)
         predictor: BasePredictor = HybridEOUPredictor(audio_pred, unified)  # type: ignore[arg-type]
+        if role == "eou":
+            return predictor, unified
         explicit_bc = os.environ.get("BACKCHANNEL_MODEL_DIR", "").strip()
         if explicit_bc and not _is_disabled_env(explicit_bc) and os.path.isdir(explicit_bc):
             return predictor, ONNXBackchannelClassifier(explicit_bc, workers=workers)
         return predictor, unified
+    if role == "eou":
+        return build_predictor(workers=workers), UniversalBackchannelClassifier()
     return build_predictor(workers=workers), build_backchannel_classifier(workers=workers)
 
 
@@ -1816,6 +2126,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         audio_infer_ms = 0
         text_infer_ms = 0
         lock_wait_ms = 0.0
+        batch_size = 1
+        prev_bsz = getattr(_BATCH_SIZE_TLS, "size", 1)
+        _BATCH_SIZE_TLS.size = 1
         try:
             if cached_audio_prob is not None and hasattr(self.state.predictor, "predict_with_cached_audio_detailed"):
                 res = self.state.predictor.predict_with_cached_audio_detailed(
@@ -1823,6 +2136,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 )
                 eou_prob, audio_prob, text_prob = res.eou_prob, res.audio_prob, res.text_prob
                 audio_infer_ms, text_infer_ms, lock_wait_ms = res.audio_infer_ms, res.text_infer_ms, res.lock_wait_ms
+                batch_size = res.batch_size
             elif cached_audio_prob is not None and hasattr(self.state.predictor, "predict_with_cached_audio"):
                 (eou_prob, audio_prob, text_prob), lock_wait_ms = _run_tracking_lock_wait(
                     lambda: self.state.predictor.predict_with_cached_audio(
@@ -1835,15 +2149,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 )
                 eou_prob, audio_prob, text_prob = res.eou_prob, res.audio_prob, res.text_prob
                 audio_infer_ms, text_infer_ms, lock_wait_ms = res.audio_infer_ms, res.text_infer_ms, res.lock_wait_ms
+                batch_size = res.batch_size
             else:
                 (eou_prob, audio_prob, text_prob), lock_wait_ms = _run_tracking_lock_wait(
                     lambda: self.state.predictor.predict(
                         pcm, agent_text, user_text, language, asr_confidence
                     )
                 )
+                batch_size = getattr(_BATCH_SIZE_TLS, "size", 1)
         except Exception as exc:
             self._send_json(500, {"error": f"inference failed: {exc}"}, endpoint=endpoint)
             return
+        finally:
+            _BATCH_SIZE_TLS.size = prev_bsz
         queue_wait_ms = (t_start - t_recv) * 1000.0 + lock_wait_ms
         queue_ms = int(queue_wait_ms)
         duration_ms = max(0.0, (time.monotonic() - t_start) * 1000.0 - lock_wait_ms)
@@ -1857,7 +2175,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "model_version": self.state.predictor.version,
             "infer_ms": infer_ms,
             "queue_ms": queue_ms,
-            "batch_size": 1,
+            "batch_size": batch_size,
         }
         if audio_infer_ms > 0:
             resp["audio_infer_ms"] = audio_infer_ms
@@ -1906,6 +2224,21 @@ def make_handler(state: WorkerState):
     return BoundHandler
 
 
+def _bind_http_server(tcp_addr: str, sock_path: str, handler_cls: Any, reuse_port: bool) -> Any:
+    if tcp_addr:
+        host, port_s = tcp_addr.rsplit(":", 1)
+        server_cls = ReusePortTCPHTTPServer if reuse_port else ThreadingTCPHTTPServer
+        return server_cls((host, int(port_s)), handler_cls)
+    parent = os.path.dirname(sock_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if os.path.exists(sock_path):
+        os.unlink(sock_path)
+    srv = ThreadingUnixHTTPServer(sock_path, handler_cls)
+    os.chmod(sock_path, _resolve_socket_mode())
+    return srv
+
+
 def _serve_single_process(
     tcp_addr: str,
     sock_path: str,
@@ -1917,30 +2250,28 @@ def _serve_single_process(
     state = WorkerState(predictor, bc_classifier)
     handler_cls = make_handler(state)
     tag = f"[infer-worker:{worker_id}]" if total_workers > 1 else "[infer-worker]"
+    role = _resolve_infer_role()
 
-    if tcp_addr:
-        host, port_s = tcp_addr.rsplit(":", 1)
-        server_cls = ReusePortTCPHTTPServer if reuse_port else ThreadingTCPHTTPServer
-        srv = server_cls((host, int(port_s)), handler_cls)
-        sys.stderr.write(
-            f"{tag} listening on tcp://{tcp_addr} backend={predictor.name} "
-            f"version={predictor.version} cpu_cores={state.cpu_cores} warmup_ms={state.warmup_ms}\n"
-        )
-    else:
-        parent = os.path.dirname(sock_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        if os.path.exists(sock_path):
-            os.unlink(sock_path)
-        srv = ThreadingUnixHTTPServer(sock_path, handler_cls)
-        os.chmod(sock_path, _resolve_socket_mode())
-        sys.stderr.write(
-            f"{tag} listening on unix://{sock_path} backend={predictor.name} "
-            f"version={predictor.version} cpu_cores={state.cpu_cores} warmup_ms={state.warmup_ms}\n"
-        )
+    srv = _bind_http_server(tcp_addr, sock_path, handler_cls, reuse_port)
+    endpoint_label = f"tcp://{tcp_addr}" if tcp_addr else f"unix://{sock_path}"
+    sys.stderr.write(
+        f"{tag} listening on {endpoint_label} role={role} backend={predictor.name} "
+        f"version={predictor.version} cpu_cores={state.cpu_cores} warmup_ms={state.warmup_ms}\n"
+    )
+
+    bc_srv: Optional[Any] = None
+    bc_tcp = os.environ.get("INFER_BC_TCP_ADDR", "").strip()
+    bc_sock = os.environ.get("INFER_BC_SOCKET", "").strip()
+    if (bc_tcp or bc_sock) and total_workers == 1:
+        bc_srv = _bind_http_server(bc_tcp, bc_sock, handler_cls, reuse_port)
+        bc_label = f"tcp://{bc_tcp}" if bc_tcp else f"unix://{bc_sock}"
+        sys.stderr.write(f"{tag} dedicated backchannel listener on {bc_label}\n")
+        threading.Thread(target=bc_srv.serve_forever, daemon=True).start()
 
     def shutdown_handler(_signum, _frame):
         threading.Thread(target=srv.shutdown, daemon=True).start()
+        if bc_srv is not None:
+            threading.Thread(target=bc_srv.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGINT, shutdown_handler)
     signal.signal(signal.SIGTERM, shutdown_handler)
@@ -1948,6 +2279,13 @@ def _serve_single_process(
         srv.serve_forever()
     finally:
         srv.server_close()
+        if bc_srv is not None:
+            bc_srv.server_close()
+            if not bc_tcp and bc_sock and os.path.exists(bc_sock):
+                try:
+                    os.unlink(bc_sock)
+                except OSError:
+                    pass
         if not tcp_addr and os.path.exists(sock_path):
             try:
                 os.unlink(sock_path)

@@ -151,6 +151,12 @@ def export_checkpoint(
     )
     state = torch.load(state_path, map_location="cpu")
     model.load_state_dict(state)
+    eou_temp = float(cfg.get("eou_temperature", 1.0))
+    if math.isfinite(eou_temp) and eou_temp > 0.0 and not math.isclose(eou_temp, 1.0):
+        with torch.no_grad():
+            model.eou_head.weight.div_(eou_temp)
+            if model.eou_head.bias is not None:
+                model.eou_head.bias.div_(eou_temp)
     model.eval()
 
     os.makedirs(out_dir, exist_ok=True)
@@ -177,10 +183,27 @@ def export_checkpoint(
         export_kwargs["dynamo"] = False
     torch.onnx.export(model, (dummy_ids, dummy_mask), fp32_path, **export_kwargs)
 
+    # Exclude sensitive final classification heads from INT8 quantization (negligible size, large parity gain).
+    exclude_nodes: List[str] = []
+    try:
+        import onnx
+
+        graph = onnx.load(fp32_path).graph
+        for node in graph.node:
+            haystack = " ".join([node.name, *node.input, *node.output]).lower()
+            if any(k in haystack for k in ("eou_head", "bc_head", "eou_logits", "bc_logits")):
+                if node.name:
+                    exclude_nodes.append(node.name)
+    except Exception:
+        exclude_nodes = []
+
     quantize_dynamic(
         model_input=fp32_path,
         model_output=int8_path,
+        per_channel=True,
+        reduce_range=False,
         weight_type=QuantType.QInt8,
+        nodes_to_exclude=exclude_nodes,
     )
 
     tok_dst = os.path.join(out_dir, "tokenizer.json")
@@ -206,6 +229,9 @@ def export_checkpoint(
     latency_pass = perf["cpu_p95_ms"] <= max_p95_ms
     report = {
         "backbone": cfg["backbone"],
+        "eou_temperature": eou_temp,
+        "per_channel": True,
+        "excluded_nodes": exclude_nodes,
         "fp32_size_mb": round(fp32_mb, 2),
         "int8_size_mb": round(int8_mb, 2),
         "size_gate_mb": max_size_mb,

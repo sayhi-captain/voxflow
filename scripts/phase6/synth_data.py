@@ -548,29 +548,186 @@ _STREAMING_CLOSERS_ZH: Tuple[str, ...] = (
 )
 
 _SHORT_COMPLETE_EN: Tuple[str, ...] = (
-    "Yes.", "Yes, please.", "No, thank you.", "No, thanks.", "That is it.",
-    "That's all.", "Yeah, that's correct.", "Yes, it is correct.", "Sounds good.",
-    "Sure, go ahead.", "No, I don't need anything else.", "All set, thank you.",
-    "Okay, got it.", "Right, that works for me.", "Yes, confirmed.",
-    "Nothing else, thanks.", "That's right.", "Perfect, thank you.",
+    "Yes.", "Yeah.", "No.", "Nope.", "Sure.", "Okay.", "Right.", "Correct.", "Exactly.",
+    "Thanks.", "Goodbye.", "Bye.", "Definitely.", "Absolutely.", "Confirmed.", "Done.",
+    "Yes, please.", "No, thanks.", "Thank you.", "That's right.", "That's all.",
+    "That's fine.", "Sounds good.", "Works for me.", "Got it.", "All set.",
+    "Not really.", "Of course.", "Go ahead.", "Never mind.", "I agree.",
+    "That is it.", "No, thank you.", "Yes, confirmed.", "Yes, sir.", "Yes, ma'am.",
+    "Sure thing.", "No problem.", "You bet.", "I'm ready.", "Please proceed.",
+    "Yeah, that's correct.", "Yes, it is correct.", "Sure, go ahead.",
+    "All set, thank you.", "Okay, got it.", "Nothing else, thanks.",
+    "Perfect, thank you.", "Right, that works.", "Yes, that's right.",
+    "No, that's all.", "Great, thank you.", "Okay, sounds good.",
 )
 
 _SHORT_INCOMPLETE_EN: Tuple[str, ...] = (
-    "Yes, I would", "Yeah, so my", "No, but I", "Well, actually I was",
-    "Sure, let me", "Okay, I think the", "Right, and also", "Yes, because my",
-    "Yeah, I wanted to", "No, wait I need to", "Um, my phone", "So the order",
-    "Actually, can you", "I mean, if we", "Well, I am trying to",
+    "Well", "So", "Um", "Uh", "Because", "Actually", "Wait", "Like", "And", "But",
+    "If", "When", "Since", "My", "The", "I'm", "It's",
+    "Yes, I", "Yeah, so", "No, but", "Sure, let", "Okay, I", "Right, and",
+    "Well, I", "So, my", "I think", "I want", "I need", "My name",
+    "The order", "Because my", "Actually, I", "Wait, let", "Hold on",
+    "Yes, I would", "Yeah, so my", "No, but I", "Well, actually I",
+    "Sure, let me", "Okay, I think", "Right, and also", "Yes, because my",
+    "Yeah, I wanted", "No, wait I", "Um, my phone", "So the order",
+    "Actually, can you", "I mean, if", "Well, I am", "My email is",
+    "The number is", "Can you check", "I'd like to", "Let me see",
 )
 
 _SHORT_COMPLETE_ZH: Tuple[str, ...] = (
-    "是的。", "对的，没错。", "好的，谢谢。", "不用了，就这些。", "没问题，可以。",
-    "是的，确认。", "对，就是这个。", "好，麻烦您了。", "没有其他问题了。", "行，就这样吧。",
+    "好", "行", "对", "嗯", "是的", "好的", "可以", "没错", "不用", "谢谢",
+    "确认", "明白", "了解", "知道", "再见", "拜拜", "没了", "没有",
+    "没问题", "不用了", "不需要", "就这样", "可以的", "对的", "是的。",
+    "好的，谢谢。", "不用了，谢谢。", "没问题，可以。", "是的，确认。",
+    "对，就是这个。", "好，麻烦您了。", "行，就这样吧。", "对的，没错。",
+    "没有了，谢谢。", "就这些了。", "已经好了。", "我确认。",
 )
 
 _SHORT_INCOMPLETE_ZH: Tuple[str, ...] = (
-    "是的，我想", "好的，那个我的", "不对，其实我是", "嗯，我刚才在",
-    "对，但是这个", "没问题，不过我还要", "行，顺便帮我", "那个，我想问一下",
+    "那个", "就是", "因为", "但是", "如果", "然后", "还有", "比如",
+    "我想", "我要", "我的", "请问", "帮我", "能不能", "这个是",
+    "是的，我想", "好的，那个", "不对，其实", "嗯，我刚才",
+    "对，但是", "没问题，不过", "行，顺便", "那个，我想",
+    "我手机号是", "订单号是", "麻烦帮我", "我想问一下",
+    "其实我是", "我刚才在", "然后那个", "就是关于",
 )
+
+_SHORT_EOU_AGENT_PROMPTS_EN: Tuple[str, ...] = (
+    "",
+    "Is that the right address?",
+    "Would you like me to confirm the booking?",
+    "Anything else I can help you with today?",
+    "Did you receive the verification code?",
+    "Does Tuesday afternoon work for you?",
+    "Should I go ahead and submit that request?",
+    "Can I get your confirmation before I proceed?",
+    "Is your billing zip code still the same?",
+)
+
+_SHORT_EOU_AGENT_PROMPTS_ZH: Tuple[str, ...] = (
+    "",
+    "请问还有其他需要帮您的吗？",
+    "您确认要提交这笔申请吗？",
+    "收货地址还是默认地址，对吗？",
+    "明天上午十点方便吗？",
+    "请问您收到验证码了吗？",
+    "那我这边直接为您办理可以吗？",
+)
+
+_SHORT_CAUSAL_PAIRS_EN: Tuple[Tuple[str, str], ...] = (
+    ("My email is", "My email is alex at gmail dot com."),
+    ("My phone is", "My phone is ready now."),
+    ("It is", "It is confirmed."),
+    ("I think", "I think so."),
+    ("I need", "I need a receipt."),
+    ("The price is", "The price is twenty dollars."),
+    ("Yes, the", "Yes, the blue one."),
+    ("No, I", "No, I already paid."),
+    ("Sure, my", "Sure, my zip is nine zero two one zero."),
+    ("Okay, let", "Okay, let's do it."),
+    ("Actually, we", "Actually, we are done."),
+    ("I'd like", "I'd like to cancel."),
+    ("Can you", "Can you repeat that?"),
+    ("What is", "What is the total?"),
+    ("When will", "When will it arrive?"),
+    ("Where is", "Where is my package?"),
+)
+
+_SHORT_CAUSAL_PAIRS_ZH: Tuple[Tuple[str, str], ...] = (
+    ("我想要", "我想要退款。"),
+    ("请帮我", "请帮我查一下。"),
+    ("我的号", "我的号已经绑好了。"),
+    ("其实是", "其实是可以的。"),
+    ("对但是", "对，但是明天再说吧。"),
+    ("好的我", "好的，我知道了。"),
+    ("能不能", "能不能改到明天？"),
+    ("什么时候", "什么时候能送到？"),
+)
+
+
+_SHORT_COMPLETE_EN_COMBO_A: Tuple[str, ...] = (
+    "Next", "This", "Last", "Every", "Around", "Before", "After", "About", "Only", "Just",
+)
+_SHORT_COMPLETE_EN_COMBO_B: Tuple[str, ...] = (
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+    "morning", "afternoon", "evening", "week", "month", "noon", "midnight",
+)
+_SHORT_COMPLETE_EN_PAIR_A: Tuple[str, ...] = (
+    "Standard", "Express", "Priority", "Regular", "Default", "Primary", "Backup",
+    "Current", "Updated", "Original", "Second", "Third", "First", "Final",
+)
+_SHORT_COMPLETE_EN_PAIR_B: Tuple[str, ...] = (
+    "shipping", "delivery", "address", "card", "account", "email", "option",
+    "plan", "tier", "slot", "ticket", "invoice", "receipt", "number",
+)
+_SHORT_COMPLETE_EN_3W_SUBJ: Tuple[str, ...] = (
+    "That", "This", "It", "Everything", "Mine", "Ours",
+)
+_SHORT_COMPLETE_EN_3W_PRED: Tuple[str, ...] = (
+    "looks good", "looks right", "works well", "works great", "sounds fair",
+    "is fine", "is ready", "is done", "is correct", "is updated", "is accurate",
+    "feels right", "makes sense", "is enough", "is confirmed", "is complete",
+)
+
+
+def _synth_diverse_short_complete_en(rng: random.Random) -> str:
+    mode = rng.random()
+    if mode < 0.30:
+        return rng.choice(_SHORT_COMPLETE_EN)
+    if mode < 0.55:
+        return f"{rng.choice(_SHORT_COMPLETE_EN_COMBO_A)} {rng.choice(_SHORT_COMPLETE_EN_COMBO_B)}."
+    if mode < 0.80:
+        return f"{rng.choice(_SHORT_COMPLETE_EN_PAIR_A)} {rng.choice(_SHORT_COMPLETE_EN_PAIR_B)}."
+    return f"{rng.choice(_SHORT_COMPLETE_EN_3W_SUBJ)} {rng.choice(_SHORT_COMPLETE_EN_3W_PRED)}."
+
+
+def generate_short_eou_contrast_samples(n: int, seed: int = 42) -> List[SemanticSample]:
+    """Generate length-balanced 1-4 word/char EOU contrast & causal-pair samples
+    across empty and non-empty agent contexts."""
+    rng = random.Random(seed + 8191)
+    seen = set()
+    out: List[SemanticSample] = []
+    attempts = 0
+    max_attempts = max(n * 15, 600)
+    while len(out) < n and attempts < max_attempts:
+        attempts += 1
+        lang = "en-US" if rng.random() < 0.78 else "zh-CN"
+        complete = (rng.random() < 0.62)
+        agent_pool = _SHORT_EOU_AGENT_PROMPTS_EN if lang == "en-US" else _SHORT_EOU_AGENT_PROMPTS_ZH
+        agent = "" if rng.random() < 0.45 else rng.choice(agent_pool)
+
+        if rng.random() < 0.20:
+            inc, comp = rng.choice(_SHORT_CAUSAL_PAIRS_EN if lang == "en-US" else _SHORT_CAUSAL_PAIRS_ZH)
+            user = comp if complete else inc
+            kind = "short_causal_pair"
+        else:
+            if lang == "en-US":
+                user = _synth_diverse_short_complete_en(rng) if complete else rng.choice(_SHORT_INCOMPLETE_EN)
+            else:
+                user = rng.choice(_SHORT_COMPLETE_ZH if complete else _SHORT_INCOMPLETE_ZH)
+            kind = "short_balanced"
+
+        if rng.random() < 0.50:
+            user = _STRIP_PUNCT_RE.sub("", user).strip()
+        if lang == "en-US" and rng.random() < 0.35:
+            user = user.lower()
+
+        sample = SemanticSample(
+            task="eou",
+            agent_text=agent,
+            user_text=user,
+            lang=lang,
+            label=1 if complete else 0,
+            source="synth_short_eou",
+            meta={"kind": kind},
+        )
+        if sample.id in seen:
+            continue
+        seen.add(sample.id)
+        out.append(sample)
+
+    rng.shuffle(out)
+    return out
 
 
 def generate_streaming_eou_samples(n: int, seed: int = 42) -> List[SemanticSample]:
@@ -765,7 +922,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--zh-bc-n", type=int, default=1500, help="Number of BC contrast samples per class")
     ap.add_argument("--contextual-bc-pairs", type=int, default=600, help="Number of same-word contextual BC contrast pairs")
     ap.add_argument("--cs-eou-n", type=int, default=600, help="Number of code-switching zh-en EOU samples")
-    ap.add_argument("--streaming-eou-n", type=int, default=2400, help="Number of spoken streaming dictation + short reply EOU samples")
+    ap.add_argument("--streaming-eou-n", type=int, default=3000, help="Number of spoken streaming dictation + short reply EOU samples")
+    ap.add_argument("--short-eou-n", type=int, default=2000, help="Number of balanced 1-4 word/char short EOU contrast samples")
     ap.add_argument("--open-dialogues", default="", help="Optional raw dialogue JSONL to truncate into EOU pairs")
     ap.add_argument("--open-max", type=int, default=50000, help="Max open-dialogue EOU samples to emit")
     ap.add_argument("--merge-with", default="", help="Optional existing open_corpora.jsonl to merge into final dataset")
@@ -792,6 +950,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         samples.extend(generate_code_switching_eou_samples(args.cs_eou_n, seed=args.seed))
     if args.streaming_eou_n > 0:
         samples.extend(generate_streaming_eou_samples(args.streaming_eou_n, seed=args.seed))
+    if args.short_eou_n > 0:
+        samples.extend(generate_short_eou_contrast_samples(args.short_eou_n, seed=args.seed))
     if args.open_dialogues:
         samples.extend(truncate_open_dialogues(args.open_dialogues, seed=args.seed, max_pairs=args.open_max))
 
